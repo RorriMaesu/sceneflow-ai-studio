@@ -1,6 +1,16 @@
 import { useState } from "react";
 import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
+import { readDraft } from "./draft-store";
 import type { Mode } from "./types";
+export type CreationDraftKey = "new-video" | "new-production";
+function isCreationDraft(value: any) {
+  return typeof value?.title === "string" && typeof value?.brief === "string" &&
+    (value.purpose === undefined || ["short", "series", "movie", "music_video"].includes(value.purpose)) &&
+    (value.mode === undefined || ["manual", "hybrid", "automatic"].includes(value.mode));
+}
+export function hasProductionDraft() {
+  return !!readDraft(localStorage, "new-production", isCreationDraft);
+}
 export interface NewVideoOptions {
   purpose?: 'short'|'series'|'movie'|'music_video';
   title: string;
@@ -17,15 +27,25 @@ export function NewVideoWizard({
   create,
   busy,
   models,
+  connected,
+  connecting,
+  onConnect,
+  problem,
+  draftKey,
 }: {
   close: () => void;
   create: (v: NewVideoOptions) => Promise<any>;
   busy: boolean;
   models: any[];
+  connected: boolean;
+  connecting: boolean;
+  onConnect: () => void;
+  problem: string;
+  draftKey: CreationDraftKey;
 }) {
   const model = models.find((m) => !m.remote_host)?.name || "";
   const empty = {
-    purpose:'short' as const,
+    purpose: draftKey === "new-production" ? "series" as const : "short" as const,
     title: "",
     brief: "",
     length: 15,
@@ -35,15 +55,13 @@ export function NewVideoWizard({
     plan: true,
   };
   const draft = useRecoverableDraft(
-    "new-video",
+    draftKey,
     empty,
     0,
-    (v) =>
-      typeof v?.title === "string" &&
-      typeof v?.brief === "string" &&
-      ["manual", "hybrid", "automatic"].includes(v?.mode),
+    isCreationDraft,
   );
-  const form = draft.value;
+  // Earlier versions saved long-form ideas with just a purpose, title and brief.
+  const form = { ...empty, ...draft.value };
   const [reference, setReference] = useState<File>();
   const [error, setError] = useState("");
   const change = (key: string, value: any) =>
@@ -64,14 +82,17 @@ export function NewVideoWizard({
         >
           ×
         </button>
-        <h2 id="new-title">What will you make?</h2>
+        <h2 id="new-title">{connected ? "What will you make?" : "Draft an idea"}</h2>
         <p>
-          Describe what you have in mind. You can change everything as you go.
+          {connected ? "Describe your production and choose how to start." :
+            "You can draft here before connecting. Connect your local studio when you're ready to create the project."}
         </p>
         <DraftNotice draft={draft} savedLabel="Nothing has been created yet." />
         <form
           onSubmit={async (e) => {
             e.preventDefault();
+            if (!connected) return;
+            setError("");
             if (!form.title.trim()) {
               setError("Give your video a name.");
               return;
@@ -84,17 +105,12 @@ export function NewVideoWizard({
             });
             if (!result) {
               setError(
-                "Your video could not be created. Your draft is kept. Close this form to view the problem details, or try again.",
+                "The production could not be created. Your draft is still here.",
               );
               return;
             }
-            if (result) {
-              draft.adopt(empty, 0);
-              try {
-                localStorage.removeItem("sceneflow.safe-draft.new-video");
-              } catch {}
-              close();
-            }
+            draft.adopt(empty, 0);
+            close();
           }}
         >
           <label>What are you making?<select value={form.purpose||'short'} onChange={e=>change('purpose',e.target.value)}><option value="short">Short video</option><option value="series">Show or series</option><option value="movie">Movie</option><option value="music_video">Music video</option></select></label>
@@ -183,7 +199,7 @@ export function NewVideoWizard({
             />
             Plan my scenes with the local Director
           </label>
-          {!model && (
+          {connected && !model && (
             <p>
               Your story helper is not available yet. You can create the video
               and add scenes yourself.
@@ -207,14 +223,18 @@ export function NewVideoWizard({
           </details>
           </>}
           <p>{(form.purpose||'short')==='short' ? "The length is a planning target. Review the story before creating photos or clips. Add voices and music in Story or Edit." : "Plan your whole production first. Episodes and chapters use the same simple workflow, one manageable sequence at a time. Creating this plan starts no footage or sound."}</p>
-          {error && <p role="alert">{error}</p>}
-          <button type="submit" className="button primary" disabled={busy}>
+          {error && <p role="alert">{error} {problem}</p>}
+          {!connected ? (
+            <button type="button" className="button primary" onClick={onConnect} disabled={connecting}>
+              {connecting ? "Connecting to Studio…" : "Connect Studio to continue"}
+            </button>
+          ) : <button type="submit" className="button primary" disabled={busy}>
             {busy
               ? "Creating your production…"
               : (form.purpose||'short')!=='short' ? "Create production" : form.plan && model
                 ? "Create & plan scenes"
                 : "Create video"}
-          </button>
+          </button>}
         </form>
       </section>
     </div>

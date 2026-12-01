@@ -1,8 +1,12 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { request, useConnection } from "./api";
+import { request } from "./api";
+import { downloadVideo } from "./download-video";
 import { readDraft, changed } from "./draft-store";
 import type { Project, Job, Asset } from "./types";
+
+const activeStatuses = ["queued", "running", "submitted", "reconciling"];
+
 export function SaveVideoPage({
   project,
   jobs,
@@ -14,7 +18,7 @@ export function SaveVideoPage({
   project: Project;
   jobs: Job[];
   act: any;
-  go: (p: string) => void;
+  go: (p: string, sceneId?: string) => void;
   renderMedia: (a: Asset) => React.ReactNode;
   busy?: boolean;
 }) {
@@ -52,10 +56,27 @@ export function SaveVideoPage({
   const exports = jobs.filter(
     (j) => j.project_id === project.id && j.kind === "export",
   );
-  const active = exports.find((j) =>
-    ["queued", "running", "submitted", "reconciling"].includes(j.status),
+  const outsideSummary = !!requested && !exports.some((j) => j.id === requested);
+  const tracked = useQuery<Job>({
+    queryKey: ["export-job", requested],
+    queryFn: () => request(`/api/activity/jobs/${requested}`),
+    enabled: outsideSummary,
+    refetchInterval: 4000,
+  });
+  const active = exports.find((j) => activeStatuses.includes(j.status)) || (
+    outsideSummary && tracked.data && activeStatuses.includes(tracked.data.status) ? tracked.data : undefined
   );
-  const waiting = requested && !exports.some((j) => j.id === requested);
+  const waiting = outsideSummary && tracked.isPending && !tracked.isError;
+  useEffect(() => {
+    if (requested && (!outsideSummary || tracked.isError ||
+      (tracked.data && !activeStatuses.includes(tracked.data.status)))) {
+      setRequested("");
+    }
+  }, [requested, outsideSummary, tracked.data, tracked.isError]);
+  const partial = !!project.timeline?.settings?.partial;
+  const included = project.scenes.filter((scene) => !scene.body.disabled);
+  const represented = new Set(project.timeline?.clips?.map((clip: {scene_id:string}) => clip.scene_id));
+  const omitted = included.filter((scene) => !represented.has(scene.id));
   const canSave =
     !!project.timeline?.clips?.length &&
     !draft &&
@@ -67,7 +88,7 @@ export function SaveVideoPage({
     <section className="save-video-page">
       <div className="section-heading">
         <div>
-          <h2>Save your finished video</h2>
+          <h2>{partial ? "Save a partial preview" : "Save your finished video"}</h2>
           <p>
             Your saved edit becomes a video file on this computer. Download a
             copy when it is ready.
@@ -93,6 +114,18 @@ export function SaveVideoPage({
         </div>
       ) : (
         <div className="save-summary">
+          {partial && (
+            <div>
+              <strong>Partial preview · {included.length - omitted.length} of {included.length} included scenes</strong>
+              {omitted.length > 0 && <>
+                <p>This saved cut leaves out the following scenes. Choose their clips in Motion, then rebuild the edit.</p>
+                <ul>{omitted.map((scene) => <li key={scene.id}>
+                  <button className="button" onClick={() => go("Video Studio", scene.id)}>{scene.title}</button>
+                </li>)}</ul>
+              </>}
+              <button className="button" onClick={() => go("Timeline")}>Return to the edit</button>
+            </div>
+          )}
           <p>
             <strong>Saved edit {project.timeline.revision}</strong> ·{" "}
             {project.timeline.clips.length} clips ·{" "}
@@ -112,19 +145,20 @@ export function SaveVideoPage({
                 try {
                   const r = await request(
                     `/api/projects/${project.id}/export`,
-                    {},
+                    history.data?.caption_revision == null ? {} : { revision: project.timeline.revision },
                   );
-                  setRequested(r.job_id);
+                  if (activeStatuses.includes(r.status)) setRequested(r.job_id);
+                  setPage(1);
                   history.refetch();
                 } finally {
                   setSubmitting(false);
                 }
-              }, "Finished video requested. It will appear below when ready.")
+              }, partial ? "Partial preview requested. Check your saved versions below." : "Finished video requested. Check your saved versions below.")
             }
           >
             {active || waiting || submitting
               ? "Creating your video…"
-              : "Create finished video"}
+              : partial ? "Create partial preview" : "Create finished video"}
           </button>
         </div>
       )}
@@ -158,9 +192,13 @@ export function SaveVideoPage({
                     : "Saved video"}
               </h3>
               <p>
-                {a.metadata.timeline_revision === project.timeline.revision
-                  ? "Current saved edit"
-                  : "Earlier saved edit"}{" "}
+                {a.metadata.timeline_revision !== project.timeline.revision
+                  ? "Earlier saved edit"
+                  : history.data.caption_revision == null
+                    ? "Saved edit matches · caption status unavailable"
+                    : (a.metadata.caption_revision ?? 0) !== history.data.caption_revision
+                    ? "Earlier captions · export again for your saved caption settings"
+                    : "Current saved edit"}{" "}
                 · {Number(a.metadata.duration || 0).toFixed(1)} seconds
               </p>
               <p>
@@ -171,18 +209,7 @@ export function SaveVideoPage({
                 <button
                   className="button primary"
                   onClick={() =>
-                    act(async () => {
-                      const r = await request(
-                        `/api/assets/${a.id}/download-ticket`,
-                        {},
-                      );
-                      const link = document.createElement("a");
-                      link.href = useConnection.getState().url + r.url;
-                      link.referrerPolicy = "no-referrer";
-                      document.body.append(link);
-                      link.click();
-                      link.remove();
-                    }, "Download requested.")
+                    act(() => downloadVideo(a.id), "Download requested.")
                   }
                 >
                   Download MP4

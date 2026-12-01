@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { agentRequest } from "./agent-request";
 
 interface Connection {
   url: string;
@@ -42,28 +43,10 @@ export async function request<T = any>(
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   };
-  let response: Response;
-  try {
-    response = await fetch(url + path, options);
-  } catch {
-    throw new Error(
-      "Your local Studio Agent is not reachable. Start START_STUDIO.bat, or allow local-network access in your browser. The local interface is also available at " +
-        url,
-    );
-  }
-  if (!response.ok) {
-    const data = await response
-      .json()
-      .catch(() => ({ detail: response.statusText }));
-    if (response.status === 401 && path !== "/api/pair")
-      useConnection.getState().disconnect();
-    throw new Error(
-      typeof data.detail === "string"
-        ? data.detail
-        : "Check the highlighted settings and try again.",
-    );
-  }
-  return response.json();
+  return agentRequest<T>(url, path, options, () => {
+    const current = useConnection.getState();
+    if (current.url === url && current.token === token && path !== "/api/pair") current.disconnect();
+  });
 }
 
 export async function upload(path: string, file: File) {

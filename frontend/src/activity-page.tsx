@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { request } from "./api";
+import { useQuery } from "@tanstack/react-query";
+import { request, useConnection } from "./api";
 import type { Project, Job } from "./types";
 const status: Record<string, string> = {
   completed: "Done",
@@ -29,30 +30,98 @@ const kinds: Record<string, string> = {
   script: "Dialogue drafting",
   master_export: "Assemble production",
 };
+interface ActivityJob extends Job {
+  scene_title?: string;
+  title?: string;
+  setup_probe?: boolean;
+  production_id?: string;
+  pack_id?: string;
+  sample_seconds?: number;
+  sample_instrumental?: boolean | number;
+}
+interface ActivityResult {
+  items: ActivityJob[];
+  next_cursor: string | null;
+}
+const pages: Record<string, string> = {
+  image: "Image Studio", video: "Video Studio", plan: "AI Director", director: "AI Director",
+  export: "Exports", transcribe: "Timeline", align: "Timeline", music: "Timeline", effects: "Timeline",
+};
+const finished = new Set(["completed", "cancelled", "superseded"]);
+const pageSize = 30;
+
+function TaskDetails({job, legacyJob, act}: {job: ActivityJob; legacyJob?: Job; act: any}) {
+  const [opened, setOpened] = useState(false);
+  const {url, token} = useConnection();
+  const detail = useQuery({
+    queryKey: ["activity-detail", url, token, job.id, job.status],
+    queryFn: () => request<Job>(`/api/activity/jobs/${job.id}`),
+    enabled: opened && !!token && !legacyJob,
+  });
+  const value = legacyJob ?? detail.data;
+  return <details onToggle={e => setOpened(e.currentTarget.open)}>
+    <summary>Task details</summary>
+    {opened && <>
+      {detail.isError && <p role="alert">Could not load these task details. <button className="button" onClick={() => detail.refetch()}>Try again</button></p>}
+      {!value && !detail.isError && <p role="status">Loading task details.</p>}
+      {value && <>
+        {value.error && <p className="error-text">{value.error}</p>}
+        <p>Task {job.id} · backend request {value.comfy_prompt_id || "not confirmed"}</p>
+        <pre>{JSON.stringify(value.snapshot, null, 2)}</pre>
+      </>}
+      {job.status === "queued" && <button className="button" onClick={() => act(
+        () => request(`/api/jobs/${job.id}/priority`, {priority: 80}), "Moved ahead of other waiting tasks.",
+      )}>Move ahead of other waiting tasks</button>}
+    </>}
+  </details>;
+}
+
 export function ActivityPage({
   projects,
-  jobs,
+  legacyJobs,
   act,
-  choose,
+  openProjectStep,
   goSetup,
   openProduction,
 }: {
   projects: Project[];
-  jobs: Job[];
+  legacyJobs?: Job[];
   act: any;
-  active?: string;
-  choose: (id: string) => void;
+  openProjectStep: (id: string, page: string, sceneId?: string | null) => void;
   goSetup?: () => void;
-  openProduction?: (id:string) => void;
+  openProduction?: (id: string, assembly?: boolean) => void;
 }) {
+  const {url, token} = useConnection();
   const [scope, setScope] = useState("all"),
     [showDone, setShowDone] = useState(false),
+    [cursors, setCursors] = useState<string[]>([]),
     [reviewed, setReviewed] = useState<Record<string, boolean>>({});
-  const scoped = jobs.filter((j) => scope === "all" || j.project_id === scope);
-  const shown = scoped.filter(
-    (j) =>
-      showDone || !["completed", "cancelled", "superseded"].includes(j.status),
-  );
+  const before = cursors.at(-1);
+  const history = useQuery({
+    queryKey: ["activity", url, token, scope, showDone, before],
+    queryFn: () => {
+      const params = new URLSearchParams({include_finished: String(showDone), limit: String(pageSize)});
+      if (scope !== "all") params.set("project_id", scope);
+      if (before) params.set("before", before);
+      return request<ActivityResult>("/api/activity?" + params);
+    },
+    enabled: !!token && !legacyJobs,
+    refetchInterval: 7000,
+  });
+  let shown = history.data?.items ?? [];
+  let next = history.data?.next_cursor;
+  if (legacyJobs) {
+    const filtered = legacyJobs.filter(j => (scope === "all" || j.project_id === scope) && (showDone || !finished.has(j.status)));
+    const start = before ? filtered.findIndex(j => j.id === before) + 1 : 0;
+    shown = filtered.slice(start, start + pageSize).map(j => ({
+      ...j, scene_title: j.snapshot?.scene_title, title: j.snapshot?.title,
+      production_id: j.snapshot?.production_id, setup_probe: j.snapshot?.setup_probe,
+      pack_id: j.snapshot?.pack_id, sample_seconds: j.snapshot?.inputs?.seconds,
+      sample_instrumental: j.snapshot?.inputs?.instrumental,
+    }));
+    next = filtered.length > start + pageSize ? shown[shown.length - 1].id : null;
+  }
+  const nextCursor = next;
   return (
     <section>
       <h1>Activity</h1>
@@ -60,7 +129,7 @@ export function ActivityPage({
       <div className="activity-filters">
         <label>
           Show activity for
-          <select value={scope} onChange={(e) => setScope(e.target.value)}>
+          <select value={scope} onChange={(e) => {setScope(e.target.value); setCursors([]);}}>
             <option value="all">All my productions</option>
             {projects.map((p) => (
               <option value={p.id} key={p.id}>
@@ -73,18 +142,15 @@ export function ActivityPage({
           <input
             type="checkbox"
             checked={showDone}
-            onChange={(e) => setShowDone(e.target.checked)}
+            onChange={(e) => {setShowDone(e.target.checked); setCursors([]);}}
           />
           Include finished and stopped work
         </label>
       </div>
-      {!shown.length && (
-        <p className="panel">
-          {scoped.length
-            ? "Nothing is waiting or running here. Turn on finished work to view the history."
-            : "No work has been requested yet."}
-        </p>
-      )}
+      {!token ? <p className="panel">Connect your studio to see its activity.</p> :
+        !legacyJobs && history.isError ? <p role="alert">Could not load activity. <button className="button" onClick={() => history.refetch()}>Try again</button></p> :
+        !legacyJobs && history.isLoading ? <p role="status">Loading activity.</p> :
+        !shown.length && <p className="panel">{showDone ? "No tasks on this page." : "Nothing is waiting or needs review here. Include finished work to see earlier tasks."}</p>}
       {shown.map((j) => (
         <article className="panel activity-card" key={j.id}>
           <div>
@@ -92,15 +158,15 @@ export function ActivityPage({
               {kinds[j.kind] || "Studio task"} · {status[j.status] || j.status}
             </strong>
             <h3>
-              {j.snapshot.scene_title ||
-                j.snapshot.title ||
+              {j.scene_title ||
+                j.title ||
                 projects.find((p) => p.id === j.project_id)?.title ||
-                (j.snapshot.setup_probe ? "Creation tool sample" : "Saved video")}
+                (j.setup_probe ? "Creation tool sample" : "Saved video")}
             </h3>
             <p>
-              {j.snapshot.setup_probe ? "Setup check: " : j.kind==='outline' ? "Production: " : "Video: "}
+              {j.setup_probe ? "Setup check: " : ["outline", "master_export"].includes(j.kind) ? "Production: " : "Video: "}
               {projects.find((p) => p.id === j.project_id)?.title ||
-                (j.snapshot.setup_probe ? "Voices, music or effects" : j.kind==='outline' ? j.snapshot.title : "Archived video")}
+                (j.setup_probe ? "Voices, music or effects" : ["outline", "master_export"].includes(j.kind) ? j.title || "Archived production" : "Archived video")}
             </p>
           </div>
           {!["completed", "superseded", "cancelled"].includes(j.status) && (
@@ -117,15 +183,20 @@ export function ActivityPage({
             </p>
           )}
           <div className="button-row">
-            <button className="button" onClick={() => j.snapshot.setup_probe && goSetup ? goSetup() : j.kind==='outline' && openProduction ? openProduction(j.snapshot.production_id) : choose(j.project_id)}>
-              {j.snapshot.setup_probe ? "Open tool setup" : j.kind==='outline' ? "Open production plan" : "Open video"}
-            </button>
+            {j.setup_probe ? <button className="button" onClick={goSetup}>Open tool setup</button> :
+              ["outline", "master_export"].includes(j.kind) ? j.production_id && <button className="button"
+                onClick={() => openProduction?.(j.production_id!, j.kind === "master_export")}>
+                {j.kind === "master_export" ? "Open production assembly" : "Open production plan"}
+              </button> :
+              <button className="button" onClick={() => openProjectStep(j.project_id, pages[j.kind] || "Storyboard", j.scene_id)}>
+                {j.kind === "image" ? "Open scene photos" : j.kind === "video" ? "Open scene clips" : j.kind === "export" ? "Open saved videos" : "Open video"}
+              </button>}
             {["failed", "cancelled"].includes(j.status) && (
               <button
                 className="button"
                 onClick={() =>
                   act(
-                    () => j.snapshot.setup_probe ? request(`/api/setup/packs/${j.snapshot.pack_id}/sample`,{seconds:j.snapshot.inputs?.seconds,vocal:j.snapshot.inputs?.instrumental===false}) : request(`/api/jobs/${j.id}/retry`, {}),
+                    () => j.setup_probe ? request(`/api/setup/packs/${j.pack_id}/sample`, {seconds: j.sample_seconds, vocal: j.sample_instrumental === false || j.sample_instrumental === 0}) : request(`/api/jobs/${j.id}/retry`, {}),
                     "A new attempt was requested.",
                   )
                 }
@@ -195,31 +266,14 @@ export function ActivityPage({
               </button>
             </details>
           )}
-          <details>
-            <summary>Task details</summary>
-            {j.error && <p className="error-text">{j.error}</p>}
-            <p>
-              Task {j.id} · backend request{" "}
-              {j.comfy_prompt_id || "not confirmed"}
-            </p>
-            <pre>{JSON.stringify(j.snapshot, null, 2)}</pre>
-            {j.status === "queued" && (
-              <button
-                className="button"
-                onClick={() =>
-                  act(
-                    () =>
-                      request(`/api/jobs/${j.id}/priority`, { priority: 80 }),
-                    "Moved ahead of other waiting tasks.",
-                  )
-                }
-              >
-                Move ahead of other waiting tasks
-              </button>
-            )}
-          </details>
+          <TaskDetails job={j} legacyJob={legacyJobs ? j : undefined} act={act}/>
         </article>
       ))}
+      {(cursors.length > 0 || next) && <nav className="button-row" aria-label="Activity pages">
+        <button className="button" disabled={!cursors.length} onClick={() => setCursors(old => old.slice(0, -1))}>Previous</button>
+        <span>Page {cursors.length + 1}</span>
+        <button className="button" disabled={!nextCursor} onClick={() => {if (nextCursor) setCursors(old => [...old, nextCursor]);}}>Next</button>
+      </nav>}
     </section>
   );
 }

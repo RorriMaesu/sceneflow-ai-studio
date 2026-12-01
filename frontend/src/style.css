@@ -2343,6 +2343,58 @@ main {
 .readiness-coach {
   margin: 18px 0;
 }
+.readiness-coach .button-row,
+.resume-panel .button-row {
+  flex-wrap: wrap;
+}
+.readiness-coach .button,
+.resume-panel .button {
+  max-width: 100%;
+  white-space: normal;
+}
+.resume-panel h1 {
+  font-size: clamp(1.4rem, 3vw, 2rem);
+  overflow-wrap: anywhere;
+}
+.resume-panel p {
+  overflow-wrap: anywhere;
+  margin-top: .5rem;
+}
+.resume-panel .button-row,
+.sample-project .button {
+  margin-top: 1rem;
+}
+.home-welcome {
+  height: auto;
+  min-height: 250px;
+  margin-bottom: 22px;
+}
+.home-welcome .hero-copy {
+  width: 62%;
+  padding: 24px 30px;
+}
+.home-welcome .hero-actions {
+  flex-wrap: wrap;
+}
+.home-welcome .studio-download {
+  display: inline-block;
+  margin-top: 14px;
+  color: #d2b7f6;
+  text-underline-offset: 3px;
+}
+@media (max-width: 1000px) {
+  .home-welcome .hero-copy {
+    width: 100%;
+  }
+}
+@media (max-width: 600px) {
+  .home-welcome.hero {
+    height: auto;
+  }
+  .home-welcome .hero-copy {
+    padding: 24px;
+  }
+}
 .readiness-steps {
   display: flex;
   gap: 12px;
@@ -2980,8 +3032,15 @@ select {
   }
 }
 @media (max-width: 780px) {
+  .story-workspace.with-inspector,
   .scene-editor {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .scene-editor .button {
+    white-space: normal;
+  }
+  .scene-editor .inspector-footer .button-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .scene-editor .inspector-content,
   .scene-current-preview {

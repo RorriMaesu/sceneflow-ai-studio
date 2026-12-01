@@ -14,6 +14,21 @@ function content(value: any) {
 export const changed = (value: unknown, baseline: unknown) =>
   JSON.stringify(content(value)) !== JSON.stringify(content(baseline));
 export const draftConflicts = (base: number, server: number) => server > base;
+
+export function applySavedDraft<T>(
+  current: DraftRecord<T>,
+  submitted: DraftRecord<T>,
+  saved: T,
+  revision: number,
+): DraftRecord<T> {
+  if (current.revision !== submitted.revision || revision <= current.revision) return current;
+  return {
+    version: 1,
+    revision,
+    baseline: saved,
+    value: changed(current.value, submitted.value) ? current.value : saved,
+  };
+}
 export function readDraft<T>(
   storage: Pick<Storage, "getItem">,
   key: string,

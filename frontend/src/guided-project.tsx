@@ -43,6 +43,7 @@ export function NextStep({
   jobs,
   page,
   go,
+  openScene,
   act,
   busy,
 }: {
@@ -50,6 +51,7 @@ export function NextStep({
   jobs: Job[];
   page: string;
   go: (p: string) => void;
+  openScene?: (id: string, page: string) => void;
   act: any;
   busy: boolean;
 }) {
@@ -62,7 +64,7 @@ export function NextStep({
   const pendingProposal = proposals.data?.proposals?.some(
     (p: any) => p.status === "pending" && p.base_revision === project.revision,
   );
-  const next = pendingProposal
+  const next: ReturnType<typeof nextStep> = pendingProposal
     ? {
         page: "AI Director",
         label: "Review your suggested scenes",
@@ -77,12 +79,7 @@ export function NextStep({
       : page === "Video Studio"
         ? "video"
         : null;
-  const needed = kind ? neededScenes(project, kind) : [];
-  const waiting = jobs.some(
-    (j) =>
-      j.project_id === project.id &&
-      ["queued", "running", "submitted", "reconciling"].includes(j.status),
-  );
+  const needed = kind && next.page === page && !next.sceneId ? neededScenes(project, kind) : [];
   const create = () =>
     act(
       () =>
@@ -109,16 +106,19 @@ export function NextStep({
       {kind && needed.length ? (
         <button
           className="button primary"
-          disabled={busy || waiting}
+          disabled={busy}
           onClick={create}
         >
           Create {needed.length} {kind === "image" ? "photos" : "clips"}
         </button>
       ) : (
-        (next.page !== page || page === "Storyboard") && (
+        (next.page !== page || next.sceneId || page === "Storyboard") && (
           <button
             className="button primary"
-            onClick={() => go(next.page === page ? "AI Director" : next.page)}
+            onClick={() => {
+              if (next.sceneId && openScene) openScene(next.sceneId, next.page);
+              else go(next.page === page && page === "Storyboard" ? "AI Director" : next.page);
+            }}
           >
             {next.label}
           </button>

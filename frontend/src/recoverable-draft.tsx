@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { changed, readDraft, writeDraft, draftConflicts } from "./draft-store";
+import { applySavedDraft, changed, readDraft, writeDraft, draftConflicts } from "./draft-store";
+import type { DraftRecord } from "./draft-store";
 
 export function useRecoverableDraft<T>(
   key: string,
@@ -29,6 +30,17 @@ export function useRecoverableDraft<T>(
   const [storageError, setStorageError] = useState("");
   const dirty = changed(record.value, record.baseline);
   const conflict = dirty && draftConflicts(record.revision, revision);
+  useEffect(() => {
+    const eventName = "sceneflow-draft-saved." + key;
+    const onSave = (event: Event) => {
+      const { submitted, value, revision: savedRevision } = (event as CustomEvent<{
+        submitted: DraftRecord<T>; value: T; revision: number;
+      }>).detail;
+      setRecord((current) => applySavedDraft(current, submitted, value, savedRevision));
+    };
+    window.addEventListener(eventName, onSave);
+    return () => window.removeEventListener(eventName, onSave);
+  }, [key]);
   useEffect(() => {
     try {
       writeDraft(localStorage, key, record);
@@ -79,6 +91,19 @@ export function useRecoverableDraft<T>(
     }
     setRecord(next);
   };
+  const acknowledgeSave = (value: T, savedRevision: number) => {
+    // The user may have edited again, or reopened this scene while the save was pending.
+    try {
+      const stored = readDraft<T>(localStorage, key, valid);
+      if (stored) writeDraft(localStorage, key, applySavedDraft(stored, record, value, savedRevision));
+    } catch {
+      setStorageError("This browser could not update its protected draft.");
+    }
+    window.dispatchEvent(new CustomEvent("sceneflow-draft-saved." + key, {
+      detail: { submitted: record, value, revision: savedRevision },
+    }));
+    window.dispatchEvent(new Event("sceneflow-draft-changed"));
+  };
   return {
     value: record.value,
     setValue,
@@ -87,6 +112,7 @@ export function useRecoverableDraft<T>(
     conflict,
     storageError,
     adopt,
+    acknowledgeSave,
     discard: () => adopt(server, revision),
   };
 }

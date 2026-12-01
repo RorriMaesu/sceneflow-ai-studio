@@ -1,0 +1,39 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { parseRoute, routeHash, projectLocation, rememberRoute } from "../src/workspace-route.ts";
+import { pairWithAgent } from "../src/agent-request.ts";
+
+test("reloading a review or production assembly restores its exact destination", () => {
+  for (const hash of [
+    "#page=Video+Studio&project=project-a&scene=scene-3",
+    "#page=Overview&project=project-a&production=show-b&panel=assembly",
+  ]) assert.equal(routeHash(parseRoute(hash)), hash);
+  assert.equal(parseRoute("#page=Timeline&project=bad%2Fid").page, "Overview");
+  assert.equal(parseRoute("#page=Settings&scene=unrelated").sceneId, "");
+});
+
+test("opening a different workspace preserves each project's last step and scene", () => {
+  const saved = new Map();
+  const storage = { setItem: (k, v) => saved.set(k, v), getItem: k => saved.get(k) };
+  const cut = parseRoute("#page=Timeline&project=first");
+  const review = parseRoute("#page=Video+Studio&project=second&scene=take-scene");
+  rememberRoute(cut, storage);
+  rememberRoute(review, storage);
+  rememberRoute({...review, page: "Overview"}, storage);
+  assert.deepEqual(projectLocation("first", storage), cut);
+  assert.deepEqual(projectLocation("second", storage), review);
+  assert.equal(projectLocation("third", storage), undefined);
+});
+
+test("pairing validates the candidate independently of the previous studio", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({url, options});
+    return Response.json({detail: "That code expired."}, {status: 401});
+  });
+  await assert.rejects(pairWithAgent("http://localhost:9001", "expired"), /That code expired/);
+  assert.equal(calls[0].url, "http://localhost:9001/api/pair");
+  assert.equal(new Headers(calls[0].options.headers).has("Authorization"), false);
+  await assert.rejects(pairWithAgent("https://example.org", "new"), /loopback/);
+  assert.equal(calls.length, 1);
+});
