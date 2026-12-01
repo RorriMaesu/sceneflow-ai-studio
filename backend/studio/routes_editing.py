@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel,ConfigDict,Field
 
 from .adapters import graph_hash,registry,validate_graph,validate_media_mappings
-from .bundles import create_bundle,restore_bundle
+from .bundles import MAX_BUNDLE_BYTES,create_bundle,restore_bundle
 from .config import ROOT
 from .exports import save_timeline
 from .media import add_asset,select_asset
@@ -123,7 +123,7 @@ async def download_backup(identifier:str,request:Request,ticket:str=''):
 
 @router.post('/backups/restore')
 async def restore(file:UploadFile,session=Depends(require_session)):
-    path=await receive(file,'.zip',10*1024**3)
+    path=await receive(file,'.zip',MAX_BUNDLE_BYTES)
     try:return await asyncio.to_thread(restore_bundle,path)
     finally:path.unlink(missing_ok=True)
 
