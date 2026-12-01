@@ -227,6 +227,7 @@ class Handoff(Strict):
 class ShotFacts(Strict):
     revision:int=Field(ge=0)
     fact_ids:list[str]=Field(default_factory=list,max_length=8)
+    reviewed_signature:str|None=Field(default=None,min_length=64,max_length=64)
 
 
 def image(con, identifier):
@@ -290,6 +291,67 @@ def overview(project_id):
 @router.get('/{project_id}/story-memory')
 def get_memory(project_id:str,session=Depends(require_session)):
     return overview(project_id)
+
+
+def changed_facts(binding,memory):
+    revisions={f['id']:f['revision'] for f in binding.get('facts',[])}
+    return [f for f in memory['facts'] if revisions.get(f['id'])!=f['revision']]
+
+
+def first_stale_shot(con,project_id):
+    if not exists(con,'story_shots'): return None
+    rows=con.execute("""SELECT s.id,s.title,json_extract(b.body,'$.signature') signature,
+                         json_extract(b.body,'$.fact_ids') fact_ids,json_extract(b.body,'$.facts') facts
+                         FROM story_shots b JOIN scenes s ON s.id=b.scene_id
+                         WHERE s.project_id=? AND COALESCE(json_extract(s.body,'$.disabled'),0)=0
+                         ORDER BY s.position,s.created""",(project_id,))
+    contexts={}
+    for row in rows:
+        facts=tuple(sorted(json.loads(row['fact_ids'] or '[]')))
+        if facts not in contexts:
+            memory=read_context(con,project_id,fact_ids=facts)
+            contexts[facts]=(digest(memory),memory)
+        current,memory=contexts[facts]
+        if row['signature']!=current:
+            changes=changed_facts({'facts':json.loads(row['facts'] or '[]')},memory)
+            return {'scene_id':row['id'],'shot':row['title'],'source':changes[0]['name'] if changes else 'Sequence story sources'}
+    return None
+
+
+def fact_description(fact):
+    if not fact: return 'No recorded version'
+    parts=[fact['name'],fact.get('description','')]
+    if fact.get('pronunciation'): parts.append('Pronunciation: '+fact['pronunciation'])
+    if fact.get('cast_id'): parts.append('Cast: '+fact['cast_id'])
+    if fact.get('reference_ids'): parts.append('Reference images: '+', '.join(fact['reference_ids']))
+    return '\n'.join(p for p in parts if p)
+
+
+@router.get('/{project_id}/story-memory/shots/{scene_id}')
+def shot_source_review(project_id:str,scene_id:str,session=Depends(require_session)):
+    with db.connect() as con:
+        con.execute('BEGIN')
+        if not con.execute('SELECT id FROM scenes WHERE id=? AND project_id=?',(scene_id,project_id)).fetchone():
+            raise KeyError('Shot not found in this sequence')
+        binding=shot(con,scene_id)
+        memory=read_context(con,project_id,scene_id,fact_ids=binding['fact_ids'])
+        current=digest(memory)
+        changes=[]
+        if binding['revision'] and binding['signature']!=current:
+            revisions={f['id']:f['revision'] for f in binding.get('facts',[])}
+            for fact in changed_facts(binding,memory):
+                before=revisions.get(fact['id'])
+                rows=con.execute('SELECT revision,body FROM story_facts WHERE id=? AND revision IN (?,?)',
+                                 (fact['id'],before,fact['revision']))
+                versions={r['revision']:json.loads(r['body']) for r in rows}
+                changes.append({'label':fact['name'],'before':fact_description(versions.get(before)),
+                                'after':fact_description(versions.get(fact['revision'])),
+                                'from_revision':before,'to_revision':fact['revision']})
+            if not changes:
+                fresh=freeze_shot(con,project_id,scene_id,binding['fact_ids'])
+                changes.append({'label':'Sequence story sources','before':binding.get('prompt',''),
+                                'after':fresh['prompt']})
+        return {'current_signature':current,'changes':changes}
 
 
 @router.post('/{project_id}/story-memory/facts')
@@ -436,10 +498,16 @@ def insert_planned_shot(con,project_id,scene_id,binding):
 def attach_shot(project_id:str,scene_id:str,value:ShotFacts,session=Depends(require_session)):
     migrate(db)
     with db.connect() as con:
+        con.execute('BEGIN')
+        attached=shot(con,scene_id)
+        if value.reviewed_signature and value.reviewed_signature!=context_signature(con,project_id,scene_id,fact_ids=attached['fact_ids']):
+            raise Conflict('The story changed again. Reload the source review before attaching this shot.')
         before=freeze_shot(con,project_id,scene_id,value.fact_ids)
     local=[materialize_reference(project_id,r) for r in before['sources']]
     with db.connect(True) as con:
         current=shot(con,scene_id)
+        if value.reviewed_signature and current['fact_ids']!=value.fact_ids and value.reviewed_signature!=context_signature(con,project_id,scene_id,fact_ids=current['fact_ids']):
+            raise Conflict('The story changed again. Reload the source review before attaching this shot.')
         if current['revision']!=value.revision or context_signature(con,project_id,scene_id,fact_ids=value.fact_ids)!=before['signature']:
             raise Conflict('The story or shot changed. Review the new version before attaching it.')
         body={**before,'reference_ids':local}

@@ -79,6 +79,7 @@ export function EpisodePreview({ projectId, renderMedia }: {projectId: string; r
       </div>
       <label>Storyboard position<input type="range" min={0} max={duration} step={.05} value={Math.min(time,duration)} onChange={e=>seek(Number(e.target.value))} /></label>
       <p>{timing.shots.length} planned shots · {timing.cues.length} recorded lines. Shot timing comes from the scene plan. Sound plays at its measured length.</p>
+      {timing.missingShots>0 && <p role="status">{timing.missingShots} dialogue {timing.missingShots===1?"line needs":"lines need"} an active shot. Update dialogue placement in Voices, music &amp; sound.</p>}
       {error && <p role="alert">{error}</p>}
     </> : <p>Add a scene or record a script line in this sequence to preview it here.</p>}
     {project.data.timeline?.clips?.length > 0 && <details onToggle={e=>{setPlaying(false); setShowEdit(e.currentTarget.open);}}><summary>Preview the saved edit</summary>

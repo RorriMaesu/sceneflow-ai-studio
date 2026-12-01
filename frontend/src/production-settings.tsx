@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "./api";
 import type { Project, Workflow } from "./types";
@@ -9,12 +9,22 @@ export function ProductionSettings({
   workflows,
   models,
   act,
+  approvalFocus,
 }: {
   project: Project;
   workflows: Workflow[];
   models: any[];
   act: any;
+  approvalFocus?: boolean;
 }) {
+  const approveButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (approvalFocus && approveButton.current) {
+      const button = approveButton.current;
+      for (let panel = button.closest("details"); panel; panel = panel.parentElement?.closest("details") ?? null) panel.open = true;
+      button.focus();
+    }
+  }, [approvalFocus, project.id]);
   const draft = useRecoverableDraft(
     "settings." + project.id,
     { settings: project.settings, brief: project.brief },
@@ -40,7 +50,7 @@ export function ProductionSettings({
     setValues((v) => ({ ...v, [key]: value }));
   };
   return (
-    <details className="panel production-settings">
+    <details className="panel production-settings" data-approval-focus={approvalFocus || undefined}>
       <summary>
         Production settings · models, approvals & creative brief
       </summary>
@@ -352,6 +362,8 @@ export function ProductionSettings({
           Save production settings
         </button>
         <button
+          id="approve-storyboard-prompts"
+          ref={approveButton}
           className="button"
           onClick={() =>
             act(

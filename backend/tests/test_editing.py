@@ -135,6 +135,48 @@ def test_editing_preview_freezes_smaller_picture_without_resuming_production(edi
     assert info['is_editing_preview'] and info['validation']=='decoded_and_probed' and info['audio_streams']==1
 
 
+def test_one_frame_at_sixty_fps_survives_the_rendered_preview(editor):
+    store,modules,project,*_=editor
+    value=timeline(editor)
+    clip={**value['clips'][0],'trim_out':1/60}
+    modules['exports'].save_timeline(project['id'],value['revision'],[clip],[],
+        {**value['settings'],'fps':60,'audio_mode':'silent'})
+    for preview in (False,True):
+        job=modules['exports'].queue_export(project['id'],preview=preview)
+        modules['exports'].execute_export(job,json.loads(job['snapshot']))
+        row=store.one('SELECT metadata FROM assets WHERE job_id=?',(job['id'],))
+        meta=json.loads(row['metadata'])
+        assert (meta['frames'],meta['fps'])==(1,60)
+
+
+def test_missing_delivery_reuses_one_repair_job_and_its_original_edit(editor):
+    from concurrent.futures import ThreadPoolExecutor
+    store,modules,project,*_=editor
+    value=timeline(editor)
+    asset,path,job=export(editor)
+    modules['production'].update_job(job['id'],'completed')
+    exports=modules['exports']
+    assert exports.export_file_status(asset)=='available'
+    assert exports.queue_export(project['id'])['id']==job['id']
+    path.rename(path.with_name('moved.mp4'))
+    assert exports.export_file_status(asset)=='missing'
+    def queue(index):
+        if index%2:return exports.recreate_export(asset['id'])['id']
+        return exports.queue_export(project['id'])['id']
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        repairs=set(workers.map(queue,range(8)))
+    assert len(repairs)==1 and job['id'] not in repairs
+    repair=store.one('SELECT * FROM jobs WHERE id=?',(repairs.pop(),))
+    assert json.loads(repair['snapshot'])==json.loads(job['snapshot'])
+    exports.save_timeline(project['id'],value['revision'],list(reversed(value['clips'])),[],value['settings'])
+    exports.execute_export(repair,json.loads(repair['snapshot']))
+    modules['production'].update_job(repair['id'],'completed')
+    assert exports.recreate_export(asset['id'])['id']==repair['id']
+    restored=store.one('SELECT * FROM assets WHERE job_id=?',(repair['id'],))
+    assert exports.export_file_status(restored)=='available'
+    assert json.loads(restored['metadata'])['timeline_revision']==value['revision']
+
+
 def test_waveform_is_bounded_and_rechecks_source_hash_before_cache(editor,monkeypatch):
     store,m,p,scenes,assets,root=editor
     module=importlib.import_module('studio.insights');monkeypatch.setattr(module,'ROOT',root);monkeypatch.setattr(module,'db',store)

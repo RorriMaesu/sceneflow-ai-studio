@@ -232,8 +232,17 @@ class Store:
         selected = ' UNION '.join(sources)
         return self.all(f'SELECT {JOB_SUMMARY} FROM jobs WHERE id IN ({selected}) ORDER BY created DESC,id DESC', args)
 
-    def activity_page(self, project_id=None, include_finished=False, before=None, limit=30):
+    def activity_job(self, identifier):
+        rows = self.activity_page(include_finished=True, identifier=identifier)['items']
+        if not rows:
+            raise KeyError('Task not found')
+        return rows[0]
+
+    def activity_page(self, project_id=None, include_finished=False, before=None, limit=30, identifier=None):
         filters, args = [], []
+        if identifier:
+            filters.append('id=?')
+            args.append(identifier)
         if project_id:
             filters.append('project_id=?')
             args.append(project_id)
@@ -245,14 +254,19 @@ class Store:
         where = ' WHERE ' + ' AND '.join(filters) if filters else ''
         # Filtering and limiting happen before reading any snapshot fields.
         rows = self.all(f"""WITH page AS (
-            SELECT {JOB_SUMMARY},snapshot,error FROM jobs{where} ORDER BY created DESC,id DESC LIMIT ?
-        ) SELECT id,project_id,scene_id,kind,status,progress,created,substr(error,1,500) AS error,
+            SELECT {JOB_SUMMARY},snapshot,error,cancel_requested,comfy_prompt_id FROM jobs{where} ORDER BY created DESC,id DESC LIMIT ?
+        ) SELECT id,project_id,scene_id,kind,status,progress,created,substr(error,1,500) AS error,cancel_requested,
+            (comfy_prompt_id IS NOT NULL AND comfy_prompt_id!='') has_prompt,
+            json_extract(snapshot,'$.source_asset_id') source_asset_id,
             json_extract(snapshot,'$.scene_title') scene_title, json_extract(snapshot,'$.title') title,
             json_extract(snapshot,'$.production_id') production_id, json_extract(snapshot,'$.setup_probe') setup_probe,
             json_extract(snapshot,'$.pack_id') pack_id, json_extract(snapshot,'$.inputs.seconds') sample_seconds,
             json_extract(snapshot,'$.inputs.instrumental') sample_instrumental
             FROM page ORDER BY created DESC,id DESC""", (*args, limit + 1))
         items = rows[:limit]
+        if items:
+            from .activity_state import add_wait_context
+            add_wait_context(self, items)
         # Earlier master exports only carry the archived root project's ID.
         roots = {j['project_id'] for j in items if j['kind'] in ('master_export', 'outline') and not j['production_id']}
         if roots and self.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='productions'"):

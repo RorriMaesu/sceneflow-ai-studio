@@ -166,7 +166,7 @@ export function TimelinePreview({ value, stillIds }: { value: any; stillIds: Set
   const [playing, setPlaying] = useState(false);
   const [snap, setSnap] = useState(true);
   const [error, setError] = useState("");
-  const {starts, duration: total} = useMemo(() => cutPositions(value.clips), [value.clips]);
+  const {starts, duration: total} = useMemo(() => cutPositions(value.clips,value.settings), [value.clips,value.settings]);
   const clipKey = useMemo(() => JSON.stringify(value.clips), [value.clips]);
   let index = 0;
   for (let i = 0; i < starts.length; i++)

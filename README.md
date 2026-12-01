@@ -40,7 +40,7 @@ A browser may ask for local-network permission. The agent-served interface at `h
 
 ## Create a timed episode
 
-Open **New video** and choose **Episode with a target runtime**. Enter a premise, style and runtime. A 20-minute target starts with ten two-minute sequences. Edit the story beats yourself or request a draft from your connected local planning model. **Create episode plan** saves the plan. Approving it creates the sequence workspaces.
+Choose **Create a production** (or **Generate from an idea** on first launch), then select **Episode with a target runtime**. Enter a premise, style and runtime. A 20-minute target starts with ten two-minute sequences. Edit the story beats yourself or request a draft from your connected local planning model. **Create episode plan** saves the plan. Approving it creates the sequence workspaces.
 
 Open a sequence to review its shots, listen to scratch narration and choose the takes. In **Story**, save recurring cast, props and locations, then approve what actually happened at the end of the sequence. The next sequence can use that handoff. The episode workspace shows the target alongside the running time of finished sequence files. After exporting the sequences, open assembly to save the episode MP4.
 

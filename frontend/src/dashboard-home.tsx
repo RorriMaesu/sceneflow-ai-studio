@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, Link2, Play, Plus } from "lucide-react";
 import { request, useConnection } from "./api";
 import { nextStep, PAGE_NAMES } from "./flow";
+import { ImportFootageButton } from "./import-footage";
 import { projectLocation } from "./workspace-route";
 import type { Job, Project } from "./types";
 import type { ProductionSummary } from "./productions";
@@ -13,11 +14,14 @@ interface HomeProps {
   jobs: Job[];
   connect: () => void;
   openDraft: () => void;
+  importFootage: (file: File) => void;
+  busy: boolean;
+  canGenerate: boolean;
   openProject: (id: string, page?: string, sceneId?: string) => void;
   openProduction: (id: string) => void;
 }
 
-export function DashboardHome({ connected, project, production, jobs, connect, openDraft, openProject, openProduction }: HomeProps) {
+export function DashboardHome({ connected, project, production, jobs, connect, openDraft, importFootage, busy, canGenerate, openProject, openProduction }: HomeProps) {
   const token = useConnection((state) => state.token);
   const projectId = project?.id;
   const detail = useQuery<Project>({
@@ -31,7 +35,7 @@ export function DashboardHome({ connected, project, production, jobs, connect, o
     enabled: !!detail && !detail.scenes.length && !production && connected,
   }).data;
   const remembered = projectId ? projectLocation(projectId) : undefined;
-  const next = detail && nextStep(detail, jobs);
+  const next = detail && nextStep(detail, jobs, canGenerate);
   const pendingStory = detail && proposals?.proposals.some((p) => p.status === "pending" && p.base_revision === detail.revision);
   const suggested = pendingStory ? { page: "AI Director", label: "Review your suggested scenes", sceneId: undefined } : next;
   const lastScene = detail?.scenes.find((scene) => scene.id === remembered?.sceneId);
@@ -61,11 +65,12 @@ export function DashboardHome({ connected, project, production, jobs, connect, o
   return <section className="hero home-welcome">
     <div className="hero-copy">
       <h1>{connected ? "What would you like to make?" : "Connect your local studio"}</h1>
-      <p>{connected ? "Start with a short video, show, movie or music video." : "Open START_STUDIO on your PC, then pair this browser with its code. You can draft an idea here while your studio is offline."}</p>
+      <p>{connected ? "Edit a clip you already have, or plan a production from a story idea." : "Open START_STUDIO on your PC, then pair this browser with its code. You can draft an idea here while your studio is offline."}</p>
       <div className="hero-actions">
-        <button className="button primary" onClick={connected ? openDraft : connect}>
+        {connected && <ImportFootageButton primary onFile={importFootage} busy={busy} />}
+        <button className={connected ? "button" : "button primary"} onClick={connected ? openDraft : connect}>
           {connected ? <Plus size={17} /> : <Link2 size={17} />}
-          {connected ? "Create a production" : "Connect Studio"}
+          {connected ? "Generate from an idea" : "Connect Studio"}
         </button>
         {!connected && <button className="button" onClick={openDraft}>Draft an idea</button>}
       </div>

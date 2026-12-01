@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .config import ALLOWED_ORIGINS, PHASE, PORT, ROOT, VERSION, rotate_pair_code, save_settings, settings
+from .config import ALLOWED_ORIGINS, PHASE, PORT, ROOT, VERSION, installation_id, rotate_pair_code, save_settings, settings
 from .resources import resources, services
 from .security import check_origin, pair, require_session, ticket, verify_ticket
 from .store import Conflict, db
@@ -117,7 +117,8 @@ class SceneEdit(Strict):
 
 @app.get('/api/health')
 async def health():
-    return {'service': 'SceneFlow Studio Agent', 'version': VERSION, 'phase': PHASE, 'pairing_required': True}
+    return {'service': 'SceneFlow Studio Agent', 'version': VERSION, 'phase': PHASE,
+            'pairing_required': True, 'installation_id': installation_id(ROOT)}
 
 
 def validate_workflows(values):
@@ -263,8 +264,8 @@ async def activity(project_id: str | None = None, include_finished: bool = False
 
 
 @app.get('/api/activity/jobs/{identifier}')
-async def activity_detail(identifier: str, session=Depends(require_session)):
-    return db.job_detail(identifier)
+async def activity_detail(identifier: str, summary: bool = False, session=Depends(require_session)):
+    return db.activity_job(identifier) if summary else db.job_detail(identifier)
 
 
 @app.get('/api/assets')

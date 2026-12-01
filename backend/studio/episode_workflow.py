@@ -36,6 +36,7 @@ class Create(Timing):
     premise: str = Field(default='', max_length=4000)
     style: str = Field(default='', max_length=3000)
     production_id: str | None = None
+    season: int = Field(default=1, ge=1, le=100)
 
 
 class Beat(Strict):
@@ -49,6 +50,7 @@ class Outline(Strict):
 
 class Plan(Timing):
     revision: int = Field(ge=0)
+    plan_revision: int | None = Field(default=None, ge=0)
     beats: list[Beat] | None = Field(default=None, max_length=500)
     style: str | None = Field(default=None, max_length=3000)
 
@@ -69,7 +71,7 @@ class Advance(Revision):
 
 
 def migrate():
-    if db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_workflows'"):
+    if db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_plan_versions'"):
         return
     productions.migrate(db)
     with db.connect(True) as con:
@@ -84,6 +86,8 @@ def migrate():
             CREATE TABLE IF NOT EXISTS episode_beat_proposals(
                 id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, revision INTEGER NOT NULL, job_id TEXT UNIQUE, beats TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS episode_proposals_revision ON episode_beat_proposals(episode_id,revision);
+            CREATE TABLE IF NOT EXISTS episode_plan_versions(episode_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+            INSERT OR IGNORE INTO episode_plan_versions SELECT episode_id, revision FROM episode_workflows;
         ''')
 
 
@@ -137,13 +141,15 @@ def require_revision(row, revision):
 def write_plan(con, episode_id, revision, target, length, style, slots, paused=False):
     con.execute('INSERT OR REPLACE INTO episode_workflows VALUES(?,?,?,?,?,?,0,?)',
                 (episode_id,revision,target,length,style,encode(slots),int(paused)))
+    con.execute('INSERT OR REPLACE INTO episode_plan_versions VALUES(?,?)',(episode_id,revision))
 
 
 def create(body):
     migrate()
     if not body.title.strip():
         raise ValueError('Give this episode a title.')
-    signature = digest(body.model_dump(exclude={'request_id'}))
+    # Season one predates this field. Keep old request signatures replayable.
+    signature = digest(body.model_dump(exclude={'request_id','season'} if body.season==1 else {'request_id'}))
     slots = slots_for(body.target_seconds,body.sequence_seconds,[])
     with db.connect(True) as con:
         old = con.execute('SELECT * FROM episode_creation_requests WHERE request_id=?',(body.request_id,)).fetchone()
@@ -162,9 +168,11 @@ def create(body):
             parent = {'id':uid(),'title':body.title,'root_project_id':root}
             con.execute('INSERT INTO productions VALUES(?,?,?,?,?,?,?,?,?)',
                         (parent['id'],body.title,'series',body.premise,'',1,root,now(),now()))
-        number = con.execute('SELECT COALESCE(MAX(number),0)+1 FROM production_episodes WHERE production_id=? AND season=1',
-                             (parent['id'],)).fetchone()[0]
-        episode_id = productions._episode(con,parent,1,number,body.title,body.premise)
+        number = con.execute('SELECT COALESCE(MAX(number),0)+1 FROM production_episodes WHERE production_id=? AND season=?',
+                             (parent['id'],body.season)).fetchone()[0]
+        if number>10000:
+            raise ValueError('This season already has 10,000 episodes. Choose another season.')
+        episode_id = productions._episode(con,parent,body.season,number,body.title,body.premise)
         write_plan(con,episode_id,1,body.target_seconds,body.sequence_seconds,body.style,slots)
         con.execute('UPDATE productions SET revision=revision+1,updated=? WHERE id=?',(now(),parent['id']))
         con.execute('INSERT INTO episode_creation_requests VALUES(?,?,?,?)',(body.request_id,signature,parent['id'],episode_id))
@@ -176,10 +184,15 @@ def save_plan(production_id,episode_id,body):
     with db.connect(True) as con:
         _,existing = episode_info(production_id,episode_id)
         row = plan_row(episode_id)
-        require_revision(row,body.revision)
+        if body.plan_revision is None:
+            require_revision(row,body.revision)
+        else:
+            version=con.execute('SELECT revision FROM episode_plan_versions WHERE episode_id=?',(episode_id,)).fetchone()
+            if (version['revision'] if version else 0)!=body.plan_revision:
+                raise Conflict('The saved beats changed. Review the new version before saving your draft.')
         slots = slots_for(body.target_seconds,body.sequence_seconds,existing,json.loads(row['slots']) if row else [],body.beats)
         style = body.style if body.style is not None else (row['style'] if row else '')
-        write_plan(con,episode_id,body.revision+1,body.target_seconds,body.sequence_seconds,style,slots,bool(row and row['paused']))
+        write_plan(con,episode_id,(row['revision'] if row else 0)+1,body.target_seconds,body.sequence_seconds,style,slots,bool(row and row['paused']))
     return status(production_id,episode_id)
 
 
@@ -192,9 +205,13 @@ def approve(production_id,episode_id,revision):
     with db.connect(True) as con:
         episode,existing = episode_info(production_id,episode_id)
         row = plan_row(episode_id)
-        if not row:
-            raise ValueError('Save the timing plan first.')
         require_revision(row,revision)
+        if not row:
+            slots=slots_for(DEFAULT_TARGET,DEFAULT_SEQUENCE,existing)
+            write_plan(con,episode_id,0,DEFAULT_TARGET,DEFAULT_SEQUENCE,'',slots)
+            row=con.execute('SELECT * FROM episode_workflows WHERE episode_id=?',(episode_id,)).fetchone()
+        if row['paused']:
+            raise Conflict('Resume the episode before approving its plan.')
         slots = json.loads(row['slots'])
         if len(existing)>len(slots):
             raise Conflict('Sequences were added. Review an updated allocation.')
@@ -255,6 +272,7 @@ def sequence_state(project,slot,approved,*,shot_detail=False):
     from . import story_memory
     scenes = [s for s in project['scenes'] if not s['body'].get('disabled')]
     with db.connect() as con:
+        con.execute('BEGIN')
         memory=story_memory.context_signature(con,project['id'])
         shot_revisions=[]
         if story_memory.exists(con,'story_shots'):
@@ -265,7 +283,9 @@ def sequence_state(project,slot,approved,*,shot_detail=False):
     signature = digest([slot,[(s['id'],s['revision_id']) for s in scenes],memory,shot_revisions,
                         {k:project['settings'].get(k) for k in render_fields}])
     if shot_detail:
-        return {'shot_signature':signature,'shots':[
+        with db.connect() as con:
+            source_review=story_memory.first_stale_shot(con,project['id'])
+        return {'shot_signature':signature,'source_review':source_review,'shots':[
             {'id':s['id'],'title':s['title'],'summary':s['body'].get('summary',''),
              'image_prompt':s['body'].get('image_prompt',''),'video_prompt':s['body'].get('video_prompt',''),
              'duration':s['body'].get('duration',3)} for s in scenes]}
@@ -324,6 +344,12 @@ def sequence_state(project,slot,approved,*,shot_detail=False):
         if latest and latest['kind']=='export' and latest['status'] in {'failed','needs_attention'}:
             return step('Review the last export','activity',job_id=latest['id'])
         return step('Export the saved sequence cut','export')
+    if shot_revisions:
+        with db.connect() as con:
+            con.execute('BEGIN')
+            changed_source=story_memory.first_stale_shot(con,project['id'])
+        if changed_source:
+            return step('Review changed story sources','review_sources',scene_id=changed_source['scene_id'],source_review=changed_source)
     if latest and latest['status'] in {'failed','needs_attention','awaiting_review'} and not complete and not reviews:
         return step('Review the last task','activity',job_id=latest['id'])
     if proposal: return step('Review proposed shots','review_shots',proposal_id=proposal['id'],page='AI Director')
@@ -384,7 +410,9 @@ def status(production_id,episode_id):
     job = db.one("""SELECT id,status,error FROM jobs WHERE project_id=? AND kind='outline'
                     AND json_extract(snapshot,'$.episode_beats')=? AND json_extract(snapshot,'$.beat_signature')=?
                     ORDER BY created DESC LIMIT 1""",(parent['root_project_id'],episode_id,beat_signature))
-    return {'production_id':production_id,'episode_id':episode_id,'revision':rev,'title':episode['title'],'premise':episode['summary'],
+    version=db.one('SELECT revision FROM episode_plan_versions WHERE episode_id=?',(episode_id,))
+    return {'production_id':production_id,'episode_id':episode_id,'revision':rev,'plan_revision':version['revision'] if version else 0,
+            'season':episode['season'],'number':episode['number'],'title':episode['title'],'premise':episode['summary'],
             'style':row['style'] if row else '', 'target_seconds':target,'sequence_seconds':length,'approved':approved,'paused':paused,
             'sequences':sequence_rows,'actual_seconds':actual,'duration_delta_seconds':actual-target,'ready':ready,
             'generation_estimate':estimate(db,episode_id,remaining_shots),
@@ -400,6 +428,8 @@ def advance(production_id,episode_id,body):
         seq=next((s for s in state['sequences'] if s['project_id']==body.project_id),None)
         if not seq:
             raise ValueError('Choose a sequence in the reviewed episode.')
+        if seq['next_action']=='review_sources' and body.action in {'produce','approve_shots'}:
+            raise Conflict('Review the changed story source for '+seq['source_review']['shot']+' before approving or creating shots.')
         if body.action=='approve_shots' and body.shot_signature!=seq.get('shot_signature'):
             raise Conflict('The shot plan changed. Review the current camera and motion directions.')
         if body.action!=seq['next_action']:
@@ -456,11 +486,13 @@ def job_held(store,job,snapshot):
 
 def set_pause(production_id,episode_id,revision,paused):
     migrate()
-    episode_info(production_id,episode_id)
+    _,existing=episode_info(production_id,episode_id)
     with db.connect(True) as con:
         row=con.execute('SELECT * FROM episode_workflows WHERE episode_id=?',(episode_id,)).fetchone()
         if not row:
-            raise ValueError('Save the episode plan first.')
+            require_revision(row,revision)
+            write_plan(con,episode_id,0,DEFAULT_TARGET,DEFAULT_SEQUENCE,'',slots_for(DEFAULT_TARGET,DEFAULT_SEQUENCE,existing))
+            row=con.execute('SELECT * FROM episode_workflows WHERE episode_id=?',(episode_id,)).fetchone()
         if row['revision']!=revision and not (row['revision']==revision+1 and bool(row['paused'])==paused):
             raise Conflict('The workflow changed. Refresh the episode.')
         if bool(row['paused'])!=paused:
@@ -521,6 +553,14 @@ async def execute_beats(job,snapshot):
 @router.post('/episode-workflows')
 def create_workflow(body:Create,session=Depends(require_session)):
     return create(body)
+
+
+@router.get('/episode-workflows/requests/{request_id}')
+def creation_receipt(request_id:str,session=Depends(require_session)):
+    migrate()
+    receipt=db.one("""SELECT r.production_id,r.episode_id,e.title,e.season,e.number FROM episode_creation_requests r
+                      JOIN production_episodes e ON e.id=r.episode_id WHERE r.request_id=?""",(request_id,))
+    return {'created':bool(receipt),**(receipt or {})}
 
 
 @router.get(path)

@@ -71,7 +71,9 @@ def test_confirmed_comfy_oom_survives_restart_parks_only_matching_and_resumes(en
     assert store.one('SELECT status,error FROM jobs WHERE id=?',(failed['id'],))['error'].startswith(recovery.FAILURE)
     later = make_job(project, scenes[1])
     assert production.Dispatcher().next_job()['id'] == foreign['id']
-    assert recovery.recovery(store, sibling['id'])['incident_id'] == failed['id']
+    held = recovery.recovery(store, sibling['id'])
+    assert held['incident_id'] == failed['id']
+    assert held['scene_title'] == scenes[0]['title']
     assert recovery.recovery(store, later['id'])['held']
     assert not recovery.recovery(store, foreign['id'])['held']
     assert recovery.resume(failed['id']) == {'resumed':True}

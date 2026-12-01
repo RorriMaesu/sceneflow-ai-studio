@@ -77,11 +77,14 @@ async def cancel(identifier:str,session=Depends(require_session)):
     if not job:
         raise KeyError('Job not found')
     if job['status'] in ['queued','awaiting_review']:
-        update_job(identifier,'cancelled',finished=now())
-        return {'cancelled':True}
+        if db.execute("""UPDATE jobs SET status='cancelled',finished=?,error=NULL
+                         WHERE id=? AND status IN ('queued','awaiting_review')""", (now(),identifier)):
+            db.event('job.updated',{'job_id':identifier,'project_id':job['project_id'],'scene_id':job['scene_id'],'status':'cancelled'})
+            return {'cancelled':True,'detail':'This waiting task was stopped.'}
+        job=db.one('SELECT * FROM jobs WHERE id=?',(identifier,))
     if job['status']=='running' and job['kind'] in {'speech','music','effects','transcribe','align','export','master_export'}:
-        db.execute('UPDATE jobs SET cancel_requested=1 WHERE id=?',(identifier,))
-        return {'cancelled':False,'detail':'Stopping this Studio-owned sound task; the queue waits until its process has stopped.'}
+        requested = db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=? AND status='running'",(identifier,))
+        return {'cancelled':False,'stop_requested':bool(requested),'detail':'Waiting for the worker to stop.' if requested else 'The task has already finished.'}
     if job['status'] not in ACTIVE or job['kind'] not in ['image','video'] or not job['comfy_prompt_id']:
         raise HTTPException(409,'This job cannot be cancelled from its current state.')
     try:
@@ -96,7 +99,7 @@ async def cancel(identifier:str,session=Depends(require_session)):
                 db.execute('UPDATE jobs SET cancel_requested=0 WHERE id=?',(identifier,))
                 return {'cancelled':False,'detail':'The job finished before cancellation.'}
             db.execute('UPDATE jobs SET error=? WHERE id=?',('Cancellation requested for this Studio-owned prompt.',identifier))
-            return {'cancelled':True}
+            return {'cancelled':True,'stop_requested':True,'detail':'The render worker received your stop request.'}
     except httpx.HTTPError:
         raise HTTPException(503,'Targeted cancellation could not be confirmed. Studio will keep checking the original job and will not issue a global interrupt.')
 
@@ -152,6 +155,14 @@ async def download_ticket(identifier:str,session=Depends(require_session)):
     asset,path=export_asset(identifier)
     value=ticket(session,'download',identifier,ttl=1800)
     return {'url':f'/api/downloads/{identifier}?ticket={value}'}
+
+
+@router.post('/assets/{identifier}/recreate')
+async def recreate_video(identifier:str,session=Depends(require_session)):
+    from .exports import recreate_export
+    job=recreate_export(identifier)
+    row=db.one("SELECT id FROM assets WHERE job_id=? AND kind='export' ORDER BY created DESC LIMIT 1",(job['id'],)) if job['status']=='completed' else None
+    return {'job_id':job['id'],'status':job['status'],'asset_id':row['id'] if row else None}
 
 
 @router.get('/downloads/{identifier}')

@@ -82,6 +82,8 @@ import { StudioSetup } from "./studio-setup";
 import { SoundStudio } from "./sound-studio";
 import { ProductionsHub,ProductionNavigator } from './productions';
 import type { ProductionSummary } from "./productions";
+import { importProjectFootage } from "./import-footage";
+import { StudioSearchResults } from "./studio-search";
 import { DashboardHome } from "./dashboard-home";
 import { EpisodeWorkspace } from "./episode-workspace";
 import { StoryMemory } from "./story-memory";
@@ -337,6 +339,16 @@ function Studio() {
   const openEpisode = (productionId: string, episodeId: string) => {
     if (navigate({page:"Episode", productionId, episodeId, projectId:"", sceneId:"", assembly:false})) setSidebar(false);
   };
+  const openActivity = (jobId?: string) => {
+    if (navigate({page: "Generation Queue", jobId, sceneId: "", productionId: "", assembly: false})) setSidebar(false);
+  };
+  const openApproval = (projectId: string, sceneId: string | null, approvalKind: "storyboard" | "photo", assetId?: string | null) => {
+    const scene = approvalKind === "photo" ? sceneId || "" : "";
+    if (navigate({page: approvalKind === "photo" ? "Image Studio" : "Storyboard", projectId, sceneId: scene, approvalKind, assetId: assetId || undefined})) setSidebar(false);
+  };
+  const openStorySources = (projectId: string, sceneId: string) => {
+    if (navigate({page: "Storyboard", projectId, sceneId, approvalKind: "story"})) setSidebar(false);
+  };
   const setSelected = (id: string) => navigate({ sceneId: id });
   const boot = useQuery<Bootstrap>({
     queryKey: ["bootstrap", connection.token, connection.url, active],
@@ -361,6 +373,8 @@ function Studio() {
   const project = projectQuery.data;
   const data = boot.data;
   const connected = !!connection.token && !!data && !boot.isError;
+  const canGenerate = connected && !!data?.services.comfy.connected &&
+    ["text_to_image", "image_to_video"].every(task=>models.data?.some(w=>w.task===task && w.status==="ready"));
   const productions = useQuery<ProductionSummary[]>({
     queryKey: ["productions", connection.token],
     queryFn: () => request("/api/productions"),
@@ -511,6 +525,14 @@ function Studio() {
       socket?.close();
     };
   }, [connection.token, connection.url]);
+  const importFootage = (file: File, existingProject?: Project, sceneId?: string) => act(async () => {
+    try {
+      const saved = await importProjectFootage(file, existingProject, sceneId, id => choose(id, "Timeline"));
+      choose(saved.projectId, "Timeline", saved.sceneId);
+    } finally {
+      await cache.invalidateQueries({queryKey: ["project"]});
+    }
+  }, "Footage imported.");
   async function newProject(
     title: string,
     brief: string,
@@ -521,7 +543,8 @@ function Studio() {
       return act(async()=>{
         const parent = creationDraft.startsWith("episode.") ? creationDraft.slice("episode.".length) : "";
         const result = await request<{production_id:string; episode_id:string}>("/api/episode-workflows", {
-          request_id: options.requestId, title, premise: brief.trim(), style: options.style || "",
+          request_id: options.requestId, ...(options.season && options.season > 1 ? {season: options.season} : {}),
+          title, premise: brief.trim(), style: options.style || "",
           target_seconds: (options.episodeMinutes || 20)*60, sequence_seconds: options.sequenceSeconds || 120,
           ...(parent && {production_id:parent}),
         });
@@ -678,21 +701,20 @@ function Studio() {
     );
   }
   useEffect(() => {
+    if (route.approvalKind || route.jobId) return;
     window.scrollTo(0, 0);
     const heading = document.querySelector<HTMLElement>("main h1, main h2");
     if (heading) {
       heading.tabIndex = -1;
       heading.focus({ preventScroll: true });
     }
-  }, [page, active]);
+  }, [page, active, route.approvalKind, route.jobId]);
   useEffect(() => {
-    if (scene && ["Storyboard", "Image Studio", "Video Studio"].includes(page))
-      requestAnimationFrame(() =>
-        document
-          .querySelector(".scene-editor")
-          ?.scrollIntoView({ block: "start" }),
-      );
-  }, [scene?.id, page]);
+    if (!route.approvalKind && scene && ["Storyboard", "Image Studio", "Video Studio"].includes(page)) {
+      const frame = requestAnimationFrame(() => document.querySelector(".scene-editor")?.scrollIntoView({block:"start"}));
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [scene?.id, page, route.approvalKind]);
   useEffect(() => {
     if (problem && !newOpen && !pairOpen) {
       const banner = document.querySelector<HTMLElement>(".problem-banner");
@@ -856,6 +878,7 @@ function Studio() {
               ) : page === "Overview" ? (
                 <>
                   <DashboardHome connected={connected} project={resumeProject} production={resumeProduction}
+                    importFootage={file=>importFootage(file)} busy={busy} canGenerate={canGenerate}
                     jobs={jobs} connect={() => setPairOpen(true)} openDraft={() => openIdea()}
                     openProject={choose} openProduction={(id) => {
                       openProduction(id);
@@ -1015,12 +1038,13 @@ function Studio() {
                 </>
               ) : page === "Episode" ? (
                 connected ? <EpisodeWorkspace key={route.episodeId} productionId={route.productionId} episodeId={route.episodeId}
-                  act={act} busy={busy} canUseModel={!!data.services.ollama.connected} openProject={choose} openProduction={openProduction} openActivity={()=>go("Generation Queue")} renderMedia={a=><Media asset={a}/>}/> :
+                  act={act} busy={busy} canUseModel={!!data.services.ollama.connected} openProject={choose} openProduction={openProduction} openActivity={openActivity} openStorySources={openStorySources} renderMedia={a=><Media asset={a}/>}/> :
                   <Empty title="Connect your studio to reopen this episode" description="The episode and its checkpoints are saved on your PC." action={<Button primary onClick={()=>setPairOpen(true)}>Connect Studio</Button>}/>
               ) : page === "Help" ? (
                 <HelpPage go={go} />
               ) : page === "Generation Queue" ? (
                 <ActivityPage
+                  openEpisode={openEpisode} focusedJobId={route.jobId} openActivity={openActivity} openApproval={openApproval}
                   projects={data?.projects || []}
                   legacyJobs={data && !data.compact_jobs ? jobs : undefined}
                   act={act}
@@ -1101,6 +1125,7 @@ function Studio() {
                   <ProductionNavigator projectId={project.id} choose={choose} openEpisode={openEpisode}/>
                   <ProjectSteps project={project} page={page} go={go} />
                   <NextStep
+                    canGenerate={canGenerate} importFootage={(file,sceneId)=>importFootage(file,project,sceneId)}
                     project={project}
                     openScene={(id, step) => go(step, id)}
                     jobs={jobs}
@@ -1111,7 +1136,8 @@ function Studio() {
                   />
                   {page === "Storyboard" && (
                     <><StoryGuide project={project} go={go} act={act} />
-                      <StoryMemory key={project.id} project={project} act={act} go={go} choose={choose} initialScene={selected}/></>
+                      <StoryMemory key={project.id} project={project} act={act} go={go} choose={choose} initialScene={selected}
+                        openStorySources={openStorySources} focusSceneId={route.approvalKind==="story" ? selected : undefined}/></>
                   )}
                   {['Storyboard','Timeline'].includes(page) && <SoundStudio key={project.id} project={project} act={act} renderMedia={(a)=><Media asset={a}/>} goSetup={()=>go('Setup')}/>}
                   {page === "Image Studio" && (
@@ -1122,7 +1148,7 @@ function Studio() {
                       renderMedia={(a) => <Media asset={a} />}
                     />
                   )}
-                  <details className="project-advanced">
+                  <details className="project-advanced" open={route.approvalKind==="storyboard" || undefined}>
                     <summary>Video settings & advanced controls</summary>
                     <p>
                       {MODES.find((m) => m.id === project.mode)?.description}{" "}
@@ -1130,6 +1156,7 @@ function Studio() {
                       {project.settings.qa_enabled ? "on" : "off"}.
                     </p>
                     <ProductionSettings
+                      approvalFocus={route.approvalKind==="storyboard"}
                       key={project.id}
                       project={project}
                       workflows={models.data || []}
@@ -1305,6 +1332,7 @@ function Studio() {
                       </section>
                       {scene && (
                         <SceneInspector
+                          approvalAssetId={route.approvalKind==="photo" ? route.assetId : undefined}
                           key={scene.id}
                           scene={scene}
                           project={project}
@@ -1397,6 +1425,7 @@ function Studio() {
         <div hidden={pairOpen}><NewVideoWizard
           key={creationDraft}
           draftKey={creationDraft}
+          openRecoveredEpisode={(productionId,episodeId)=>{openEpisode(productionId,episodeId);setNewOpen(false);}}
           productionTitle={productions.data?.find(p=>creationDraft==="episode."+p.id)?.title}
           visualWorkflows={data?.services.comfy.connected ? models.data : []}
           onConnect={() => setPairOpen(true)}
@@ -1406,7 +1435,7 @@ function Studio() {
           close={() => setNewOpen(false)}
           create={(v) => newProject(v.title, v.brief, false, v)}
           busy={busy}
-          models={data?.services.ollama.models || []}
+          canUseModel={connected && !!data?.services.ollama.connected}
         /></div>
       )}
       {searchOpen && (
@@ -1422,46 +1451,16 @@ function Studio() {
               <Search size={19} />
               <input
                 autoFocus
+                aria-label="Search productions, episodes, sequences and tools"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search projects and studio tools…"
+                placeholder="Search productions, episodes, sequences and tools"
               />
               <kbd>ESC</kbd>
             </div>
-            {(data?.projects || [])
-              .filter((p) =>
-                p.title.toLowerCase().includes(search.toLowerCase()),
-              )
-              .map((p) => (
-                <button
-                  key={p.id}
-                  onClick={() => {
-                    choose(p.id);
-                    setSearchOpen(false);
-                  }}
-                >
-                  <Folder size={17} />
-                  {p.title}
-                  <ArrowRight size={14} />
-                </button>
-              ))}
-            {SEARCH_NAV.filter((n) =>
-              (PAGE_NAMES[n[0]] || n[0])
-                .toLowerCase()
-                .includes(search.toLowerCase()),
-            ).map(([name, Icon]) => (
-              <button
-                key={name}
-                onClick={() => {
-                  go(name);
-                  setSearchOpen(false);
-                }}
-              >
-                <Icon size={17} />
-                {PAGE_NAMES[name] || name}
-                <ArrowRight size={14} />
-              </button>
-            ))}
+            <StudioSearchResults query={search} connected={connected} projects={data?.projects || []}
+              tools={SEARCH_NAV} projectId={active} choose={choose} go={go} openEpisode={openEpisode}
+              openProduction={openProduction} close={()=>setSearchOpen(false)} clear={()=>setSearch("")}/>
           </div>
         </div>
       )}
@@ -1595,6 +1594,7 @@ function PairDialog({
   );
 }
 function SceneInspector({
+  approvalAssetId,
   scene,
   project,
   workflows,
@@ -1605,6 +1605,7 @@ function SceneInspector({
   busy,
   askDirector,
 }: {
+  approvalAssetId?: string;
   scene: Scene;
   project: Project;
   workflows: Workflow[];
@@ -1654,6 +1655,12 @@ function SceneInspector({
       return saved;
     }, "Scene changes saved.");
   const [tab, setTab] = useState(view === "story" ? "Direction" : "Takes");
+  useEffect(() => {
+    if (!approvalAssetId) return;
+    setTab("Takes");
+    const frame = requestAnimationFrame(() => document.getElementById("review-take-"+approvalAssetId)?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [approvalAssetId, view]);
   const versions = scene.assets.filter(
     (a) =>
       (view === "story"
@@ -1924,7 +1931,8 @@ function SceneInspector({
             )}
             {versions.length ? (
               versions.map((a, index) => (
-                <div className="take" key={a.id}>
+                <div className="take" key={a.id} id={"review-take-"+a.id} tabIndex={-1}>
+                  {a.id === approvalAssetId && <Badge>Photo requested for this task</Badge>}
                   <h3>
                     {a.kind === "image" ? "Photo" : "Clip"} version{" "}
                     {versions.length - index}
@@ -2311,7 +2319,7 @@ function ModelsPage({
                 {w.task === "image_to_video" ? <Video /> : <ImageIcon />}
               </div>
               <Badge tone={w.status === "ready" ? "green" : ""}>
-                {w.tested ? "Generation verified" : w.status}
+                {w.tested && w.status === "ready" ? "Generation verified" : w.status}
               </Badge>
               <h3>{w.name}</h3>
               <p>

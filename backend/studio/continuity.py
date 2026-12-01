@@ -113,11 +113,16 @@ async def correct(identifier:str,body:Correction,session=Depends(require_session
 
 @router.get('/projects/{identifier}/exports')
 async def project_exports(identifier:str,page:int=1,session=Depends(require_session)):
-    from .exports import embedded_caption_revision
+    from .exports import embedded_caption_revision,export_file_status
     db.project(identifier)
     if not 1<=page<=100000:raise ValueError('Choose a valid export history page.')
     rows=db.all("SELECT * FROM assets WHERE project_id=? AND kind='export' ORDER BY created DESC,id DESC LIMIT 21 OFFSET ?",(identifier,(page-1)*20))
-    for row in rows:row['metadata']=json.loads(row['metadata']);row.pop('path',None)
+    for row in rows:
+        row['file_status']=export_file_status(row)
+        row['can_recreate']=row['file_status']=='missing' and bool(db.one(
+            "SELECT 1 FROM jobs WHERE id=? AND project_id=? AND kind IN ('export','master_export') AND json_array_length(snapshot,'$.timeline.clips')>0",
+            (row['job_id'],identifier)))
+        row['metadata']=json.loads(row['metadata']);row.pop('path',None)
     return {'items':rows[:20],'page':page,'has_more':len(rows)>20,'caption_revision':embedded_caption_revision(db,identifier),
             'total':db.one("SELECT COUNT(*) n FROM assets WHERE project_id=? AND kind='export'",(identifier,))['n']}
 

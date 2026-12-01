@@ -4,7 +4,7 @@ from unittest.mock import patch
 import pytest
 
 from .test_foundation import connected
-from studio.config import VERSION
+from studio.config import VERSION, installation_id
 
 
 def test_studio_reads_reach_api_before_frontend_fallback(connected):
@@ -62,7 +62,7 @@ def test_windows_launch_keeps_model_selection_and_portable_comfy_paths(
     monkeypatch.setattr(launch.shutil, 'which', lambda _: str(ollama))
     monkeypatch.setattr(launch.sys, 'argv', ['launch.py', '--quiet', '--no-browser'])
     monkeypatch.setattr(launch, 'rotate_pair_code', lambda: 'test-code')
-    health = {'service': 'SceneFlow Studio Agent', 'version': VERSION}
+    health = {'service': 'SceneFlow Studio Agent', 'version': VERSION, 'installation_id': installation_id(root)}
     monkeypatch.setattr(launch, 'get', lambda url: health if url.endswith('/api/health') else None)
     with patch.object(launch.subprocess, 'Popen') as spawn:
         launch.main()
@@ -73,3 +73,45 @@ def test_windows_launch_keeps_model_selection_and_portable_comfy_paths(
     assert ollama_call.args[0] == [str(ollama), 'serve']
     assert ollama_call.kwargs['env'].get('OLLAMA_MODELS') == (str(tmp_path / expected) if expected else None)
     assert not (root / 'models').exists()
+
+
+@pytest.mark.parametrize('when', ['before_launch', 'during_startup'])
+def test_pairing_link_is_only_issued_for_the_current_installation(connected, tmp_path, monkeypatch, when):
+    from unittest.mock import Mock
+
+    with patch.dict(os.environ):
+        import launch
+
+    client, _, _ = connected
+    health = client.get('/api/health').json()
+    other_folder = tmp_path / 'Second installation'
+    assert health['installation_id'] != installation_id(other_folder)
+    monkeypatch.setattr(launch, 'root', other_folder)
+    monkeypatch.setattr(launch, 'settings', {'auto_start_comfy': False, 'auto_start_ollama': False})
+    monkeypatch.setattr(launch, 'get', Mock(side_effect=[health] if when == 'before_launch' else [None, health]))
+    with patch.object(launch, 'start') as start, patch.object(launch, 'rotate_pair_code') as rotate, patch.object(launch.webbrowser, 'open') as browser:
+        with pytest.raises(RuntimeError, match='another SceneFlow installation.*STOP_STUDIO'):
+            launch.main()
+        assert start.call_count == (when == 'during_startup')
+        rotate.assert_not_called()
+        browser.assert_not_called()
+
+
+def test_legacy_agent_requires_a_verified_listener(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import psutil
+
+    with patch.dict(os.environ):
+        import launch
+
+    monkeypatch.setattr(launch, 'root', tmp_path)
+    old_health = {'service': 'SceneFlow Studio Agent', 'version': 'older'}
+    process = Mock()
+    monkeypatch.setattr(launch, 'owned_process', lambda: process)
+    listener = SimpleNamespace(status=psutil.CONN_LISTEN, laddr=SimpleNamespace(port=launch.PORT))
+    process.net_connections.return_value = [listener]
+    launch.verify_installation(old_health)
+    listener.laddr.port += 1
+    with pytest.raises(RuntimeError, match='another SceneFlow installation'):
+        launch.verify_installation(old_health)

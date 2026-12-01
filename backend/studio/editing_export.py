@@ -148,7 +148,8 @@ def render(job,snapshot):
         return
     timeline=snapshot['timeline'];settings=timeline['settings'];clips=timeline['clips']
     width=int(settings.get('width',1920));height=int(settings.get('height',1080));fps=int(settings.get('fps',30))
-    durations=[round((float(c['trim_out'])-float(c.get('trim_in',0)))/float(c.get('speed',1))*fps)/fps for c in clips]
+    from .timeline_clock import clip_durations,transition_frames
+    durations=clip_durations(clips,fps)
     if min(durations)<1/fps:
         raise ValueError('A trimmed clip is shorter than one export frame.')
     expected=sum(durations)
@@ -217,7 +218,7 @@ def render(job,snapshot):
         fade_frames=0
         if transition!='cut':
             boundary_index=nodes[0]['last']
-            fade_frames=max(1,round(min(float(settings.get('transition_duration',.35)),durations[boundary_index]/3,durations[boundary_index+1]/3)*fps))
+            fade_frames=transition_frames(settings,durations[boundary_index],durations[boundary_index+1],fps)
             frames-=fade_frames
         def build(output):
             if transition=='cut':

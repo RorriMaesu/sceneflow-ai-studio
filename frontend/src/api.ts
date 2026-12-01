@@ -1,5 +1,7 @@
 import { create } from "zustand";
+import { useQuery } from "@tanstack/react-query";
 import { agentRequest } from "./agent-request";
+import { eligiblePlanningModels, type LanguageModel } from "./planning-models";
 
 interface Connection {
   url: string;
@@ -61,4 +63,15 @@ export async function upload(path: string, file: File) {
   const value = await response.json();
   if (!response.ok) throw new Error(value.detail);
   return value;
+}
+
+export function usePlanningModels(enabled: boolean) {
+  const token = useConnection(state => state.token);
+  const url = useConnection(state => state.url);
+  const query = useQuery({
+    queryKey: ["planning-models", url, token], enabled, staleTime: 60000,
+    queryFn: () => request<LanguageModel[]>("/api/language-models"),
+    select: eligiblePlanningModels,
+  });
+  return { models: enabled ? query.data || [] : [], isFetching: query.isFetching };
 }

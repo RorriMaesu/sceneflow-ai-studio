@@ -8,10 +8,11 @@ export function useRecoverableDraft<T>(
   revision: number,
   valid: (v: any) => boolean,
   legacy?: () => { value: T; revision: number } | null,
+  protectTab = false,
 ) {
   const [record, setRecord] = useState(() => {
     try {
-      const saved = readDraft<T>(localStorage, key, valid);
+      const saved = (protectTab && readDraft<T>(sessionStorage, key, valid)) || readDraft<T>(localStorage, key, valid);
       if (saved)
         return changed(saved.value, server)
           ? saved
@@ -43,6 +44,7 @@ export function useRecoverableDraft<T>(
   }, [key]);
   useEffect(() => {
     try {
+      if (protectTab) writeDraft(sessionStorage, key, record);
       writeDraft(localStorage, key, record);
       window.dispatchEvent(new Event("sceneflow-draft-changed"));
       setStorageError("");
@@ -81,6 +83,7 @@ export function useRecoverableDraft<T>(
       revision: base,
     };
     try {
+      if (protectTab) writeDraft(sessionStorage, key, next);
       writeDraft(localStorage, key, next);
       window.dispatchEvent(new Event("sceneflow-draft-changed"));
       setStorageError("");
@@ -94,8 +97,10 @@ export function useRecoverableDraft<T>(
   const acknowledgeSave = (value: T, savedRevision: number) => {
     // The user may have edited again, or reopened this scene while the save was pending.
     try {
-      const stored = readDraft<T>(localStorage, key, valid);
-      if (stored) writeDraft(localStorage, key, applySavedDraft(stored, record, value, savedRevision));
+      for (const storage of (protectTab ? [sessionStorage,localStorage] : [localStorage])) {
+        const stored = readDraft<T>(storage, key, valid);
+        if (stored) writeDraft(storage, key, applySavedDraft(stored, record, value, savedRevision));
+      }
     } catch {
       setStorageError("This browser could not update its protected draft.");
     }
@@ -106,6 +111,7 @@ export function useRecoverableDraft<T>(
   };
   return {
     value: record.value,
+    baseline: record.baseline,
     setValue,
     revision: record.revision,
     dirty,

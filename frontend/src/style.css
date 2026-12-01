@@ -1769,7 +1769,7 @@ main {
   outline: none;
   font-size: 13px;
 }
-.command-modal > button {
+.search-results section > button {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -1782,12 +1782,16 @@ main {
   color: #c4b8cf;
   border-radius: 7px;
 }
-.command-modal > button:hover {
+.search-results section > button:hover, .search-results section > button:focus-visible {
   background: #3a2e49;
 }
-.command-modal > button > svg:last-child {
+.search-results section > button > svg:last-child {
   margin-left: auto;
 }
+.search-results h3 { font-size: .82rem; margin: 1rem .85rem .25rem; color: #dbcbe6; }
+.search-results p, .search-results section > small { margin: .8rem; display: block; }
+.search-results button small { color: #b0a4bc; display: block; margin-top: .2rem; }
+.take:focus-visible { outline: 2px solid #bf92fa; outline-offset: 3px; }
 .spin {
   animation: spin 1s linear infinite;
 }
@@ -2843,6 +2847,9 @@ select {
 .scene-open .next-step,
 .scene-open .project-advanced {
   display: none;
+}
+.scene-open .project-advanced:has(.production-settings[data-approval-focus="true"]) {
+  display: block;
 }
 .story-workspace.with-inspector {
   grid-template-columns: 180px minmax(0, 1fr);

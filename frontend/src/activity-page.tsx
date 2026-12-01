@@ -1,8 +1,9 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { request, useConnection } from "./api";
 import type { Project, Job } from "./types";
 import {HardwareCalibration, JobBudget} from "./hardware-panel";
+import {activityJob,canStop,waitMessage,type ActivityJob,type ApprovalKind} from "./activity-task";
 const status: Record<string, string> = {
   completed: "Done",
   failed: "Needs review",
@@ -31,15 +32,6 @@ const kinds: Record<string, string> = {
   script: "Dialogue drafting",
   master_export: "Assemble production",
 };
-interface ActivityJob extends Job {
-  scene_title?: string;
-  title?: string;
-  setup_probe?: boolean;
-  production_id?: string;
-  pack_id?: string;
-  sample_seconds?: number;
-  sample_instrumental?: boolean | number;
-}
 interface ActivityResult {
   items: ActivityJob[];
   next_cursor: string | null;
@@ -84,6 +76,7 @@ export function ActivityPage({
   openProjectStep,
   goSetup,
   openProduction,
+  openEpisode, focusedJobId, openActivity, openApproval,
 }: {
   projects: Project[];
   legacyJobs?: Job[];
@@ -91,8 +84,15 @@ export function ActivityPage({
   openProjectStep: (id: string, page: string, sceneId?: string | null) => void;
   goSetup?: () => void;
   openProduction?: (id: string, assembly?: boolean) => void;
+  openEpisode?: (productionId:string, episodeId:string) => void;
+  focusedJobId?: string;
+  openActivity: (jobId?:string) => void;
+  openApproval: (projectId:string,sceneId:string|null,kind:ApprovalKind,assetId?:string|null) => void;
 }) {
   const {url, token} = useConnection();
+  const cache = useQueryClient();
+  const [stopPending,setStopPending] = useState<string[]>([]);
+  const [stopInfo,setStopInfo] = useState<{id:string;text:string}>();
   const [scope, setScope] = useState("all"),
     [showDone, setShowDone] = useState(false),
     [cursors, setCursors] = useState<string[]>([]),
@@ -106,28 +106,47 @@ export function ActivityPage({
       if (before) params.set("before", before);
       return request<ActivityResult>("/api/activity?" + params);
     },
-    enabled: !!token && !legacyJobs,
+    enabled: !!token && !legacyJobs && !focusedJobId,
     refetchInterval: 7000,
+  });
+  const focus = useQuery({
+    queryKey:["activity",url,token,"job",focusedJobId],
+    queryFn:()=>request<ActivityJob>(`/api/activity/jobs/${focusedJobId}?summary=true`),
+    enabled:!!focusedJobId && !!token && !legacyJobs,refetchInterval:5000,retry:false,
   });
   let shown = history.data?.items ?? [];
   let next = history.data?.next_cursor;
   if (legacyJobs) {
     const filtered = legacyJobs.filter(j => (scope === "all" || j.project_id === scope) && (showDone || !finished.has(j.status)));
     const start = before ? filtered.findIndex(j => j.id === before) + 1 : 0;
-    shown = filtered.slice(start, start + pageSize).map(j => ({
-      ...j, scene_title: j.snapshot?.scene_title, title: j.snapshot?.title,
-      production_id: j.snapshot?.production_id, setup_probe: j.snapshot?.setup_probe,
-      pack_id: j.snapshot?.pack_id, sample_seconds: j.snapshot?.inputs?.seconds,
-      sample_instrumental: j.snapshot?.inputs?.instrumental,
-    }));
+    shown = filtered.slice(start, start + pageSize).map(activityJob);
     next = filtered.length > start + pageSize ? shown[shown.length - 1].id : null;
+  }
+  if (focusedJobId) {
+    const job = legacyJobs ? legacyJobs.find(j=>j.id===focusedJobId) : focus.data;
+    shown = job ? [activityJob(job)] : [];
+    next = null;
+  }
+  const focusedCard = useRef<HTMLElement>(null);
+  const visibleFocus = focusedJobId && shown[0]?.id;
+  useEffect(()=>{ if (visibleFocus) focusedCard.current?.focus(); },[visibleFocus]);
+  async function stop(job: ActivityJob) {
+    setStopPending(old=>[...old,job.id]);
+    try {
+      const result=await request<{detail?:string;stop_requested?:boolean}>(`/api/jobs/${job.id}/cancel`,{});
+      const name=job.scene_title || job.title || kinds[job.kind] || "Studio task";
+      setStopInfo({id:job.id,text:name+" · "+(result.stop_requested ? "Stop requested." : result.detail || "Stop requested.")});
+      await cache.invalidateQueries({queryKey:["activity",url,token]});
+    } finally {setStopPending(old=>old.filter(id=>id!==job.id));}
   }
   const nextCursor = next;
   return (
     <section>
       <h1>Activity</h1>
       <p>See what is working, waiting, or ready for your review.</p>
-      {token && !legacyJobs && <HardwareCalibration/>}
+      {stopInfo && (!focusedJobId || focusedJobId===stopInfo.id) && <p role="status">{stopInfo.text}</p>}
+      {focusedJobId ? <button className="button" onClick={()=>openActivity()}>Back to all activity</button> : <>
+      {token && !legacyJobs && <HardwareCalibration openActivity={openActivity} goSetup={goSetup}/>}
       <div className="activity-filters">
         <label>
           Show activity for
@@ -148,13 +167,15 @@ export function ActivityPage({
           />
           Include finished and stopped work
         </label>
-      </div>
+      </div></>}
       {!token ? <p className="panel">Connect your studio to see its activity.</p> :
+        focusedJobId ? !legacyJobs && focus.isLoading ? <p role="status">Loading this task.</p> :
+          !shown.length && <p role="alert">This task could not be opened. {focus.error?.message} {!legacyJobs && <button className="button" onClick={()=>focus.refetch()}>Try again</button>}</p> :
         !legacyJobs && history.isError ? <p role="alert">Could not load activity. <button className="button" onClick={() => history.refetch()}>Try again</button></p> :
         !legacyJobs && history.isLoading ? <p role="status">Loading activity.</p> :
         !shown.length && <p className="panel">{showDone ? "No tasks on this page." : "Nothing is waiting or needs review here. Include finished work to see earlier tasks."}</p>}
       {shown.map((j) => (
-        <article className="panel activity-card" key={j.id}>
+        <article className="panel activity-card" key={j.id} tabIndex={focusedJobId ? -1 : undefined} ref={focusedJobId ? focusedCard : undefined}>
           <div>
             <strong>
               {kinds[j.kind] || "Studio task"} · {status[j.status] || j.status}
@@ -172,20 +193,20 @@ export function ActivityPage({
             </p>
           </div>
           {!["completed", "superseded", "cancelled"].includes(j.status) && (
-            <p>
-              {j.status === "failed"
-                ? "This task could not finish. Your earlier versions remain available."
-                : j.status === "needs_attention"
-                  ? "The original result is uncertain. Review it before starting another copy."
-                  : j.status === "awaiting_review"
-                    ? "Open the video and review the scene or planning proposal."
-                    : j.status === "queued"
-                      ? "Waiting for its turn, your review, or available resources."
-                      : ["speech","music","effects"].includes(j.kind) && !j.progress ? "Loading and creating sound. This can take several minutes; other graphics tasks wait their turn." : `${Math.round(j.progress * 100)}% of the current stage`}
+            <p role={j.cancel_requested ? "status" : undefined}>
+              {waitMessage(j) || (["speech","music","effects"].includes(j.kind) && !j.progress ? "Loading and creating sound. Other graphics tasks wait their turn." : `${Math.round(j.progress * 100)}% of the current stage`)}
             </p>
           )}
           <div className="button-row">
-            {j.setup_probe ? <button className="button" onClick={goSetup}>Open tool setup</button> :
+            {j.wait?.kind==="episode_paused" && openEpisode && <button className="button" onClick={()=>{if(j.wait?.kind==="episode_paused") openEpisode(j.wait.production_id,j.wait.episode_id);}}>Open paused episode</button>}
+            {j.wait?.kind==="project_paused" && <button className="button" onClick={()=>act(async()=>{
+              await request(`/api/projects/${j.project_id}/resume`,{});
+              await cache.invalidateQueries({queryKey:["activity",url,token]});
+            },"Project queue resumed.")}>Resume this project's queue</button>}
+            {j.wait?.kind==="dependency" && j.wait.status && <button className="button" onClick={()=>{if(j.wait?.kind==="dependency") openActivity(j.wait.job_id);}}>Review the earlier task</button>}
+            {j.approval_kind ? <button className="button primary" onClick={()=>openApproval(j.project_id,j.scene_id,j.approval_kind!,j.source_asset_id)}>
+              {j.approval_kind==="photo" ? "Review the required starting photo" : "Review storyboard and prompt approval"}
+            </button> : j.setup_probe ? <button className="button" onClick={goSetup}>Open tool setup</button> :
               ["outline", "master_export"].includes(j.kind) ? j.production_id && <button className="button"
                 onClick={() => openProduction?.(j.production_id!, j.kind === "master_export")}>
                 {j.kind === "master_export" ? "Open production assembly" : "Open production plan"}
@@ -206,33 +227,9 @@ export function ActivityPage({
                 Try again as a new version
               </button>
             )}
-            {j.status === "queued" && (
-              <button
-                className="button"
-                onClick={() =>
-                  act(
-                    () => request(`/api/jobs/${j.id}/cancel`, {}),
-                    "This waiting task was stopped.",
-                  )
-                }
-              >
-                Stop this waiting task
-              </button>
-            )}
-            {["submitted", "reconciling"].includes(j.status) &&
-              ["image", "video", "speech", "music", "effects", "transcribe", "align", "export", "master_export"].includes(j.kind) && (
-                <button
-                  className="button"
-                  onClick={() =>
-                    act(
-                      () => request(`/api/jobs/${j.id}/cancel`, {}),
-                      "Requested a stop for this task only.",
-                    )
-                  }
-                >
-                  Stop this task
-                </button>
-              )}
+            {canStop(j) && <button className="button" disabled={!!j.cancel_requested || stopPending.includes(j.id)} onClick={()=>act(()=>stop(j),"")}>
+              {j.cancel_requested || stopPending.includes(j.id) ? "Stopping…" : ["queued","awaiting_review"].includes(j.status) ? "Stop this waiting task" : "Stop this task"}
+            </button>}
           </div>
           {j.status === "needs_attention" && (
             <details>
@@ -268,11 +265,11 @@ export function ActivityPage({
               </button>
             </details>
           )}
-          {!legacyJobs && <JobBudget job={j} act={act}/>}
+          {!legacyJobs && <JobBudget job={j} act={act} openActivity={openActivity} focused={!!focusedJobId}/>}
           <TaskDetails job={j} legacyJob={legacyJobs ? j : undefined} act={act}/>
         </article>
       ))}
-      {(cursors.length > 0 || next) && <nav className="button-row" aria-label="Activity pages">
+      {!focusedJobId && (cursors.length > 0 || next) && <nav className="button-row" aria-label="Activity pages">
         <button className="button" disabled={!cursors.length} onClick={() => setCursors(old => old.slice(0, -1))}>Previous</button>
         <span>Page {cursors.length + 1}</span>
         <button className="button" disabled={!nextCursor} onClick={() => {if (nextCursor) setCursors(old => [...old, nextCursor]);}}>Next</button>

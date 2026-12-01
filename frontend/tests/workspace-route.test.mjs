@@ -8,10 +8,17 @@ test("reloading a review or production assembly restores its exact destination",
     "#page=Video+Studio&project=project-a&scene=scene-3",
     "#page=Overview&project=project-a&production=show-b&panel=assembly",
     "#page=Episode&production=show-b&episode=pilot",
+    "#page=Generation+Queue&job=held-42",
+    "#page=Image+Studio&project=p&scene=s&approval=photo&asset=take-4",
+    "#page=Storyboard&project=p&approval=storyboard",
+    "#page=Storyboard&project=p&scene=hand-off&approval=story",
   ]) assert.equal(routeHash(parseRoute(hash)), hash);
   assert.equal(parseRoute("#page=Timeline&project=bad%2Fid").page, "Overview");
   assert.equal(parseRoute("#page=Settings&scene=unrelated").sceneId, "");
   assert.equal(parseRoute("#page=Episode&episode=unowned").page, "Overview");
+  assert.equal(parseRoute("#page=Help&job=held-42").jobId, undefined);
+  assert.equal(parseRoute("#page=Storyboard&project=p&approval=photo&asset=img").assetId, undefined);
+  assert.equal(parseRoute("#page=Generation+Queue&job=invalid%2Fid").jobId, undefined);
 });
 
 test("opening a different workspace preserves each project's last step and scene", () => {

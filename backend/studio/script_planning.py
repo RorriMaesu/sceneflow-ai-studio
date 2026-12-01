@@ -1,5 +1,6 @@
 """Bounded dialogue drafts use the shared planner and require explicit review."""
 import hashlib,json,httpx
+from threading import Lock
 from fastapi import APIRouter,Depends
 from pydantic import BaseModel,ConfigDict,Field
 from .store import db,encode,uid,now,Conflict
@@ -7,6 +8,7 @@ from .security import require_session
 from . import script_audio
 
 router=APIRouter(prefix='/api/projects')
+replacement_lock=Lock()
 
 
 def migrate():
@@ -49,20 +51,62 @@ class Request(Strict):
     model:str=Field(min_length=1,max_length=200)
     instruction:str=Field(default='',max_length=3000)
     count:int=Field(default=8,ge=1,le=40)
+class Retry(Strict):
+    model:str|None=Field(default=None,min_length=1,max_length=200)
 
 
 @router.get('/{identifier}/script-drafts')
 async def drafts(identifier:str,session=Depends(require_session)):
     migrate();db.project(identifier)
-    return [{**r,'body':json.loads(r['body'])} for r in db.all("SELECT * FROM script_proposals WHERE project_id=? AND status='pending' ORDER BY created DESC",(identifier,))]
+    with db.connect() as con:
+        con.execute('BEGIN')
+        rows=con.execute("""SELECT p.*,json_extract(j.snapshot,'$.model') original_model FROM script_proposals p
+          LEFT JOIN jobs j ON j.id=p.job_id WHERE p.project_id=? AND p.status='pending' ORDER BY p.created DESC""",(identifier,)).fetchall()
+        if not rows:return []
+        current=signature(identifier,con)
+        replacements={r[0] for r in con.execute("""SELECT json_extract(snapshot,'$.replaces') FROM jobs
+           WHERE project_id=? AND kind='script' AND status IN ('queued','running','reconciling')""",(identifier,))}
+        return [{**dict(r),'body':json.loads(r['body']),'stale':r['signature']!=current,'regenerating':r['id'] in replacements} for r in rows]
 @router.post('/{identifier}/script-drafts')
 async def propose(identifier:str,body:Request,session=Depends(require_session)):
+    return await queue_draft(identifier,body)
+
+
+async def queue_draft(identifier,body,replaces=None):
     from .director import context,model_details
     from .production import queue_snapshot
     migrate();project=db.project(identifier);await model_details(body.model)
     cast=script_audio.view(identifier)
     snap={'project_id':identifier,'scene_id':None,'signature':signature(identifier),'context':context(project),'cast':cast['cast'],'existing_lines':[{k:l[k] for k in ['cast_id','text']} for l in cast['lines'][-12:]],**body.model_dump(),'manual_override':True,'manual_requested_at':now()}
-    return {'job_id':queue_snapshot('script',snap)['id']}
+    if not replaces:return {'job_id':queue_snapshot('script',snap)['id']}
+    snap['replaces']=replaces
+    with replacement_lock:
+        if not db.one("SELECT id FROM script_proposals WHERE id=? AND project_id=? AND status='pending'",(replaces,identifier)):
+            raise Conflict('This dialogue draft has already been handled.')
+        active=db.one("""SELECT id FROM jobs WHERE project_id=? AND kind='script' AND json_extract(snapshot,'$.replaces')=?
+                         AND status IN ('queued','running','reconciling')""",(identifier,replaces))
+        return {'job_id':active['id'] if active else queue_snapshot('script',snap)['id']}
+
+
+@router.post('/{identifier}/script-drafts/{proposal_id}/dismiss')
+async def dismiss(identifier:str,proposal_id:str,session=Depends(require_session)):
+    migrate()
+    changed=db.execute("UPDATE script_proposals SET status='dismissed' WHERE id=? AND project_id=? AND status='pending'",(proposal_id,identifier))
+    if not changed:raise Conflict('This dialogue draft has already been handled.')
+    return {'dismissed':proposal_id}
+
+
+@router.post('/{identifier}/script-drafts/{proposal_id}/regenerate')
+async def regenerate(identifier:str,proposal_id:str,body:Retry,session=Depends(require_session)):
+    migrate()
+    row=db.one("""SELECT p.body,j.snapshot FROM script_proposals p LEFT JOIN jobs j ON j.id=p.job_id
+          WHERE p.id=? AND p.project_id=? AND p.status='pending'""",(proposal_id,identifier))
+    if not row:raise Conflict('This dialogue draft has already been handled.')
+    original=json.loads(row['snapshot'] or '{}')
+    model=body.model or original.get('model')
+    if not model:raise ValueError('Choose an installed dialogue model to regenerate this draft.')
+    return await queue_draft(identifier,Request(model=model,instruction=original.get('instruction',''),
+        count=original.get('count',len(json.loads(row['body'])['lines']))),replaces=proposal_id)
 
 
 async def execute(job,snapshot):
@@ -86,7 +130,10 @@ async def execute(job,snapshot):
             if len(set(added))!=len(added) or any(n in names for n in added):raise ValueError('The draft duplicated an existing character. No script was changed; try again.')
             names.update(added)
             if len(result.lines)!=snapshot['count'] or any(l.speaker and l.speaker.casefold() not in names for l in result.lines):raise ValueError('The draft contains an unknown speaker or wrong line count. No script was changed.')
-            db.execute('INSERT INTO script_proposals VALUES(?,?,?,?,?,?,?)',(uid(),job['project_id'],job['id'],snapshot['signature'],encode(result.model_dump()),'pending',now()))
+            with db.connect(True) as con:
+                con.execute('INSERT INTO script_proposals VALUES(?,?,?,?,?,?,?)',(uid(),job['project_id'],job['id'],snapshot['signature'],encode(result.model_dump()),'pending',now()))
+                if snapshot.get('replaces'):
+                    con.execute("UPDATE script_proposals SET status='replaced' WHERE id=? AND project_id=? AND status='pending'",(snapshot['replaces'],job['project_id']))
         finally:await unload(client,snapshot['model'])
     update_job(job['id'],'completed',progress=1,finished=now())
 

@@ -1,6 +1,15 @@
 .episode-workspace { display: grid; gap: 1rem; max-width: 78rem; min-width: 0; }
 .episode-workspace h1, .episode-workspace h3, .episode-workspace p { overflow-wrap: anywhere; }
 .episode-workspace .back-link { justify-self: start; }
+.episode-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:1rem; flex-wrap:wrap; }
+.episode-heading > :first-child { flex:1 1 18rem; min-width:0; }
+.episode-next { display:grid; justify-items:start; gap:.4rem; max-width:100%; }
+.episode-next strong, .episode-finished summary { overflow-wrap:anywhere; }
+.episode-sequence-body { display:grid; gap:.65rem; min-width:0; }
+.episode-finished[open] > summary { margin-bottom:.65rem; }
+.story-source-changes > div { margin-block:.7rem; }
+.story-source-changes dt { font-weight:600; }
+.story-source-changes dd { margin:0 0 .5rem; white-space:pre-wrap; overflow-wrap:anywhere; }
 .episode-workspace .button-row { flex-wrap: wrap; }
 .episode-workspace .button { white-space: normal; }
 .episode-workspace label { display: grid; gap: .4rem; min-width: 0; }

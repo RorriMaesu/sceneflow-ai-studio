@@ -17,6 +17,41 @@ def new_episode(client,headers,**values):
     return body,ids,f"/api/productions/{ids['production_id']}/episodes/{ids['episode_id']}/workflow"
 
 
+def test_episode_reviews_exact_changed_prop_before_approving_or_rendering(connected):
+    client,headers,store=connected
+    _,_,url=new_episode(client,headers,target_seconds=30,sequence_seconds=30)
+    run=client.post(url+'/approve',headers=headers,json={'revision':1}).json()
+    project=run['sequences'][0]['project_id']
+    shot=store.add_scene(project,'The key turns')
+    memory='/api/projects/'+project+'/story-memory'
+    attach=memory+'/shots/'+shot['id']
+    prop={'revision':0,'kind':'prop','name':'Station key','description':'Copper teeth'}
+    fact=client.post(memory+'/facts',headers=headers,json=prop).json()
+    client.post(attach,headers=headers,json={'revision':0,'fact_ids':[fact['id']]}).raise_for_status()
+    prop.update(id=fact['id'],revision=1,description='Silver teeth')
+    client.post(memory+'/facts',headers=headers,json=prop).raise_for_status()
+    sequence=client.get(url,headers=headers).json()['sequences'][0]
+    assert sequence['next_action']=='review_sources' and sequence['source_review']=={
+        'scene_id':shot['id'],'shot':'The key turns','source':'Station key'}
+    for action in ('approve_shots','produce'):
+        reply=client.post(url+'/advance',headers=headers,json={'action':action,'revision':run['revision'],
+                          'project_id':project,'shot_signature':sequence['shot_signature']})
+        assert reply.status_code==409 and not store.jobs(project)
+    before=client.get(attach,headers=headers).json()
+    [change]=before['changes']
+    assert change['from_revision']==1 and change['to_revision']==2
+    assert 'Copper teeth' in change['before'] and 'Silver teeth' in change['after']
+    prop.update(revision=2,description='Steel teeth')
+    client.post(memory+'/facts',headers=headers,json=prop).raise_for_status()
+    request={'revision':1,'fact_ids':[fact['id']],'reviewed_signature':before['current_signature']}
+    assert client.post(attach,headers=headers,json=request).status_code==409
+    current=client.get(attach,headers=headers).json()
+    request['reviewed_signature']=current['current_signature']
+    client.post(attach,headers=headers,json=request).raise_for_status()
+    assert client.get(url,headers=headers).json()['sequences'][0]['next_action']=='approve_shots'
+    assert client.get(attach,headers=headers).json()['changes']==[]
+
+
 def test_episode_plan_allocation_is_atomic_reversible_and_preserves_existing_work(connected):
     client,headers,store=connected
     body,ids,url=new_episode(client,headers)
@@ -39,6 +74,52 @@ def test_episode_plan_allocation_is_atomic_reversible_and_preserves_existing_wor
     assert not store.jobs() and not store.all('SELECT id FROM scenes')
     timing=store.project(projects[3])['settings']['episode_timing']
     assert timing['beat']==beats[3]['beat'] and timing['target_seconds']==120
+
+
+def test_use_default_plan_on_existing_episode_creates_workspaces_once(connected):
+    client,headers,store=connected
+    series=client.post('/api/productions',headers=headers,json={'title':'Existing series','purpose':'series'}).json()
+    series=client.post(f"/api/productions/{series['id']}/episodes",headers=headers,json={'title':'Already outlined','number':1}).json()
+    episode=series['episodes'][0]
+    url=f"/api/productions/{series['id']}/episodes/{episode['id']}/workflow"
+    initial=client.get(url,headers=headers).json()
+    assert initial['revision']==initial['plan_revision']==0
+    approved=client.post(url+'/approve',headers=headers,json={'revision':0}).json()
+    assert approved['approved'] and len(approved['sequences'])==10
+    repeated=client.post(url+'/approve',headers=headers,json={'revision':0}).json()
+    assert [s['project_id'] for s in approved['sequences']]==[s['project_id'] for s in repeated['sequences']]
+    assert not store.jobs()
+
+
+def test_pause_preserves_beat_draft_and_newer_edits_require_review(connected):
+    client,headers,_=connected
+    _,_,url=new_episode(client,headers,target_seconds=15,sequence_seconds=15)
+    payload={'revision':1,'plan_revision':1,'target_seconds':15,'sequence_seconds':15,'beats':[{'title':'Signal','beat':'They listen.'}]}
+    held=client.post(url+'/pause',headers=headers,json={'revision':1}).json()
+    assert held['revision']==2 and held['plan_revision']==1
+    saved=client.post(url+'/plan',headers=headers,json=payload).json()
+    assert saved['revision']==saved['plan_revision']==3 and saved['paused']
+    assert client.post(url+'/plan',headers=headers,json=payload).status_code==409
+    resumed=client.post(url+'/resume',headers=headers,json={'revision':3}).json()
+    assert resumed['plan_revision']==3 and resumed['revision']==4
+    merged=client.post(url+'/plan',headers=headers,json={**payload,'plan_revision':3,'style':'Ink'}).json()
+    assert merged['style']=='Ink' and merged['plan_revision']==5 and not merged['paused']
+
+
+def test_lost_episode_receipt_retains_original_and_season_numbers(connected):
+    client,headers,store=connected
+    _,series,_=new_episode(client,headers)
+    body,original,url=new_episode(client,headers,production_id=series['production_id'],season=3)
+    def receipt(key):
+        return client.get('/api/episode-workflows/requests/'+key,headers=headers).json()
+    assert receipt('never-submitted')=={'created':False}
+    assert receipt(body['request_id'])=={**original,'created':True,'title':body['title'],'season':3,'number':1}
+    assert client.get(url,headers=headers).json()['season']==3
+    assert client.post('/api/episode-workflows',headers=headers,json=body).json()==original
+    assert client.post('/api/episode-workflows',headers=headers,json={**body,'season':4}).status_code==409
+    assert len(store.all('SELECT id FROM production_episodes WHERE production_id=?',(series['production_id'],)))==2
+    _,_,more=new_episode(client,headers,production_id=series['production_id'],season=3)
+    assert client.get(more,headers=headers).json()['number']==2
 
 
 def test_sequence_queues_once_and_pauses_without_disturbing_sibling_episodes(connected):

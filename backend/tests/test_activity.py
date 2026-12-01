@@ -56,6 +56,72 @@ def test_historical_master_links_to_its_production(tmp_path):
     store.execute('INSERT INTO productions(id,root_project_id) VALUES(?,?)', ('series', project))
     add_job(store, project, 'assembly', 1, kind='master_export')
     assert store.activity_page(include_finished=True)['items'][0]['production_id'] == 'series'
+    assert store.activity_job('assembly')['production_id'] == 'series'
+
+
+def test_exact_activity_focus_works_across_projects_and_identifies_the_frozen_approval(connected):
+    client, headers, store = connected
+    other = store.create_project('Other project')['id']
+    project = store.create_project('Pilot')['id']
+    scene = store.add_scene(project,'Night crossing')['id']
+    add_job(store,project,'photo-gate',0,status='awaiting_review',scene=scene,snapshot={'source_asset_id':'photo-a'})
+    store.execute("UPDATE jobs SET error='Approve the exact starting still before automatic animation.' WHERE id='photo-gate'")
+    add_job(store,project,'story-gate',1,status='awaiting_review',scene=scene)
+    store.execute("UPDATE jobs SET error='Review the current storyboard and prompts before automatic generation.' WHERE id='story-gate'")
+    add_job(store,project,'stopped',2,status='cancelled',scene=scene)
+    for i in range(32):
+        add_job(store,other,'new-'+str(i),100+i,status='queued')
+    assert 'photo-gate' not in {r['id'] for r in store.activity_page()['items']}
+    read = lambda key:client.get('/api/activity/jobs/'+key+'?summary=true',headers=headers)
+    row = read('photo-gate').json()
+    assert row['project_id']==project and row['approval_kind']=='photo' and row['source_asset_id']=='photo-a'
+    assert 'snapshot' not in row and read('story-gate').json()['approval_kind']=='storyboard'
+    assert read('stopped').json()['status']=='cancelled' and read('missing').status_code==404
+    assert client.get('/api/activity/jobs/stopped?summary=true').status_code==401
+
+
+def test_activity_waits_explain_exact_dependencies_and_respect_a_new_manual_override(connected):
+    from studio import production
+    _,_,store = connected
+    project=store.create_project('Pilot')['id']
+    add_job(store,project,'failed',1,status='failed',kind='image')
+    add_job(store,project,'dependent',3,status='queued')
+    store.execute("UPDATE jobs SET dependencies=? WHERE id='dependent'",(encode(['failed']),))
+    production.pause(project,True)
+    assert store.activity_job('dependent')['wait']=={'kind':'project_paused'}
+    add_job(store,project,'requested',4,status='queued',snapshot={'manual_override':True,'manual_requested_at':9e10})
+    assert 'wait' not in store.activity_job('requested')
+    production.pause(project,False)
+    assert store.activity_job('dependent')['wait']=={'kind':'dependency','job_id':'failed','status':'failed'}
+
+
+def test_stop_waiting_for_review_and_running_export_acknowledge_different_worker_states(connected):
+    client,headers,store = connected
+    project=store.create_project('Pilot')['id']
+    add_job(store,project,'held',1,status='awaiting_review',kind='video')
+    add_job(store,project,'writing',2,status='running',kind='export')
+    assert client.post('/api/jobs/held/cancel',json={},headers=headers).json()['cancelled']
+    assert store.activity_job('held')['status']=='cancelled'
+    result=client.post('/api/jobs/writing/cancel',json={},headers=headers).json()
+    assert result['stop_requested'] and not result['cancelled']
+    row=store.activity_job('writing')
+    assert row['cancel_requested'] and row['status']=='running'
+
+
+def test_paused_episode_can_be_opened_from_each_affected_task(connected):
+    from studio import episode_workflow as wf
+    from studio.store import uid
+    _,_,store = connected
+    ids=wf.create(wf.Create(title='Pilot',premise='A signal',request_id=uid(),target_seconds=30,sequence_seconds=30))
+    state=wf.approve(ids['production_id'],ids['episode_id'],1)
+    project=state['sequences'][0]['project_id']
+    root=store.one('SELECT root_project_id FROM productions WHERE id=?',(ids['production_id'],))['root_project_id']
+    wf.set_pause(ids['production_id'],ids['episode_id'],state['revision'],True)
+    add_job(store,project,'frame',10,status='queued',kind='image')
+    add_job(store,root,'beats',11,status='queued',kind='outline',snapshot={'episode_beats':ids['episode_id']})
+    add_job(store,root,'delivery',12,status='queued',kind='master_export',snapshot={'master_sequences':[{'project_id':project}]})
+    for key in ('frame','beats','delivery'):
+        assert store.activity_job(key)['wait']=={'kind':'episode_paused',**ids}
 
 
 def test_activity_api_and_coalesced_reconnect(connected, monkeypatch):

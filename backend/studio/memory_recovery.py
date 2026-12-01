@@ -132,7 +132,9 @@ def recovery(store, identifier):
     original_job = store.one('SELECT * FROM jobs WHERE id=?', (incident['job_id'],))
     snap = json.loads(original_job['snapshot'])
     existing = store.one('SELECT id FROM jobs WHERE request_key=?', ('memory-retry:' + original_job['id'],))
+    scene = store.one('SELECT title FROM scenes WHERE id=?', (original_job['scene_id'],))
     info.update(incident_id=original_job['id'], held=incident['resumed'] is None,
+                scene_title=snap.get('scene_title') or (scene['title'] if scene else 'the failed shot'),
                 original=describe_shape(snap, job['kind']), retry_job_id=existing['id'] if existing else None)
     if not info['retry_job_id'] and not snap.get('memory_retry_of'):
         info['lighter'] = qualified_lighter(store, original_job, snap)

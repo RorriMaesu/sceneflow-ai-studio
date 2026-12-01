@@ -1,6 +1,9 @@
 import { useRef, useState } from "react";
 import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
-import { readDraft } from "./draft-store";
+import { readDraft, writeDraft } from "./draft-store";
+import { request } from "./api";
+import { usePlanningModels } from "./api";
+import { selectPlanningModel } from "./planning-models";
 import type { Mode, Workflow } from "./types";
 export type CreationDraftKey = "new-video" | "new-production" | `episode.${string}`;
 function isCreationDraft(value: any) {
@@ -15,6 +18,7 @@ export interface NewVideoOptions {
   purpose?: 'short'|'episode'|'series'|'movie'|'music_video';
   episodeMinutes?: number;
   sequenceSeconds?: number;
+  season?: number;
   style?: string;
   requestId?: string;
   title: string;
@@ -30,28 +34,29 @@ export function NewVideoWizard({
   close,
   create,
   busy,
-  models,
+  canUseModel,
   connected,
   connecting,
   onConnect,
   problem,
   draftKey,
   productionTitle,
+  openRecoveredEpisode,
   visualWorkflows = [],
 }: {
   close: () => void;
   create: (v: NewVideoOptions) => Promise<any>;
   busy: boolean;
-  models: any[];
+  canUseModel: boolean;
   connected: boolean;
   connecting: boolean;
   onConnect: () => void;
   problem: string;
   draftKey: CreationDraftKey;
   productionTitle?: string;
+  openRecoveredEpisode: (productionId:string, episodeId:string) => void;
   visualWorkflows?: Workflow[];
 }) {
-  const model = models.find((m) => !m.remote_host)?.name || "";
   const readyVisuals = [
     ["text_to_image","still images"],["image_to_video","motion from stills"],
   ].filter(([task])=>visualWorkflows.some(w=>w.task===task && w.status==="ready")).map(([,label])=>label);
@@ -62,12 +67,14 @@ export function NewVideoWizard({
     length: 15,
     shape: "landscape",
     mode: "hybrid" as Mode,
-    model,
+    model: "",
     plan: true,
     episodeMinutes: 20,
     sequenceSeconds: 120,
+    season: 1,
     style: "",
     requestId: "",
+    requestFingerprint: "",
   };
   const draft = useRecoverableDraft(
     draftKey,
@@ -77,9 +84,59 @@ export function NewVideoWizard({
   );
   // Earlier versions saved long-form ideas with just a purpose, title and brief.
   const form = { ...empty, ...draft.value };
+  const { models, isFetching } = usePlanningModels(connected && canUseModel && form.purpose === "short");
+  const model = selectPlanningModel(models, form.model);
   const [reference, setReference] = useState<File>();
   const [error, setError] = useState("");
-  const requestId = useRef(form.requestId);
+  const pending = useRef(false);
+  const [checking,setChecking] = useState(false);
+  type Receipt = {created:boolean;production_id:string;episode_id:string;title:string;season:number;number:number};
+  const [receipt,setReceipt] = useState<Receipt|null>(null);
+  const fingerprint=JSON.stringify([draftKey,form.title.trim(),form.brief.trim(),form.style,form.episodeMinutes,form.sequenceSeconds,form.season]);
+  function protectAttempt(id:string,original:string) {
+    const next={...form,requestId:id,requestFingerprint:original};
+    // Persist the id before posting so a closed tab can identify the very same request.
+    try { writeDraft(localStorage,draftKey,{version:1,value:next,baseline:empty,revision:0}); }
+    catch { /* The draft notice reports unavailable browser storage. */ }
+    draft.setValue(next);
+  }
+  async function reconcile(id:string) {
+    const previous=await request<Receipt>("/api/episode-workflows/requests/"+encodeURIComponent(id));
+    if (!previous.created) return false;
+    setReceipt(previous);
+    return true;
+  }
+  function openReceipt() {
+    if (!receipt) return;
+    if (form.requestFingerprint===fingerprint) draft.adopt(empty,0);
+    else protectAttempt("",""); // Keep any edits made after the original submission.
+    openRecoveredEpisode(receipt.production_id,receipt.episode_id);
+    close();
+  }
+  async function submitEpisode() {
+    if (pending.current) return;
+    pending.current=true;
+    setChecking(true);
+    const id=form.requestId || crypto.randomUUID();
+    try {
+      if (form.requestId) {
+        try { if (await reconcile(id)) return; }
+        catch (error) {
+          // Agents without receipt lookup can replay the same immutable creation request.
+          if (form.requestFingerprint!==fingerprint) throw error;
+        }
+      }
+      protectAttempt(id,form.requestId ? form.requestFingerprint : fingerprint);
+      const result=await create({...form,requestId:id,model:form.model||model,title:form.title.trim()});
+      if (result) { draft.adopt(empty,0); close(); return; }
+      if (!await reconcile(id)) setError("The studio has no saved episode for this request yet. You can edit and retry.");
+    } catch {
+      setError("The studio could not confirm this request. Reconnect and check again using this draft.");
+    } finally {
+      pending.current=false;
+      setChecking(false);
+    }
+  }
   const change = (key: string, value: any) =>
     draft.setValue((v) => ({ ...v, [key]: value }));
 
@@ -103,7 +160,21 @@ export function NewVideoWizard({
           {connected ? "Describe your production and choose how to start." :
             "You can draft here before connecting. Connect your local studio when you're ready to create the project."}
         </p>
-        <DraftNotice draft={draft} savedLabel="Nothing has been created yet." />
+        {form.purpose==="episode" && form.requestId ? <div className="draft-notice">
+          {receipt ? <><p role="status">Your studio created “{receipt.title}” in season {receipt.season}, episode {receipt.number}.</p>
+            <button type="button" className="button primary" onClick={openReceipt}>Open created episode</button>
+            {form.requestFingerprint!==fingerprint && <button type="button" className="button" onClick={()=>{
+              protectAttempt("","");setReceipt(null);setError("");
+            }}>Keep these edits for a separate episode</button>}</> :
+            <><p role="status">This draft has a previous creation request.</p>
+              <button type="button" className="button" disabled={!connected||checking||busy} onClick={async()=>{
+                setChecking(true);
+                try { if(!await reconcile(form.requestId)) setError("The studio has no saved episode for this request yet. You can edit and retry."); }
+                catch {setError("Reconnect to your studio to check this episode request.");}
+                finally {setChecking(false);}
+              }}>Check previous request</button></>}
+          {draft.storageError && <p role="alert">{draft.storageError}</p>}
+        </div> : <DraftNotice draft={draft} savedLabel="Nothing has been created yet." />}
         <form
           onSubmit={async (e) => {
             e.preventDefault();
@@ -113,14 +184,11 @@ export function NewVideoWizard({
               setError("Give your video a name.");
               return;
             }
-            if (form.purpose === "episode" && !requestId.current) {
-              requestId.current = crypto.randomUUID();
-              change("requestId", requestId.current);
-            }
+            if (form.purpose === "episode") { await submitEpisode(); return; }
             const result = await create({
               ...form,
-              requestId: requestId.current,
-              model: form.model || model,
+              model,
+              plan: form.plan && !!model,
               title: form.title.trim(),
               reference,
             });
@@ -134,8 +202,9 @@ export function NewVideoWizard({
             close();
           }}
         >
+          <fieldset style={{display:"contents"}} disabled={form.purpose==="episode" && (busy||checking)}>
           {draftKey.startsWith("episode.") ? <p>Production · {productionTitle || "New series"}</p> :
-            <label>What are you making?<select value={form.purpose||'short'} onChange={e=>change('purpose',e.target.value)}><option value="short">Short video</option><option value="episode">Episode with a target runtime</option><option value="series">Show or series</option><option value="movie">Movie</option><option value="music_video">Music video</option></select></label>}
+            <label>What are you making?<select disabled={!!form.requestId} value={form.purpose||'short'} onChange={e=>change('purpose',e.target.value)}><option value="short">Short video</option><option value="episode">Episode with a target runtime</option><option value="series">Show or series</option><option value="movie">Movie</option><option value="music_video">Music video</option></select></label>}
           <label>
             Name
             <input
@@ -159,6 +228,7 @@ export function NewVideoWizard({
             />
           </label>
           {form.purpose === "episode" && <>
+            <label>Season<input required type="number" min={1} max={100} step={1} value={form.season||""} onChange={e=>change("season",Number(e.target.value))} /></label>
             <label>Visual style<textarea maxLength={3000} rows={2} value={form.style} onChange={e=>change("style",e.target.value)} placeholder="For example, ink-wash landscapes with a narrated voiceover" /></label>
             <div className="settings-grid">
               <label>Target runtime (minutes)<input required type="number" min="1" max="240" step="1" value={form.episodeMinutes || ""} onChange={e=>change("episodeMinutes", Number(e.target.value))} /></label>
@@ -234,8 +304,7 @@ export function NewVideoWizard({
           </label>
           {connected && !model && (
             <p>
-              Your story helper is not available yet. You can create the video
-              and add scenes yourself.
+              {isFetching ? "Checking local planning models." : "You can add scenes yourself. Automatic planning needs a local text-generation model."}
             </p>
           )}
           <details>
@@ -243,9 +312,11 @@ export function NewVideoWizard({
             <label>
               Installed planning model
               <select
-                value={form.model}
+                value={model}
+                disabled={!model}
                 onChange={(e) => change("model", e.target.value)}
               >
+                {!model && <option value="">No local planning model available</option>}
                 {models.map((m) => (
                   <option key={m.name} value={m.name}>
                     {m.name}
@@ -261,13 +332,14 @@ export function NewVideoWizard({
             <button type="button" className="button primary" onClick={onConnect} disabled={connecting}>
               {connecting ? "Connecting to Studio…" : "Connect Studio to continue"}
             </button>
-          ) : <button type="submit" className="button primary" disabled={busy}>
+          ) : <button type="submit" className="button primary" disabled={busy || checking || !!receipt}>
             {busy
               ? "Creating your production…"
               : form.purpose === "episode" ? "Create episode plan" : (form.purpose||'short')!=='short' ? "Create production" : form.plan && model
                 ? "Create & plan scenes"
                 : "Create video"}
           </button>}
+          </fieldset>
         </form>
       </section>
     </div>

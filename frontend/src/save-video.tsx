@@ -6,6 +6,7 @@ import { readDraft, changed } from "./draft-store";
 import type { Project, Job, Asset } from "./types";
 
 const activeStatuses = ["queued", "running", "submitted", "reconciling"];
+type SavedVideo = Asset & { file_status?: "available" | "missing" | "unavailable"; can_recreate?: boolean };
 
 export function SaveVideoPage({
   project,
@@ -75,8 +76,12 @@ export function SaveVideoPage({
   }, [requested, outsideSummary, tracked.data, tracked.isError]);
   const partial = !!project.timeline?.settings?.partial;
   const included = project.scenes.filter((scene) => !scene.body.disabled);
-  const represented = new Set(project.timeline?.clips?.map((clip: {scene_id:string}) => clip.scene_id));
-  const omitted = included.filter((scene) => !represented.has(scene.id));
+  const cutClips: {scene_id:string; asset_id:string}[] = project.timeline?.clips || [];
+  const omitted = included.filter(scene => !cutClips.some(c => c.scene_id === scene.id));
+  const changedTakes = included.filter(scene => scene.selected_video_id &&
+    cutClips.some(c => c.scene_id === scene.id && c.asset_id !== scene.selected_video_id));
+  const excluded = project.scenes.filter(scene => scene.body.disabled && cutClips.some(c => c.scene_id === scene.id));
+  const differs = !!(omitted.length || changedTakes.length || excluded.length);
   const canSave =
     !!project.timeline?.clips?.length &&
     !draft &&
@@ -114,16 +119,17 @@ export function SaveVideoPage({
         </div>
       ) : (
         <div className="save-summary">
-          {partial && (
-            <div>
-              <strong>Partial preview · {included.length - omitted.length} of {included.length} included scenes</strong>
+          {(partial || differs) && (
+            <div className="draft-warning">
+              <strong>{partial ? `Partial preview · ${included.length - omitted.length} of ${included.length} included scenes` : "Your saved cut differs from the storyboard"}</strong>
               {omitted.length > 0 && <>
-                <p>This saved cut leaves out the following scenes. Choose their clips in Motion, then rebuild the edit.</p>
-                <ul>{omitted.map((scene) => <li key={scene.id}>
-                  <button className="button" onClick={() => go("Video Studio", scene.id)}>{scene.title}</button>
-                </li>)}</ul>
+                <p>This cut leaves out {omitted.map(s => s.title).join(", ")}.</p>
+                {omitted.filter(s => !s.selected_video_id).map(s =>
+                  <button key={s.id} className="button" onClick={() => go("Video Studio", s.id)}>Choose a clip for {s.title}</button>)}
               </>}
-              <button className="button" onClick={() => go("Timeline")}>Return to the edit</button>
+              {changedTakes.length > 0 && <p>The saved take differs from the storyboard selection for {changedTakes.map(s => s.title).join(", ")}.</p>}
+              {excluded.length > 0 && <p>The cut still includes these disabled scenes — {excluded.map(s => s.title).join(", ")}.</p>}
+              <button className="button" onClick={() => go("Timeline")}>Review saved edit</button>
             </div>
           )}
           <p>
@@ -158,7 +164,7 @@ export function SaveVideoPage({
           >
             {active || waiting || submitting
               ? "Creating your video…"
-              : partial ? "Create partial preview" : "Create finished video"}
+              : partial ? "Create partial preview" : differs ? "Export this saved cut" : "Create finished video"}
           </button>
         </div>
       )}
@@ -181,9 +187,9 @@ export function SaveVideoPage({
         <p>Loading saved videos…</p>
       ) : history.data?.items?.length ? (
         <div className="export-grid">
-          {history.data.items.map((a: Asset) => (
+          {history.data.items.map((a: SavedVideo) => (
             <article className="export-card" key={a.id}>
-              {renderMedia(a)}
+              {(!a.file_status || a.file_status === "available") && renderMedia(a)}
               <h3>
                 {a.metadata.is_editing_preview
                   ? "Editing preview"
@@ -205,7 +211,19 @@ export function SaveVideoPage({
                 {new Date(a.created * 1000).toLocaleString()} ·{" "}
                 {a.metadata.width} × {a.metadata.height}
               </p>
-              <div className="button-row">
+              {a.file_status === "unavailable" ? <p>Reconnect the drive containing this version to play or download it.</p>
+                : a.file_status === "missing" ? <div>
+                  <p>The MP4 is missing from its saved folder.{a.can_recreate ? " Re-create this version from its original edit and sources." : " Its original render instructions are unavailable."}</p>
+                  {a.can_recreate && <button className="button" disabled={!!active || busy || waiting} onClick={() =>
+                    act(async () => {
+                      const result = await request(`/api/assets/${a.id}/recreate`, {});
+                      if (result.asset_id) await downloadVideo(result.asset_id);
+                      else if (activeStatuses.includes(result.status)) setRequested(result.job_id);
+                      setPage(1);
+                      history.refetch();
+                    }, "Checked the saved version. An available copy will download, or the re-created file will appear here.")
+                  }>Re-create this MP4</button>}
+                </div> : <div className="button-row">
                 <button
                   className="button primary"
                   onClick={() =>
@@ -225,7 +243,7 @@ export function SaveVideoPage({
                 >
                   Show in folder
                 </button>
-              </div>
+              </div>}
               <details>
                 <summary>How this version was made</summary>
                 <p>

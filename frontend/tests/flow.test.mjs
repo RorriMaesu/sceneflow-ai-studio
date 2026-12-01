@@ -17,6 +17,17 @@ test('photo review is offered before regenerating an available current candidate
 });
 test('planning already in progress does not invite a duplicate plan for an empty project',()=>assert.equal(nextStep({...project,scenes:[]},[{project_id:'p',kind:'plan',status:'queued'}]).page,'Generation Queue'));
 
+test('guided editing without generation starts with a file and reuses the empty scene on retry', () => {
+  const first = nextStep({...project, scenes: []}, [], false);
+  assert.equal(first.action, 'import');
+  assert.equal(first.sceneId, undefined);
+  const retry = nextStep({...project, scenes: [{...scene('empty'), title: 'Garden'}]}, [], false);
+  assert.equal(retry.action, 'import');
+  assert.equal(retry.sceneId, 'empty');
+  assert.match(retry.detail, /Garden/);
+  assert.equal(nextStep(project, [{project_id: 'p', status: 'queued'}], false).page, 'Generation Queue');
+});
+
 test('imported approved footage goes directly to editing and exporting', () => {
   const imported = {
     ...scene('archive'), selected_video_id: 'footage', video_current: true,
@@ -24,6 +35,7 @@ test('imported approved footage goes directly to editing and exporting', () => {
   };
   const cut = { ...project, scenes: [imported] };
   assert.equal(nextStep(cut, []).page, 'Timeline');
+  assert.equal(nextStep(cut, [], false).page, 'Timeline');
   assert.deepEqual(neededScenes(cut, 'image'), []);
   assert.deepEqual(neededScenes(cut, 'video'), []);
   assert.equal(nextStep({ ...cut, timeline: { clips: [{ asset_id: 'footage' }] } }, []).page, 'Exports');

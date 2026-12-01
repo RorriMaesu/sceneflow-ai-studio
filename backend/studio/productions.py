@@ -21,6 +21,20 @@ def list_productions():
     migrate()
     return db.all('SELECT p.*,COUNT(e.id) episode_count FROM productions p LEFT JOIN production_episodes e ON e.production_id=p.id GROUP BY p.id ORDER BY p.updated DESC')
 
+@router.get('/studio-search/catalog')
+async def search_catalog(session=Depends(require_session)):
+    migrate()
+    with db.connect() as con:
+        productions = con.execute("SELECT id,title FROM productions ORDER BY updated DESC").fetchall()
+        episodes = con.execute("""SELECT e.id,e.production_id,e.season,e.number,e.title FROM production_episodes e
+            JOIN productions p ON e.production_id=p.id ORDER BY p.updated DESC,e.season,e.number""").fetchall()
+        sequences = con.execute("""SELECT s.episode_id,s.project_id,s.position,s.title FROM production_sequences s
+            JOIN projects v ON v.id=s.project_id AND v.archived=0
+            JOIN production_episodes e ON e.id=s.episode_id JOIN productions p ON p.id=e.production_id
+            ORDER BY p.updated DESC,e.season,e.number,s.position""").fetchall()
+    return {"productions": [dict(p) for p in productions], "episodes": [dict(e) for e in episodes],
+            "sequences": [dict(s) for s in sequences]}
+
 def get(identifier):
     migrate()
     row=db.one('SELECT * FROM productions WHERE id=?',(identifier,))

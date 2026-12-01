@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request } from "./api";
 import { DraftNotice, useRecoverableDraft } from "./recoverable-draft";
@@ -15,6 +15,7 @@ type Ending = {
   fact_ids: string[]; take_id: string | null; last_frame_id: string | null;
 };
 type Binding = { revision: number; fact_ids: string[] };
+type SourceReview = {current_signature:string; changes:{label:string;before:string;after:string;from_revision?:number;to_revision?:number}[]};
 type Memory = {
   facts: Fact[]; cast: { id: string; name: string; voice: string; language: string }[];
   images: (Choice & {local:boolean})[]; lines: { id: string; text: string }[]; handoff: Ending;
@@ -98,20 +99,33 @@ function EndingEditor({ project, data, act, refresh }: FormProps) {
 
 function ShotEditor({ project,data,sceneId,act,refresh }:FormProps & {sceneId:string}){
   const saved=data.shot_facts[sceneId];
+  const changed=data.affected.some(s=>s.id===sceneId);
+  const url="/api/projects/"+project.id+"/story-memory/shots/"+sceneId;
+  const review=useQuery<SourceReview>({queryKey:["shot-source-review",project.id,sceneId,saved?.revision],queryFn:()=>request(url),enabled:changed});
   const draft=useRecoverableDraft("story-shot."+sceneId,{fact_ids:saved?.fact_ids||[]},saved?.revision||0,v=>Array.isArray(v?.fact_ids));
-  return <><Choices label="Facts to attach to this shot" options={data.facts.map(f=>({id:f.id,label:f.name}))} value={draft.value.fact_ids}
+  return <>{changed && <section className="story-source-changes" aria-label="Changed story sources">
+    <h4>What changed for this shot</h4>
+    {review.isPending && <p role="status">Loading attached and current sources.</p>}
+    {review.error && <p role="alert">{review.error.message}</p>}
+    {review.data?.changes.map((c,i)=><div key={i}><strong>{c.label}</strong><dl>
+      <dt>Previously attached{c.from_revision ? " · revision "+c.from_revision : ""}</dt><dd>{c.before || "No previous directions recorded."}</dd>
+      <dt>Currently approved{c.to_revision ? " · revision "+c.to_revision : ""}</dt><dd>{c.after || "No current directions."}</dd>
+    </dl></div>)}
+    <button className="button" disabled={review.isFetching} onClick={()=>review.refetch()}>Reload source review</button>
+  </section>}
+    <Choices label="Facts to attach to this shot" options={data.facts.map(f=>({id:f.id,label:f.name}))} value={draft.value.fact_ids}
     max={8} change={fact_ids=>draft.setValue({fact_ids})}/>
     {data.previous && <p>Previous approved ending and its selected dialogue will also accompany this shot.</p>}
     <p>Still generation uses up to three images, starting with the shot's own references.</p>
     <DraftNotice draft={draft}/>
-    <button className="button" disabled={draft.conflict || (!draft.dirty && !!saved && !data.affected.some(s=>s.id===sceneId))} onClick={()=>act(async()=>{
-      const update=await request<Binding>("/api/projects/"+project.id+"/story-memory/shots/"+sceneId,{...draft.value,revision:draft.revision});
+    <button className="button" disabled={draft.conflict || (changed && (!review.data || !!review.error || review.isFetching)) || (!draft.dirty && !!saved && !changed)} onClick={()=>act(async()=>{
+      const update=await request<Binding>(url,{...draft.value,revision:draft.revision,...(changed ? {reviewed_signature:review.data?.current_signature} : {})});
       draft.acknowledgeSave({fact_ids:update.fact_ids},update.revision);await refresh();
     },"Current story sources attached to this shot.")}>Attach approved story to shot</button></>;
 }
 
-export function StoryMemory({project,act,go,choose,initialScene}:{project:Project;act:Act;go?:(page:string,sceneId?:string)=>void;
-  choose?:(projectId:string,page:string,sceneId:string)=>void;initialScene?:string}) {
+export function StoryMemory({project,act,go,choose,initialScene,focusSceneId,openStorySources}:{project:Project;act:Act;go?:(page:string,sceneId?:string)=>void;
+  choose?:(projectId:string,page:string,sceneId:string)=>void;initialScene?:string;focusSceneId?:string;openStorySources?:(projectId:string,sceneId:string)=>void}) {
   const [factId,setFactId]=useState(""),[sceneId,setSceneId]=useState(initialScene||"");
   const shotDetails=useRef<HTMLDetailsElement>(null);
   const query=useQuery<Memory>({queryKey:["story-memory",project.id],queryFn:()=>request("/api/projects/"+project.id+"/story-memory"),refetchInterval:10000});
@@ -119,7 +133,14 @@ export function StoryMemory({project,act,go,choose,initialScene}:{project:Projec
   const props=data ? {project,data,act,refresh:query.refetch}:undefined;
   const flagged=data?.affected.find(s=>s.project_id===project.id);
   const selected=sceneId||flagged?.id||project.scenes[0]?.id;
-  return <details className="panel sound-studio" open={initialScene || flagged ? true : undefined}><summary>Story memory & sequence handoff</summary>
+  const ready=!!data;
+  useEffect(()=>{
+    if(!ready || !focusSceneId) return;
+    setSceneId(focusSceneId);
+    const detail=shotDetails.current;
+    if(detail){detail.open=true;detail.querySelector("select")?.focus();}
+  },[focusSceneId,ready]);
+  return <details className="panel sound-studio" open={focusSceneId || initialScene || flagged ? true : undefined}><summary>Story memory & sequence handoff</summary>
     {query.error && <p role="alert">{query.error.message}</p>}
     {data && props && <>
       {data.previous && <p><strong>Previous approved ending · {data.previous.sequence_title}</strong><br/>{data.previous.actual}</p>}
@@ -129,12 +150,12 @@ export function StoryMemory({project,act,go,choose,initialScene}:{project:Projec
         <FactEditor {...props} key={factId} fact={data.facts.find(f=>f.id===factId)}/>
       </details>
       <details><summary>Plan or approve this sequence’s ending</summary><EndingEditor {...props}/></details>
-      {!!selected && <details ref={shotDetails} open={initialScene ? true : undefined}><summary>Attach approved facts to a shot</summary><label>Shot<select value={selected} onChange={e=>setSceneId(e.target.value)}>
+      {!!selected && <details ref={shotDetails} open={focusSceneId || initialScene ? true : undefined}><summary>Attach approved facts to a shot</summary><label>Shot<select aria-label="Shot to review" value={selected} onChange={e=>setSceneId(e.target.value)}>
         {project.scenes.map(s=><option key={s.id} value={s.id}>{s.title}</option>)}</select></label>
         <ShotEditor {...props} key={selected} sceneId={selected}/></details>}
       {data.affected.length>0 && <div role="status"><p>Story sources changed for these shots. Review and reattach their facts before creating a replacement.</p>
         {data.affected.map(s=><p key={s.id}>{s.title} {s.project_id!==project.id
-          ? choose && <button className="button" onClick={()=>choose(s.project_id,"Storyboard","")}>Open sequence story</button>
+          ? (openStorySources || choose) && <button className="button" onClick={()=>openStorySources ? openStorySources(s.project_id,s.id) : choose?.(s.project_id,"Storyboard",s.id)}>Review sources for {s.title}</button>
           : <><button className="button" onClick={()=>{setSceneId(s.id);if(shotDetails.current){shotDetails.current.open=true;shotDetails.current.querySelector("select")?.focus();}}}>Review sources</button>
             {go && <button className="button" onClick={()=>go("Image Studio",s.id)}>Open versions</button>}</>}</p>)}</div>}
     </>}

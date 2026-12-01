@@ -16,8 +16,10 @@ def migrate(store=None):
 
 def view(project_id):
     migrate();db.project(project_id)
+    with db.connect() as con:
+        lines=timed_lines(con,project_id,storyboard_starts(con,project_id))
     return {'cast':db.all('SELECT * FROM cast_members WHERE project_id=? ORDER BY created',(cast_scope(project_id),)),
-            'lines':db.all('SELECT * FROM script_lines WHERE project_id=? ORDER BY created',(project_id,)),
+            'lines':lines,
             'takes':[{**r,'body':json.loads(r['body'])} for r in db.all('SELECT * FROM sound_takes WHERE project_id=? ORDER BY created DESC',(project_id,))]}
 
 
@@ -42,8 +44,11 @@ def save_line(project_id,values,identifier=None,revision=None):
         if previous:con.execute('INSERT OR IGNORE INTO script_line_revisions VALUES(?,?,?,?)',(identifier,previous['revision'],encode(dict(previous)),now()))
         start=values.get('start')
         scene_id=values.get('scene_id',previous['scene_id'] if previous else None)
-        con.execute('INSERT OR REPLACE INTO script_lines VALUES(?,?,?,?,?,?,?,?,?,?)',(identifier,project_id,scene_id,values.get('cast_id'),values['text'],start if start is not None else 0,next_revision,None,previous['created'] if previous else now(),int(start is None)))
-    return db.one('SELECT * FROM script_lines WHERE id=?',(identifier,))
+        same_speech=previous and previous['cast_id']==values.get('cast_id') and previous['text']==values['text']
+        selected=previous['selected_asset_id'] if same_speech else None
+        con.execute('INSERT OR REPLACE INTO script_lines VALUES(?,?,?,?,?,?,?,?,?,?)',(identifier,project_id,scene_id,values.get('cast_id'),values['text'],start if start is not None else 0,next_revision,selected,previous['created'] if previous else now(),int(start is None)))
+        lines=update_starts(con,project_id)
+        return next(line for line in lines if line['id']==identifier)
 
 
 def queue_line(project_id,identifier,automatic=False):
@@ -66,13 +71,49 @@ def apply_take(job,snapshot,asset):
         retime(job['project_id'])
 
 
-def retime(project_id):
+def storyboard_starts(con,project_id):
+    starts={}
     cursor=0
-    for line in db.all('SELECT * FROM script_lines WHERE project_id=? ORDER BY created',(project_id,)):
-        if line['auto_timing']:db.execute('UPDATE script_lines SET start=? WHERE id=?',(cursor,line['id']))
-        start=cursor if line['auto_timing'] else line['start']
-        asset=db.one('SELECT metadata FROM assets WHERE id=? AND project_id=?',(line['selected_asset_id'],project_id)) if line['selected_asset_id'] else None
-        cursor=start+(json.loads(asset['metadata'])['duration'] if asset else 0)+.25
+    for row in con.execute('SELECT id,body FROM scenes WHERE project_id=? ORDER BY position,created',(project_id,)):
+        body=json.loads(row['body'])
+        if body.get('disabled'):continue
+        starts[row['id']]=cursor
+        cursor+=max(.1,float(body.get('duration') or 5))
+    return starts
+
+
+def timed_lines(con,project_id,anchors):
+    rows=con.execute('''SELECT l.*,json_extract(a.metadata,'$.duration') take_seconds
+        FROM script_lines l LEFT JOIN assets a ON a.id=l.selected_asset_id AND a.project_id=l.project_id
+        WHERE l.project_id=? ORDER BY l.created,l.id''',(project_id,))
+    result=[]
+    shot_cursors={}
+    previous_end=0
+    for row in rows:
+        line=dict(row)
+        scene=line['scene_id']
+        if line['auto_timing']:
+            if scene and scene not in anchors:
+                line['timing_issue']='The assigned shot is missing from this version.'
+                result.append(line)
+                continue
+            line['start']=shot_cursors.get(scene,anchors[scene]) if scene else previous_end
+        previous_end=line['start']+float(line['take_seconds'] or 0)+.25
+        if scene:shot_cursors[scene]=max(shot_cursors.get(scene,anchors.get(scene,0)),previous_end)
+        result.append(line)
+    return result
+
+
+def update_starts(con,project_id):
+    lines=timed_lines(con,project_id,storyboard_starts(con,project_id))
+    con.executemany('UPDATE script_lines SET start=? WHERE id=? AND start!=?',
+                    [(l['start'],l['id'],l['start']) for l in lines if l['auto_timing'] and not l.get('timing_issue')])
+    return lines
+
+
+def retime(project_id):
+    with db.connect(True) as con:
+        update_starts(con,project_id)
 
 
 def cast_scope(project_id):
@@ -87,7 +128,7 @@ def place(project_id,asset_id,start=0):
     if not row:raise ValueError('Choose a sound from this production.')
     metadata=json.loads(row['metadata']);timeline=project['timeline']
     if not timeline['clips']:raise ValueError('Add pictures or video to the edit first, then place your sound.')
-    track={'id':uid(),'asset_id':asset_id,'start':start,'trim_in':0,'trim_out':metadata['duration'],'role':metadata.get('role','voiceover'),'volume':1,'fade_in':0,'fade_out':0,'mute':False,'duck':metadata.get('role')=='music'}
+    track={'id':uid(),'asset_id':asset_id,'start':start,'trim_in':0,'trim_out':metadata['duration'],'role':metadata.get('role','voiceover'),'volume':1,'fade_in':0,'fade_out':0,'mute':False,'duck':metadata.get('role')=='music','placement':'sound'}
     return save_timeline(project_id,timeline['revision'],timeline['clips'],[*timeline.get('audio',[]),track],{**timeline['settings'],'audio_mode':'mixed'})
 
 
@@ -101,19 +142,47 @@ def queue_missing(project_id,automatic=False):
     return {'jobs':jobs,'planned':len(jobs),'reason':'Preset speech is selected for saved dialogue. Each line uses its character’s saved voice; earlier takes remain available.'}
 
 
-def place_script(project_id):
+def place_script(project_id,identifier=None,revision=None,asset_id=None):
     from .exports import save_timeline
-    retime(project_id)
-    lines=view(project_id)['lines'];project=db.project(project_id);timeline=project['timeline']
-    if not lines or any(not l['selected_asset_id'] for l in lines):raise ValueError('Create speech for every current script line before placing the whole conversation.')
+    from .timeline_clock import scene_starts
+    migrate();timeline=db.project(project_id)['timeline']
     if not timeline['clips']:raise ValueError('Add pictures or video to the edit first.')
-    ids={l['id'] for l in lines}
-    tracks=[t for t in timeline.get('audio',[]) if t.get('script_line_id') not in ids]
+    anchors=scene_starts(timeline)
+    with db.connect() as con:
+        lines=timed_lines(con,project_id,anchors)
+    expected=[(l['id'],l['revision'],l['selected_asset_id']) for l in lines]
+    if identifier:
+        lines=[l for l in lines if l['id']==identifier]
+        if not lines or lines[0]['revision']!=revision or lines[0]['selected_asset_id']!=asset_id:
+            raise Conflict('The script line or selected recording changed. Review it before placing speech.')
+    if not lines or any(not l['selected_asset_id'] or not l['take_seconds'] for l in lines):
+        raise ValueError('Create speech for each line before placing it in the edit.')
+    tracks=list(timeline.get('audio',[]))
     for line in lines:
-        asset=db.one("SELECT * FROM assets WHERE id=? AND project_id=? AND kind='audio'",(line['selected_asset_id'],project_id))
-        if not asset:raise ValueError('A speech take is missing. Recreate that line before placing the conversation.')
-        tracks.append({'id':uid(),'asset_id':asset['id'],'start':line['start'],'trim_in':0,'trim_out':json.loads(asset['metadata'])['duration'],'role':'voiceover','volume':1,'fade_in':0,'fade_out':0,'mute':False,'script_line_id':line['id']})
-    return save_timeline(project_id,timeline['revision'],timeline['clips'],tracks,{**timeline['settings'],'audio_mode':'mixed'})
+        if line.get('timing_issue'):raise ValueError('The assigned shot for “'+line['text'][:65]+'” is missing from the saved edit. Add the shot, choose another shot or set a sequence start time.')
+        existing=next((t for t in tracks if t.get('script_line_id')==line['id']),None)
+        # Older individual placements only recorded their take, exact time and default mix.
+        def legacy_match(t):
+            return (not t.get('placement') and not t.get('script_line_id') and t.get('role')=='voiceover'
+                    and t['asset_id']==line['selected_asset_id'] and t['start']==line['start']
+                    and not t.get('trim_in') and t.get('trim_out')==line['take_seconds'] and t.get('volume',1)==1
+                    and not any(t.get(k) for k in ('fade_in','fade_out','mute','duck')))
+        legacy=[t for t in tracks if legacy_match(t)]
+        if not existing:
+            existing=next(iter(legacy),None)
+        for duplicate in legacy:
+            if duplicate is not existing:tracks.remove(duplicate)
+        track={**existing} if existing else {'id':uid(),'role':'voiceover','volume':1,'fade_in':0,'fade_out':0,'mute':False}
+        if track.get('asset_id')!=line['selected_asset_id']:
+            track.update(trim_in=0,trim_out=line['take_seconds'])
+        track.update(asset_id=line['selected_asset_id'],start=line['start'],script_line_id=line['id'])
+        if line['auto_timing'] and line['scene_id']:
+            track['script_anchor']={'scene_id':line['scene_id'],'offset':line['start']-anchors[line['scene_id']],'last_start':line['start']}
+        else:track.pop('script_anchor',None)
+        if existing:tracks[tracks.index(existing)]=track
+        else:tracks.append(track)
+    if tracks==timeline['audio'] and timeline['settings'].get('audio_mode')=='mixed':return timeline
+    return save_timeline(project_id,timeline['revision'],timeline['clips'],tracks,{**timeline['settings'],'audio_mode':'mixed'},expected_script=expected)
 
 
 def bundle_snapshot(con,project_id):

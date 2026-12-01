@@ -7,6 +7,9 @@ export interface WorkspaceRoute {
   productionId: string;
   episodeId: string;
   assembly: boolean;
+  jobId?: string;
+  approvalKind?: "storyboard" | "photo" | "story";
+  assetId?: string;
 }
 
 const projectPages = new Set<string>([...STEPS.map(([page]) => page), "AI Director"]);
@@ -22,9 +25,15 @@ export function parseRoute(hash: string, lastProject = ""): WorkspaceRoute {
   const page = Object.hasOwn(PAGE_NAMES, candidate) && (!projectPages.has(candidate) || projectId)
     && (candidate !== "Episode" || (productionId && episodeId))
     ? candidate : "Overview";
+  const jobId = page === "Generation Queue" && validId(params.get("job"));
+  const sceneId = projectPages.has(page) ? validId(params.get("scene")) : "";
+  const kind = params.get("approval");
+  const approvalKind = (page === "Storyboard" && (kind === "storyboard" || (kind === "story" && sceneId))) ||
+    (page === "Image Studio" && kind === "photo" && sceneId) ? kind : undefined;
+  const assetId = approvalKind === "photo" && validId(params.get("asset"));
   return {
     page, projectId,
-    sceneId: projectPages.has(page) ? validId(params.get("scene")) : "",
+    sceneId, ...(jobId && {jobId}), ...(approvalKind && {approvalKind}), ...(assetId && {assetId}),
     productionId, episodeId: page === "Episode" ? episodeId : "",
     assembly: page === "Overview" && !!productionId && params.get("panel") === "assembly",
   };
@@ -34,6 +43,9 @@ export function routeHash(route: WorkspaceRoute): string {
   const params = new URLSearchParams({ page: route.page });
   if (route.projectId) params.set("project", route.projectId);
   if (route.sceneId && projectPages.has(route.page)) params.set("scene", route.sceneId);
+  if (route.page === "Generation Queue" && route.jobId) params.set("job", route.jobId);
+  if (projectPages.has(route.page) && route.approvalKind) params.set("approval", route.approvalKind);
+  if (route.approvalKind === "photo" && route.assetId) params.set("asset", route.assetId);
   if (route.page === "Episode" && route.productionId && route.episodeId) {
     params.set("production", route.productionId);
     params.set("episode", route.episodeId);

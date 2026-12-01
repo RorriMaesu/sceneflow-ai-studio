@@ -53,8 +53,9 @@ interface NextAction {
   label: string;
   detail: string;
   sceneId?: string;
+  action?: "import";
 }
-export function nextStep(project: Project, jobs: Job[]): NextAction {
+export function nextStep(project: Project, jobs: Job[], canGenerate = true): NextAction {
   const scenes = project.scenes.filter((s) => !s.body.disabled);
   const pending = jobs.some(
     (j) =>
@@ -68,13 +69,21 @@ export function nextStep(project: Project, jobs: Job[]): NextAction {
       detail:
         "Your requested work is in Activity. You can keep editing other scenes.",
     };
+  const unfinished = scenes.filter(needsClip);
+  if (!canGenerate && (!scenes.length || unfinished.length)) {
+    const target = unfinished[0];
+    return {
+      page: "Video Studio", action: "import", sceneId: target?.id,
+      label: "Import footage",
+      detail: target ? "Choose a video file for " + target.title + "." : "Choose a video file. Studio creates the first scene from your clip.",
+    };
+  }
   if (!scenes.length)
     return {
       page: "Storyboard",
       label: "Plan my scenes",
       detail: "Describe your idea, then review the suggested scenes.",
     };
-  const unfinished = scenes.filter(needsClip);
   const photoReview = unfinished.find((scene) => reviewCandidate(scene, "image"));
   if (photoReview)
     return {

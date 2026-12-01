@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request, upload } from "./api";
 import { TimelinePreview, AudioWaveform } from "./timeline-preview";
+import { alignDialogueInCut } from "./timeline-dialogue";
 import { replacementTake } from "./timeline-takes";
 import type { Asset, Project } from "./types";
 import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
@@ -50,7 +51,7 @@ export function TimelineEditor({
   const change = (next: any) => {
     setPast((p) => [...p.slice(-49), value]);
     setFuture([]);
-    setValue(next);
+    setValue(alignDialogueInCut(next));
   };
   const clip = (index: number, changes: any) =>
     change({
@@ -74,10 +75,8 @@ export function TimelineEditor({
         i === index ? { ...t, ...changes } : t,
       ),
     });
-  const adopt = (v: any) => {
-    draft.adopt(v, v.revision);
-    setPast([]);
-    setFuture([]);
+  const acknowledge = (v: any) => {
+    draft.acknowledgeSave(v, v.revision);
     history.refetch();
   };
   const total = value.clips.reduce(
@@ -111,7 +110,7 @@ export function TimelineEditor({
             onClick={() =>
               act(
                 async () =>
-                  adopt(
+                  acknowledge(
                     await request(
                       `/api/projects/${project.id}/timeline/rebuild`,
                       {
@@ -153,7 +152,7 @@ export function TimelineEditor({
             onClick={() =>
               act(
                 async () =>
-                  adopt(
+                  acknowledge(
                     await request(
                       `/api/projects/${project.id}/timeline`,
                       { ...value, revision },
@@ -492,6 +491,7 @@ export function TimelineEditor({
         {value.audio.slice(audioPage*25,audioPage*25+25).map((t: any, localIndex: number) => {const i=audioPage*25+localIndex;return (
           <article className="audio-edit" key={t.id}>
             <AudioWaveform assetId={t.asset_id} />
+            {t.script_anchor && <p>Follows {project.scenes.find(s=>s.id===t.script_anchor.scene_id)?.title||"its assigned shot"} in this cut. <button className="button" onClick={()=>audio(i,{script_anchor:null})}>Keep at fixed position</button></p>}
             <div className="settings-grid">
               <label>
                 Track
@@ -653,7 +653,7 @@ export function TimelineEditor({
               if (e.target.value)
                 act(
                   async () =>
-                    adopt(
+                    acknowledge(
                       await request(
                         `/api/projects/${project.id}/timeline/restore/${e.target.value}`,
                         {},

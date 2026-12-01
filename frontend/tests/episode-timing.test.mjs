@@ -22,3 +22,21 @@ test("the episode storyboard uses measured selected speech and excludes disabled
   assert.deepEqual(preview.cues.map(c=>[c.id,c.start,c.end]),[["a",5,8.75]]);
   assert.equal(clock(1200),"20:00");
 });
+
+test("shot dialogue follows its shot after a reordering and explicit sequence starts stay fixed",()=>{
+  const scene=id=>({id,title:id,body:{duration:5},assets:[]});
+  const project={scenes:[scene("a"),scene("b"),scene("c")]};
+  const lines=[
+    {id:"c1",scene_id:"c",auto_timing:1,start:0},
+    {id:"c2",scene_id:"c",auto_timing:1,start:0},
+    {id:"fixed",scene_id:"c",auto_timing:0,start:1.5},
+    {id:"b1",scene_id:"b",auto_timing:1,start:0},
+    {id:"missing",scene_id:"gone",auto_timing:1,start:0},
+  ].map(l=>({...l,selected_asset_id:"voice",text:l.id}));
+  const audio=[{id:"voice",metadata:{duration:1}}];
+  const before=storyboardTiming(project,lines,audio);
+  assert.deepEqual(before.cues.map(c=>c.start),[10,11.25,1.5,5]);
+  assert.equal(before.missingShots,1);
+  const after=storyboardTiming({scenes:[scene("c"),scene("a"),scene("b")]},lines,audio);
+  assert.deepEqual(after.cues.map(c=>c.start),[0,1.25,1.5,10]);
+});

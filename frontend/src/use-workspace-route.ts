@@ -37,7 +37,7 @@ export function useWorkspaceRoute(onBlocked: () => void) {
   }, []);
 
   function navigate(target: Partial<WorkspaceRoute>) {
-    const hash = routeHash({ ...current.current, ...target });
+    const hash = routeHash({ ...current.current, jobId: undefined, assetId: undefined, approvalKind: undefined, ...target });
     if (hash === routeHash(current.current)) return true;
     if (!canLeave()) {
       blocked.current();
