@@ -23,10 +23,23 @@ def resources():
             pynvml.nvmlInit()
             _nvml = pynvml.nvmlDeviceGetHandleByIndex(0)
         memory = pynvml.nvmlDeviceGetMemoryInfo(_nvml)
-        result['gpu'] = {'name': pynvml.nvmlDeviceGetName(_nvml), 'total': memory.total, 'used': memory.used, 'free': memory.free, 'utilization': pynvml.nvmlDeviceGetUtilizationRates(_nvml).gpu, 'temperature': pynvml.nvmlDeviceGetTemperature(_nvml, 0), 'source': 'NVML'}
+        gpu = {'total': memory.total, 'used': memory.used, 'free': memory.free, 'source': 'NVML'}
+        result['gpu'] = gpu
+        # Keep measured memory even when a driver omits an optional sensor.
+        for key, read in [('name', lambda: pynvml.nvmlDeviceGetName(_nvml)),
+                          ('uuid', lambda: pynvml.nvmlDeviceGetUUID(_nvml)),
+                          ('driver', lambda: pynvml.nvmlSystemGetDriverVersion()),
+                          ('utilization', lambda: pynvml.nvmlDeviceGetUtilizationRates(_nvml).gpu),
+                          ('temperature', lambda: pynvml.nvmlDeviceGetTemperature(_nvml, 0))]:
+            try:
+                value = read()
+                gpu[key] = value.decode() if isinstance(value, bytes) else value
+            except Exception:
+                continue
     except Exception:
         result['gpu_monitor_status'] = 'NVML unavailable; GPU memory is unknown.'
     if hasattr(ctypes, 'windll'):
+        result['commit_required'] = True
         class MemoryStatus(ctypes.Structure):
             _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong)] + [(k, ctypes.c_ulonglong) for k in ['total_phys', 'avail_phys', 'total_page', 'avail_page', 'total_virtual', 'avail_virtual', 'avail_ext']]
         data = MemoryStatus()

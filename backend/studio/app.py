@@ -364,6 +364,12 @@ from .tool_setup import router as setup_tools_router
 app.include_router(setup_tools_router)
 from .app_updates import router as app_updates_router
 app.include_router(app_updates_router)
+from .resource_broker import router as hardware_router
+app.include_router(hardware_router)
+from .story_memory import router as story_memory_router
+app.include_router(story_memory_router)
+from .episode_workflow import router as episode_router
+app.include_router(episode_router)
 
 
 # Starlette uses the first matching route. Keep this fallback after every API router.

@@ -43,7 +43,8 @@ async def line(project_id:str,body:Line,session=Depends(require_session)):
     return script_audio.save_line(project_id,body.model_dump())
 @router.patch('/projects/{project_id}/lines/{identifier}')
 async def edit_line(project_id:str,identifier:str,body:EditLine,session=Depends(require_session)):
-    return script_audio.save_line(project_id,body.model_dump(exclude={'revision'}),identifier,body.revision)
+    omitted={'revision'} if 'scene_id' in body.model_fields_set else {'revision','scene_id'}
+    return script_audio.save_line(project_id,body.model_dump(exclude=omitted),identifier,body.revision)
 @router.post('/projects/{project_id}/lines/{identifier}/speak')
 async def speak(project_id:str,identifier:str,session=Depends(require_session)):
     return await asyncio.to_thread(script_audio.queue_line,project_id,identifier)

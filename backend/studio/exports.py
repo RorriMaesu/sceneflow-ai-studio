@@ -95,7 +95,7 @@ def embedded_caption_revision(store,project_id):
     return row['revision'] if row else 0
 
 
-def queue_export(project_id,automatic=False,preview=False,expected_revision=None):
+def queue_export(project_id,automatic=False,preview=False,expected_revision=None,replace_missing=False):
     from .production import pause,queue_snapshot
     project=db.project(project_id)
     timeline=copy.deepcopy(project['timeline'])
@@ -122,7 +122,10 @@ def queue_export(project_id,automatic=False,preview=False,expected_revision=None
             audio=db.one("SELECT sha256 FROM assets WHERE id=? AND project_id=? AND kind='audio'",(clip['audio_asset_id'],project_id))
             if not audio:raise ValueError('The generated audio sidecar is missing.')
             clip['audio_source_sha256']=audio['sha256']
-    return queue_snapshot('export',frozen,automatic=automatic)
+    queued=queue_snapshot('export',frozen,automatic=automatic)
+    if replace_missing and queued['status']=='completed':
+        queued=queue_snapshot('export',frozen,automatic=automatic,force=True)
+    return queued
 
 
 def execute_export(job,snapshot):

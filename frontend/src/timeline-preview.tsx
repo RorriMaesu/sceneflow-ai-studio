@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request, useConnection } from "./api";
+import { cutPositions, previewTracks } from "./preview-timing";
 
 function useMedia(id: string) {
   return useQuery<{ url: string }>({
@@ -77,6 +78,38 @@ function ClipPlayer({
   );
 }
 
+function StillPlayer({ id, time, end, playing, onTime, onEnd, onError }: {
+  id: string; time: number; end: number; playing: boolean;
+  onTime: (value: number) => void; onEnd: () => void; onError: () => void;
+}) {
+  const source = useMedia(id);
+  const [ready, setReady] = useState(false);
+  const cursor = useRef(time);
+  cursor.current = time;
+  const finish = useRef(onEnd);
+  finish.current = onEnd;
+  useEffect(() => {
+    if (!ready || !playing) return;
+    let previous = performance.now();
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      const next = cursor.current + (now - previous) / 1000;
+      previous = now;
+      if (next >= end) {
+        window.clearInterval(timer);
+        finish.current();
+      } else {
+        cursor.current = next;
+        onTime(next);
+      }
+    }, 80);
+    return () => window.clearInterval(timer);
+  }, [playing, ready, end, onTime]);
+  if (source.error) return <p role="alert">The still image could not be loaded.</p>;
+  return source.data ? <img src={useConnection.getState().url + source.data.url}
+    alt="Current storyboard frame" onLoad={() => setReady(true)} onError={onError} /> : null;
+}
+
 function PreviewAudio({
   track,
   time,
@@ -128,17 +161,13 @@ function PreviewAudio({
   );
 }
 
-export function TimelinePreview({ value }: { value: any }) {
+export function TimelinePreview({ value, stillIds }: { value: any; stillIds: Set<string> }) {
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [snap, setSnap] = useState(true);
   const [error, setError] = useState("");
-  const starts: number[] = [];
-  let total = 0;
-  for (const clip of value.clips) {
-    starts.push(total);
-    total += (clip.trim_out - clip.trim_in) / (clip.speed || 1);
-  }
+  const {starts, duration: total} = useMemo(() => cutPositions(value.clips), [value.clips]);
+  const clipKey = useMemo(() => JSON.stringify(value.clips), [value.clips]);
   let index = 0;
   for (let i = 0; i < starts.length; i++)
     if (starts[i] <= Math.min(time, total - 0.001)) index = i;
@@ -147,7 +176,7 @@ export function TimelinePreview({ value }: { value: any }) {
     setPlaying(false);
     setTime((v) => Math.min(v, Math.max(0, total - 0.01)));
     setError("");
-  }, [JSON.stringify(value.clips)]);
+  }, [clipKey]);
   const seek = (v: number) => {
     let next = Math.max(0, Math.min(total, v));
     if (snap) {
@@ -164,7 +193,8 @@ export function TimelinePreview({ value }: { value: any }) {
     setTime(next);
     if (next >= total) setPlaying(false);
   };
-  const voice = value.audio.some(
+  const audible = previewTracks<any>(value.audio, time, playing);
+  const voice = audible.some(
     (t: any) =>
       t.role === "voiceover" &&
       !t.mute &&
@@ -175,7 +205,9 @@ export function TimelinePreview({ value }: { value: any }) {
   return (
     <div className="assembled-preview">
       <div className="preview-picture">
-        <ClipPlayer
+        {stillIds.has(clip.asset_id) ? <StillPlayer key={clip.id} id={clip.asset_id}
+          time={time} end={starts[index + 1] ?? total} playing={playing} onTime={setTime} onEnd={finish}
+          onError={() => {setPlaying(false); setError("The still image could not be loaded.");}} /> : <ClipPlayer
           key={clip.id}
           clip={clip}
           start={starts[index]}
@@ -188,10 +220,10 @@ export function TimelinePreview({ value }: { value: any }) {
             setError(message);
             setPlaying(false);
           }}
-        />
+        />}
       </div>
       {value.settings.audio_mode === "mixed" &&
-        value.audio.map((track: any) => (
+        audible.map((track: any) => (
           <PreviewAudio
             key={track.id}
             track={track}
@@ -268,13 +300,22 @@ export function TimelinePreview({ value }: { value: any }) {
 }
 
 export function AudioWaveform({ assetId }: { assetId: string }) {
+  const [open, setOpen] = useState(false);
+  return <div><button className="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+    {open ? "Hide waveform" : "Show waveform"}</button>
+    {open && <WaveformDetail key={assetId} assetId={assetId} />}</div>;
+}
+
+function WaveformDetail({ assetId }: { assetId: string }) {
+  const [tile, setTile] = useState<number | null>(null);
+  const suffix = tile === null ? "" : `?tile=${tile}`;
   const result = useQuery<{
     peaks: number[];
     duration: number;
-    truncated: boolean;
+    start: number; span: number; tile_seconds: number;
   }>({
-    queryKey: ["waveform", assetId],
-    queryFn: () => request(`/api/assets/${assetId}/waveform`),
+    queryKey: ["waveform", assetId, tile],
+    queryFn: () => request(`/api/assets/${assetId}/waveform${suffix}`),
     staleTime: Infinity,
   });
   if (!result.data)
@@ -308,8 +349,13 @@ export function AudioWaveform({ assetId }: { assetId: string }) {
         />
       </svg>
       <figcaption>
-        Source waveform · {result.data.duration.toFixed(1)} s
-        {result.data.truncated ? " · first ten minutes" : ""}
+        {tile === null ? "Full source" : `Minute ${tile + 1}`} · {result.data.span.toFixed(1)} s
+        {result.data.duration > result.data.tile_seconds && <label>Waveform range
+          <select value={tile ?? ""} onChange={e => setTile(e.target.value === "" ? null : Number(e.target.value))}>
+            <option value="">Full source</option>
+            {Array.from({length: Math.ceil(result.data.duration / result.data.tile_seconds)}, (_, i) =>
+              <option key={i} value={i}>Minute {i + 1}</option>)}
+          </select></label>}
       </figcaption>
     </figure>
   );

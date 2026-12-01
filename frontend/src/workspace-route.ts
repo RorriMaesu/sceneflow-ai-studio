@@ -5,6 +5,7 @@ export interface WorkspaceRoute {
   projectId: string;
   sceneId: string;
   productionId: string;
+  episodeId: string;
   assembly: boolean;
 }
 
@@ -16,14 +17,16 @@ export function parseRoute(hash: string, lastProject = ""): WorkspaceRoute {
   const params = new URLSearchParams(hash.replace(/^#/, ""));
   const projectId = validId(params.get("project")) || (params.has("page") ? "" : validId(lastProject));
   const candidate = params.get("page") || "Overview";
+  const productionId = ["Overview", "Episode"].includes(candidate) ? validId(params.get("production")) : "";
+  const episodeId = candidate === "Episode" ? validId(params.get("episode")) : "";
   const page = Object.hasOwn(PAGE_NAMES, candidate) && (!projectPages.has(candidate) || projectId)
+    && (candidate !== "Episode" || (productionId && episodeId))
     ? candidate : "Overview";
-  const productionId = page === "Overview" ? validId(params.get("production")) : "";
   return {
     page, projectId,
     sceneId: projectPages.has(page) ? validId(params.get("scene")) : "",
-    productionId,
-    assembly: !!productionId && params.get("panel") === "assembly",
+    productionId, episodeId: page === "Episode" ? episodeId : "",
+    assembly: page === "Overview" && !!productionId && params.get("panel") === "assembly",
   };
 }
 
@@ -31,6 +34,10 @@ export function routeHash(route: WorkspaceRoute): string {
   const params = new URLSearchParams({ page: route.page });
   if (route.projectId) params.set("project", route.projectId);
   if (route.sceneId && projectPages.has(route.page)) params.set("scene", route.sceneId);
+  if (route.page === "Episode" && route.productionId && route.episodeId) {
+    params.set("production", route.productionId);
+    params.set("episode", route.episodeId);
+  }
   if (route.page === "Overview" && route.productionId) {
     params.set("production", route.productionId);
     if (route.assembly) params.set("panel", "assembly");
@@ -38,11 +45,29 @@ export function routeHash(route: WorkspaceRoute): string {
   return "#" + params.toString();
 }
 
-export function rememberRoute(route: WorkspaceRoute, storage: Storage = localStorage) {
+export function startupRoute(hash:string, storage?: Storage) {
   try {
+    storage ??= localStorage;
+    if (!hash || hash === "#") {
+      const saved = storage.getItem("sceneflow.start-episode."+(storage.getItem("sceneflow.agent") || ""));
+      if (saved) {
+        const episode = parseRoute(saved);
+        if (episode.page === "Episode") return episode;
+      }
+    }
+    return parseRoute(hash, storage.getItem("sceneflow.project") || "");
+  } catch { return parseRoute(hash); }
+}
+
+export function rememberRoute(route: WorkspaceRoute, storage?: Storage) {
+  try {
+    storage ??= localStorage;
     if (route.projectId) storage.setItem("sceneflow.project", route.projectId);
     if (route.projectId && projectPages.has(route.page))
       storage.setItem("sceneflow.location." + route.projectId, routeHash(route));
+    const startupKey = "sceneflow.start-episode."+(storage.getItem("sceneflow.agent") || "");
+    if (route.page === "Episode") storage.setItem(startupKey,routeHash(route));
+    else if (storage.getItem(startupKey)) storage.removeItem(startupKey);
   } catch { /* The URL still restores the current view when storage is full. */ }
 }
 

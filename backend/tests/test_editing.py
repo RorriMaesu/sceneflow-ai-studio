@@ -145,6 +145,26 @@ def test_waveform_is_bounded_and_rechecks_source_hash_before_cache(editor,monkey
     with pytest.raises(ValueError,match='changed on disk'):module.waveform(assets[0])
 
 
+def test_waveform_covers_sound_after_ten_minutes_and_can_seek_to_it(editor,monkeypatch):
+    store, modules, project, scenes, _, root = editor
+    media = modules['media']
+    insights = importlib.import_module('studio.insights')
+    monkeypatch.setattr(insights, 'db', store)
+    path = root / 'temp' / 'late-cue.flac'
+    media.run_tool([shutil.which('ffmpeg'), '-y', '-v', 'error', '-f', 'lavfi', '-i',
+                    'sine=frequency=440:sample_rate=8000:duration=1', '-af', 'adelay=605000',
+                    str(path)])
+    track = media.add_asset(project['id'], scenes[0]['id'], None, 'audio', path)
+    overview = insights.waveform(track)
+    assert overview['duration'] == 606 and not overview['truncated']
+    assert 0 < len(overview['peaks']) <= 256 and overview['peaks'][-1] > .05
+    tile = insights.waveform(track, 10)
+    assert (tile['start'], tile['span']) == (600, 6)
+    assert tile['peaks'][0] == 0 and tile['peaks'][-1] > .05
+    with pytest.raises(ValueError, match='inside the source'):
+        insights.waveform(track, 11)
+
+
 def test_failure_policy_partial_export_is_labeled_and_idempotent(editor,monkeypatch):
     import asyncio
     store,m,p,scenes,assets,root=editor

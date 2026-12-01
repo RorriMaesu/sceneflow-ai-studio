@@ -83,6 +83,8 @@ import { SoundStudio } from "./sound-studio";
 import { ProductionsHub,ProductionNavigator } from './productions';
 import type { ProductionSummary } from "./productions";
 import { DashboardHome } from "./dashboard-home";
+import { EpisodeWorkspace } from "./episode-workspace";
+import { StoryMemory } from "./story-memory";
 import { TimingCaptions } from './timing-captions';
 import { ProjectSteps, NextStep, StoryGuide, HelpPage } from "./guided-project";
 import { PAGE_NAMES, STEPS, isScenePhoto, reviewCandidate } from "./flow";
@@ -332,6 +334,9 @@ function Studio() {
   const openProduction = (id: string, assembly = false) => {
     if (navigate({ page: "Overview", sceneId: "", productionId: id, assembly })) setSidebar(false);
   };
+  const openEpisode = (productionId: string, episodeId: string) => {
+    if (navigate({page:"Episode", productionId, episodeId, projectId:"", sceneId:"", assembly:false})) setSidebar(false);
+  };
   const setSelected = (id: string) => navigate({ sceneId: id });
   const boot = useQuery<Bootstrap>({
     queryKey: ["bootstrap", connection.token, connection.url, active],
@@ -512,6 +517,19 @@ function Studio() {
     example = false,
     options?: NewVideoOptions,
   ) {
+    if (options?.purpose === "episode") {
+      return act(async()=>{
+        const parent = creationDraft.startsWith("episode.") ? creationDraft.slice("episode.".length) : "";
+        const result = await request<{production_id:string; episode_id:string}>("/api/episode-workflows", {
+          request_id: options.requestId, title, premise: brief.trim(), style: options.style || "",
+          target_seconds: (options.episodeMinutes || 20)*60, sequence_seconds: options.sequenceSeconds || 120,
+          ...(parent && {production_id:parent}),
+        });
+        await cache.invalidateQueries({queryKey:["productions"]});
+        openEpisode(result.production_id,result.episode_id);
+        return result;
+      }, "Episode plan created.");
+    }
     if(options?.purpose && options.purpose!=='short'){
       return act(async () => {
         const p = await request('/api/productions', { title, brief, purpose: options.purpose });
@@ -846,6 +864,7 @@ function Studio() {
                   />
                   {hasProductionDraft() && <button className="button" onClick={() => openIdea("new-production")}>Resume saved production draft</button>}
                   {connected && <ProductionsHub act={act} choose={choose} models={data.services.ollama.models.filter((m:any)=>!m.remote_host)}
+                    openEpisode={openEpisode} createEpisode={id=>openIdea(`episode.${id}`)}
                     focusId={productionFocus} productions={productions.data || []} listError={productions.error?.message}
                     refreshList={productions.refetch} assembly={route.assembly} onSelectProduction={openProduction} />}
                   {connected && <section className="section">
@@ -994,6 +1013,10 @@ function Studio() {
                     </div>
                   </section>}
                 </>
+              ) : page === "Episode" ? (
+                connected ? <EpisodeWorkspace key={route.episodeId} productionId={route.productionId} episodeId={route.episodeId}
+                  act={act} busy={busy} canUseModel={!!data.services.ollama.connected} openProject={choose} openProduction={openProduction} openActivity={()=>go("Generation Queue")} renderMedia={a=><Media asset={a}/>}/> :
+                  <Empty title="Connect your studio to reopen this episode" description="The episode and its checkpoints are saved on your PC." action={<Button primary onClick={()=>setPairOpen(true)}>Connect Studio</Button>}/>
               ) : page === "Help" ? (
                 <HelpPage go={go} />
               ) : page === "Generation Queue" ? (
@@ -1075,7 +1098,7 @@ function Studio() {
                     </div>
                   </div>
                   <ProjectStatus project={project} jobs={jobs} act={act} />
-                  <ProductionNavigator projectId={project.id} choose={choose}/>
+                  <ProductionNavigator projectId={project.id} choose={choose} openEpisode={openEpisode}/>
                   <ProjectSteps project={project} page={page} go={go} />
                   <NextStep
                     project={project}
@@ -1087,7 +1110,8 @@ function Studio() {
                     busy={busy}
                   />
                   {page === "Storyboard" && (
-                    <StoryGuide project={project} go={go} act={act} />
+                    <><StoryGuide project={project} go={go} act={act} />
+                      <StoryMemory key={project.id} project={project} act={act} go={go} choose={choose} initialScene={selected}/></>
                   )}
                   {['Storyboard','Timeline'].includes(page) && <SoundStudio key={project.id} project={project} act={act} renderMedia={(a)=><Media asset={a}/>} goSetup={()=>go('Setup')}/>}
                   {page === "Image Studio" && (
@@ -1373,6 +1397,8 @@ function Studio() {
         <div hidden={pairOpen}><NewVideoWizard
           key={creationDraft}
           draftKey={creationDraft}
+          productionTitle={productions.data?.find(p=>creationDraft==="episode."+p.id)?.title}
+          visualWorkflows={data?.services.comfy.connected ? models.data : []}
           onConnect={() => setPairOpen(true)}
           connected={connected}
           connecting={!!connection.token && boot.isPending}

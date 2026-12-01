@@ -11,7 +11,9 @@ import websockets
 
 from .adapters import graph_hash, registry
 from .config import ROOT, settings
+from .episode_estimate import record_execution
 from .media import asset_path, collect_outputs, select_asset
+from . import memory_recovery
 from .resources import resources
 from .store import db, encode, now, uid
 
@@ -21,6 +23,7 @@ ACTIVE = ('running','submitted','reconciling')
 
 def migrate():
     with db.connect(True) as con:
+        memory_recovery.migrate(con)
         con.execute('CREATE TABLE IF NOT EXISTS production_state(project_id TEXT PRIMARY KEY,paused INTEGER DEFAULT 1,auto_run INTEGER DEFAULT 0)')
         con.execute('CREATE TABLE IF NOT EXISTS production_runs(project_id TEXT PRIMARY KEY,started REAL,reason TEXT,paused_at REAL DEFAULT 0)')
         if 'paused_at' not in {r[1] for r in con.execute('PRAGMA table_info(production_runs)')}:con.execute('ALTER TABLE production_runs ADD COLUMN paused_at REAL DEFAULT 0')
@@ -48,9 +51,12 @@ def pause(project_id, paused=True):
 def stage_signature(scene,project,kind,source_id=None):
     body=scene['body'];config=project['settings'];fps=int(config.get('fps',16))
     from .continuity import visual_inputs
-    prompt,workflow,refs=visual_inputs(scene,project,kind)
+    from .story_memory import bound_shot
+    story=bound_shot(scene,db) or {}
+    prompt,workflow,refs=visual_inputs(scene,project,kind,memory=story)
     inputs={'positive_prompt':prompt,'negative_prompt':body.get('negative_prompt',''),'workflow_id':workflow,'base_seed':int(body.get('seed',26102026)),'width':int(config.get('width',640)),'height':int(config.get('height',352))}
     if refs:inputs['reference_asset_ids']=refs
+    if story:inputs['story_signature']=story['signature']
     if kind=='image':inputs['image_steps']=int(config.get('image_steps',12))
     else:
         inputs.update(frames=int(round(float(body.get('duration',3))*fps/4)*4+1),fps=fps,source_asset_id=source_id if source_id is not None else scene['selected_image_id'])
@@ -62,6 +68,7 @@ def snapshot_signature(snapshot,kind):
     config=snapshot.get('config',{})
     inputs={k:snapshot.get(k,config.get(k,default)) for k,default in [('positive_prompt',''),('negative_prompt',''),('workflow_id',''),('base_seed',snapshot.get('seed',26102026)-snapshot.get('candidate_index',0)),('width',640),('height',352)]}
     if snapshot.get('reference_asset_ids'):inputs['reference_asset_ids']=snapshot['reference_asset_ids']
+    if snapshot.get('story_inputs'):inputs['story_signature']=snapshot['story_inputs']['signature']
     if kind=='image':inputs['image_steps']=int(snapshot.get('image_steps',config.get('image_steps',12)))
     else:
         inputs.update(frames=snapshot['frames'],fps=snapshot['fps'],source_asset_id=snapshot['source_asset_id'])
@@ -77,7 +84,9 @@ def snapshot_for(scene, project, kind, source=None, config=None):
     body = scene['body']
     config = copy.deepcopy(config or project['settings'])
     from .continuity import visual_inputs,owned_references
-    prompt,workflow_id,reference_ids=visual_inputs(scene,{**project,'settings':config},kind)
+    from .story_memory import bound_shot
+    story=bound_shot(scene,db,require_current=True) or {}
+    prompt,workflow_id,reference_ids=visual_inputs(scene,{**project,'settings':config},kind,memory=story)
     entry = registry.get(workflow_id)
     if entry['status'] != 'ready':
         raise ValueError('Choose a verified available workflow before generating: '+entry['name'])
@@ -102,6 +111,8 @@ def snapshot_for(scene, project, kind, source=None, config=None):
         if not entry['capabilities'].get('reference_images'):raise ValueError('Choose the Qwen References workflow to use visual references.')
         data['reference_asset_ids']=reference_ids;data['reference_assets']=owned_references(db,project['id'],reference_ids)
     data['scene_brief']=body.get('summary','')
+    if story:
+        data['story_inputs']={key:story[key] for key in ('revision','signature','facts','handoff','cast','lines') if key in story}
     if kind=='video' and (body.get('ending_asset_id') or workflow_id=='wan22-first-last'):
         if not entry['capabilities'].get('first_last_frame'):raise ValueError('This workflow cannot use an ending frame. Choose Wan First & last frame.')
         if not body.get('ending_asset_id'):raise ValueError('Choose an ending frame for this workflow.')
@@ -111,7 +122,7 @@ def snapshot_for(scene, project, kind, source=None, config=None):
     return data
 
 
-def queue_snapshot(kind, snapshot, automatic=False, force=False, dependencies=None, priority=0):
+def queue_snapshot(kind, snapshot, automatic=False, force=False, dependencies=None, priority=0, recovery_of=None):
     frozen = copy.deepcopy(snapshot)
     frozen['automatic'] = automatic
     if kind in ['image','video']:
@@ -120,7 +131,7 @@ def queue_snapshot(kind, snapshot, automatic=False, force=False, dependencies=No
     elif kind in {'speech','music','effects','transcribe','align'}:identity={k:v for k,v in frozen.items() if k not in {'automatic','manual_override','manual_requested_at'}}
     else:identity={k:v for k,v in frozen.items() if k!='automatic'}
     request_key = hashlib.sha256(encode({'kind':kind,'snapshot':identity}).encode()).hexdigest()
-    if not force:
+    if not force and not recovery_of:
         old = db.one("SELECT * FROM jobs WHERE (request_key=? OR request_key LIKE ?) AND status NOT IN ('failed','cancelled','superseded') ORDER BY created DESC LIMIT 1", (request_key,request_key+':%'))
         if not old and kind in ['image','video']:
             for possible in db.all("SELECT * FROM jobs WHERE scene_id=? AND kind=? AND status NOT IN ('failed','cancelled','superseded') ORDER BY created DESC",(snapshot['scene_id'],kind)):
@@ -133,7 +144,11 @@ def queue_snapshot(kind, snapshot, automatic=False, force=False, dependencies=No
     identifier = uid()
     attempt = db.one('SELECT COUNT(*) n FROM jobs WHERE scene_id=? AND kind=?', (snapshot.get('scene_id'),kind))['n']+1
     used=db.one('SELECT id FROM jobs WHERE request_key=?',(request_key,))
-    db.execute('INSERT INTO jobs(id,project_id,scene_id,kind,status,snapshot,dependencies,priority,request_key,attempt,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)', (identifier, snapshot['project_id'], snapshot.get('scene_id'), kind, 'queued', encode(frozen), encode(dependencies or []), priority, request_key if not force and not used else request_key+':'+identifier, attempt, now()))
+    key = 'memory-retry:'+recovery_of if recovery_of else (request_key if not force and not used else request_key+':'+identifier)
+    sql = 'INSERT INTO jobs(id,project_id,scene_id,kind,status,snapshot,dependencies,priority,request_key,attempt,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
+    inserted = db.execute(sql + (' ON CONFLICT(request_key) DO NOTHING' if recovery_of else ''), (identifier, snapshot['project_id'], snapshot.get('scene_id'), kind, 'queued', encode(frozen), encode(dependencies or []), priority, key, attempt, now()))
+    if recovery_of and not inserted:
+        return db.one('SELECT * FROM jobs WHERE request_key=?', (key,))
     manifest = ROOT / 'projects' / snapshot['project_id'] / 'scenes' / (snapshot.get('scene_id') or 'production') / 'manifests' / (identifier+'.json')
     manifest.parent.mkdir(parents=True,exist_ok=True)
     manifest.write_text(json.dumps({'job_id':identifier,'attempt':attempt,'stage':kind,**frozen},indent=2),encoding='utf-8')
@@ -284,7 +299,9 @@ def update_job(identifier,status,**values):
     if set(values)-allowed:
         raise ValueError('Invalid operational job update')
     columns = ['status=?']+[key+'=?' for key in values]
-    db.execute('UPDATE jobs SET '+','.join(columns)+' WHERE id=?',(status,*values.values(),identifier))
+    # A story edit can supersede a queued job while the broker or adapter preflight is awaiting I/O.
+    changed=db.execute('UPDATE jobs SET '+','.join(columns)+" WHERE id=? AND status!='superseded'",(status,*values.values(),identifier))
+    if not changed:return
     job = db.one('SELECT project_id,scene_id,kind FROM jobs WHERE id=?',(identifier,))
     db.event('job.updated',{'job_id':identifier,'status':status,**(job or {})})
 
@@ -362,11 +379,19 @@ class Dispatcher:
 
     def next_job(self):
         jobs = db.all("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC,CASE kind WHEN 'plan' THEN 0 WHEN 'director' THEN 0 WHEN 'image' THEN 1 WHEN 'qa' THEN 2 WHEN 'video' THEN 3 ELSE 4 END,created")
+        holds = {(row['project_id'], row['preset_key']) for row in db.all('SELECT project_id,preset_key FROM visual_memory_incidents WHERE resumed IS NULL')} if jobs else set()
         for job in jobs:
             if self.deferred.get(job['id'],0)>time.monotonic():continue
             project = db.one('SELECT id,mode,archived,settings FROM projects WHERE id=?',(job['project_id'],))
             control = state(job['project_id'])
             snap = json.loads(job['snapshot'])
+            from .episode_workflow import job_held
+            if job_held(db, job, snap):
+                continue
+            if holds and job['kind'] in ('image','video') and (job['project_id'], memory_recovery.preset_key(job['kind'], snap)) in holds:
+                if job.get('error') != memory_recovery.WAIT:
+                    update_job(job['id'], 'queued', error=memory_recovery.WAIT)
+                continue
             run=db.one('SELECT * FROM production_runs WHERE project_id=?',(project['id'],))
             explicit=not snap.get('automatic') and (job['kind'] in ['export','master_export','qa'] or snap.get('manual_override')) and snap.get('manual_requested_at',job['created'])>(run['paused_at'] if run else 0)
             if job['scene_id'] and db.scene(job['scene_id'])['body'].get('disabled'):
@@ -471,6 +496,9 @@ class Dispatcher:
                 submit_path.write_text(json.dumps({'job_id':job['id'],'source_asset_id':snap.get('source_asset_id'),'source_sha256':snap.get('source_sha256'),'workflow_hash':graph_hash(graph),'software':versions,'graph':graph},indent=2),encoding='utf-8')
                 # The transaction claims the job before the only submission point.
                 with db.connect(True) as con:
+                    from .story_memory import supersede_stale_job
+                    if supersede_stale_job(con,job,snap):
+                        return
                     active=con.execute("SELECT id FROM jobs WHERE status IN ('running','submitted','reconciling') LIMIT 1").fetchone()
                     if active:
                         return
@@ -498,6 +526,9 @@ class Dispatcher:
                 update_job(job['id'],'queued',error='ComfyUI is unavailable. Start the backend; this job has not been submitted.')
             else:
                 update_job(job['id'],'reconciling',error='The backend disconnected. The original job will be reconciled; it will not be resubmitted automatically.')
+        except memory_recovery.VisualMemoryError as error:
+            memory_recovery.record_failure(db, job, error)
+            await self.failure_policy(job)
         except Exception as error:
             log.exception('Job %s failed',job['id'])
             update_job(job['id'],'failed',error=str(error)[:1800],finished=now())
@@ -558,12 +589,12 @@ class Dispatcher:
                 if job['comfy_prompt_id'] in history:
                     result=history[job['comfy_prompt_id']]
                     status=result.get('status',{})
+                    record_execution(db,job['id'],job['comfy_prompt_id'],status.get('messages'))
                     if status.get('status_str')=='error':
                         if db.one('SELECT cancel_requested FROM jobs WHERE id=?',(job['id'],))['cancel_requested']:
                             update_job(job['id'],'cancelled',finished=now(),error='This Studio-owned render was cancelled.');return
                         messages=status.get('messages',[])
-                        errors=[x[1].get('exception_message','Generation failed') for x in messages if x[0]=='execution_error']
-                        raise ValueError('ComfyUI generation failed: '+('; '.join(errors) or 'The backend interrupted this attempt.'))
+                        raise memory_recovery.execution_failure(messages)
                     if status.get('completed') or result.get('outputs'):
                         assets=await collect_outputs(client,job,result,entry)
                         await self.complete(job,assets)
@@ -607,6 +638,9 @@ class Dispatcher:
                 await self.wait_for_job(client,job,snap['workflow_definition'])
         except httpx.HTTPError:
             return
+        except memory_recovery.VisualMemoryError as error:
+            memory_recovery.record_failure(db, job, error)
+            await self.failure_policy(job)
         except Exception as error:
             update_job(job['id'],'failed',error=str(error)[:1800],finished=now())
             await self.failure_policy(job)
@@ -645,6 +679,10 @@ class Dispatcher:
         # Never let an old render silently replace a newly revised/selected scene.
         scene=db.scene(job['scene_id'])
         current=snapshot_is_current(snap,scene,project,job['kind']) and (job['kind']=='image' or bool(current_source(scene)))
+        if current and snap.get('story_inputs'):
+            from .story_memory import current_render_sources
+            with db.connect() as con:
+                current=current_render_sources(con,scene['id'],project['id'],snap)
         already_selected=current_source(scene) if job['kind']=='image' else current_video(scene)
         if already_selected and already_selected['id']==candidate['id'] and not already_selected['approved']:
             already_selected=None

@@ -2291,9 +2291,10 @@ main {
   border-radius: 10px;
   overflow: hidden;
 }
-.preview-picture video {
+.preview-picture video, .preview-picture img {
   width: 100%;
   max-height: 440px;
+  object-fit: contain;
   display: block;
 }
 .assembled-preview input[type="range"] {

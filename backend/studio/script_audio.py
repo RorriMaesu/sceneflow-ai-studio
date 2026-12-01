@@ -41,7 +41,8 @@ def save_line(project_id,values,identifier=None,revision=None):
         next_revision=previous['revision']+1 if previous else 1
         if previous:con.execute('INSERT OR IGNORE INTO script_line_revisions VALUES(?,?,?,?)',(identifier,previous['revision'],encode(dict(previous)),now()))
         start=values.get('start')
-        con.execute('INSERT OR REPLACE INTO script_lines VALUES(?,?,?,?,?,?,?,?,?,?)',(identifier,project_id,values.get('scene_id'),values.get('cast_id'),values['text'],start if start is not None else 0,next_revision,None,previous['created'] if previous else now(),int(start is None)))
+        scene_id=values.get('scene_id',previous['scene_id'] if previous else None)
+        con.execute('INSERT OR REPLACE INTO script_lines VALUES(?,?,?,?,?,?,?,?,?,?)',(identifier,project_id,scene_id,values.get('cast_id'),values['text'],start if start is not None else 0,next_revision,None,previous['created'] if previous else now(),int(start is None)))
     return db.one('SELECT * FROM script_lines WHERE id=?',(identifier,))
 
 

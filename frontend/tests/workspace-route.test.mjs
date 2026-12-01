@@ -1,15 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseRoute, routeHash, projectLocation, rememberRoute } from "../src/workspace-route.ts";
+import { parseRoute, routeHash, projectLocation, rememberRoute, startupRoute } from "../src/workspace-route.ts";
 import { pairWithAgent } from "../src/agent-request.ts";
 
 test("reloading a review or production assembly restores its exact destination", () => {
   for (const hash of [
     "#page=Video+Studio&project=project-a&scene=scene-3",
     "#page=Overview&project=project-a&production=show-b&panel=assembly",
+    "#page=Episode&production=show-b&episode=pilot",
   ]) assert.equal(routeHash(parseRoute(hash)), hash);
   assert.equal(parseRoute("#page=Timeline&project=bad%2Fid").page, "Overview");
   assert.equal(parseRoute("#page=Settings&scene=unrelated").sceneId, "");
+  assert.equal(parseRoute("#page=Episode&episode=unowned").page, "Overview");
 });
 
 test("opening a different workspace preserves each project's last step and scene", () => {
@@ -23,6 +25,21 @@ test("opening a different workspace preserves each project's last step and scene
   assert.deepEqual(projectLocation("first", storage), cut);
   assert.deepEqual(projectLocation("second", storage), review);
   assert.equal(projectLocation("third", storage), undefined);
+});
+
+test("a fresh launch resumes the episode left open on this studio",()=>{
+  const entries = new Map();
+  const storage = {setItem:(key,value)=>entries.set(key,value),getItem:key=>entries.get(key),removeItem:key=>entries.delete(key)};
+  storage.setItem("sceneflow.agent","studio-a");
+  const episode = parseRoute("#page=Episode&production=series&episode=pilot");
+  rememberRoute(episode,storage);
+  assert.deepEqual(startupRoute("",storage),episode);
+  assert.equal(startupRoute("#page=Help",storage).page,"Help");
+  storage.setItem("sceneflow.agent","studio-b");
+  assert.equal(startupRoute("",storage).page,"Overview");
+  storage.setItem("sceneflow.agent","studio-a");
+  rememberRoute(parseRoute("#page=Overview"),storage);
+  assert.equal(startupRoute("",storage).page,"Overview");
 });
 
 test("pairing validates the candidate independently of the previous studio", async t => {

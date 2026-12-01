@@ -68,3 +68,14 @@ test("the unified wizard opens an existing production draft from the old form", 
   assert.match(form, /Create production/);
   storage.removeItem("sceneflow.safe-draft.new-production");
 });
+
+test("a new episode offers a 20-minute target split into ten reviewable sequences", () => {
+  const form = renderToStaticMarkup(createElement(NewVideoWizard, {
+    models: [], connected: true, draftKey: "episode.my-series", productionTitle: "My Series",
+  }));
+  assert.match(form, /My Series/);
+  assert.match(form, /Episode premise/);
+  assert.match(form, /Visual style/);
+  assert.match(form, /10 timed sequences/);
+  assert.match(form, /Create episode plan/);
+});

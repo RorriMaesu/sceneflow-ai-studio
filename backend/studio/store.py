@@ -66,6 +66,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS chat(id TEXT PRIMARY KEY,project_id TEXT,role TEXT,content TEXT,created REAL);
             CREATE TABLE IF NOT EXISTS qa(id TEXT PRIMARY KEY,asset_id TEXT,model TEXT,body TEXT,created REAL);
             CREATE TABLE IF NOT EXISTS asset_selections(scene_id TEXT,kind TEXT,asset_id TEXT,input_signature TEXT,PRIMARY KEY(scene_id,kind));
+            CREATE TABLE IF NOT EXISTS visual_execution_times(job_id TEXT PRIMARY KEY, started REAL NOT NULL, finished REAL NOT NULL CHECK(finished>started));
             CREATE INDEX IF NOT EXISTS scenes_project ON scenes(project_id,position);
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status,priority,created);
             CREATE INDEX IF NOT EXISTS jobs_scene_kind ON jobs(scene_id,kind);
@@ -110,7 +111,7 @@ class Store:
             row['scene_count'] = self.one('SELECT COUNT(*) n FROM scenes WHERE project_id=?', (row['id'],))['n']
         return rows
 
-    def create_project(self, title, brief='', mode='hybrid', settings=None):
+    def insert_project(self, con, title, brief='', mode='hybrid', settings=None):
         identifier = uid()
         shape=(settings or {}).get('video_shape','landscape')
         if shape not in ['landscape','portrait','square']:raise ValueError('Choose a supported video shape.')
@@ -119,8 +120,13 @@ class Store:
         values.setdefault('auto_approve_images',True)
         values.setdefault('auto_approve_videos',True)
         values['auto_export']=(settings or {}).get('auto_export',True)
-        self.execute('INSERT INTO projects(id,title,brief,mode,settings,created,updated) VALUES(?,?,?,?,?,?,?)', (identifier, title, brief, mode, encode(values), now(), now()))
-        self.execute('INSERT INTO timelines VALUES(?,?,?,?)', (identifier, 1, encode({'clips': [], 'audio': [], 'settings': {'width': export_width, 'height': export_height, 'fps': 30, 'codec': 'h264', 'crf': 18, 'audio_mode': 'silent', 'fit': 'pad', 'transition': 'cut', 'loop': 'none', 'repeats': 1}}), now()))
+        con.execute('INSERT INTO projects(id,title,brief,mode,settings,created,updated) VALUES(?,?,?,?,?,?,?)', (identifier, title, brief, mode, encode(values), now(), now()))
+        con.execute('INSERT INTO timelines VALUES(?,?,?,?)', (identifier, 1, encode({'clips': [], 'audio': [], 'settings': {'width': export_width, 'height': export_height, 'fps': 30, 'codec': 'h264', 'crf': 18, 'audio_mode': 'silent', 'fit': 'pad', 'transition': 'cut', 'loop': 'none', 'repeats': 1}}), now()))
+        return identifier
+
+    def create_project(self, title, brief='', mode='hybrid', settings=None):
+        with self.connect(True) as con:
+            identifier = self.insert_project(con, title, brief, mode, settings)
         self.event('project.created', {'project_id': identifier})
         return self.project(identifier)
 
@@ -239,8 +245,8 @@ class Store:
         where = ' WHERE ' + ' AND '.join(filters) if filters else ''
         # Filtering and limiting happen before reading any snapshot fields.
         rows = self.all(f"""WITH page AS (
-            SELECT {JOB_SUMMARY},snapshot FROM jobs{where} ORDER BY created DESC,id DESC LIMIT ?
-        ) SELECT id,project_id,scene_id,kind,status,progress,created,
+            SELECT {JOB_SUMMARY},snapshot,error FROM jobs{where} ORDER BY created DESC,id DESC LIMIT ?
+        ) SELECT id,project_id,scene_id,kind,status,progress,created,substr(error,1,500) AS error,
             json_extract(snapshot,'$.scene_title') scene_title, json_extract(snapshot,'$.title') title,
             json_extract(snapshot,'$.production_id') production_id, json_extract(snapshot,'$.setup_probe') setup_probe,
             json_extract(snapshot,'$.pack_id') pack_id, json_extract(snapshot,'$.inputs.seconds') sample_seconds,

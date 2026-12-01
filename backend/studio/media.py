@@ -73,11 +73,19 @@ def executable(kind):
     raise ValueError(f'{kind} is unavailable. Add the portable media tools in Studio settings.')
 
 
-def run_tool(arguments, timeout=180):
+def run_tool(arguments, timeout=180, *, capture_progress=False):
     from .storage import worker_environment
     environment = worker_environment()
+    owner=export_owner.get()
+    telemetry=None
+    if owner and Path(arguments[0]).stem.lower()=='ffmpeg' and '-i' in arguments:
+        telemetry=owner['folder']/'ffmpeg-progress.txt'
+        telemetry.unlink(missing_ok=True)
+        arguments=[arguments[0],'-nostats','-progress',str(telemetry),*arguments[1:]]
+    elif capture_progress:
+        arguments=[arguments[0],'-nostats','-stats_period','60','-progress','pipe:1',*arguments[1:]]
     process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', env=environment, cwd=ROOT/'temp', creationflags=0x08000000 if os.name=='nt' else 0)
-    marker=None;owner=export_owner.get()
+    marker=None
     if owner:
         marker=owner['folder']/'worker.json'
     for argument in ([] if marker else arguments[1:]):
@@ -90,17 +98,50 @@ def run_tool(arguments, timeout=180):
         except (ValueError,OSError,psutil.Error):pass
     if marker:
         marker.write_text(encode({'pid':process.pid,'created':psutil.Process(process.pid).create_time(),'binary':str(Path(arguments[0]).resolve()),'arguments':list(arguments)}),encoding='utf-8')
-    started=time.monotonic()
+    started=last_advance=last_sample=time.monotonic()
+    last_metrics=None
+    last_output_time=-1
     try:
         while True:
             if owner:
                 current=owner['store'].one('SELECT cancel_requested FROM jobs WHERE id=?',(owner['job_id'],))
                 if current and current['cancel_requested']:raise MediaCancelled('Export stopped. Completed sections and all source takes are kept for retry.')
-            if time.monotonic()-started>timeout:raise subprocess.TimeoutExpired(arguments,timeout)
+            now=time.monotonic()
+            if telemetry and now-last_sample>=5 and process.poll() is None:
+                last_sample=now
+                try:
+                    child=psutil.Process(process.pid)
+                    cpu=child.cpu_times();io=child.io_counters()
+                    target=Path(arguments[-1])
+                    size=target.stat().st_size if arguments[-1]!='-' and target.is_file() else 0
+                    metrics=(cpu.user+cpu.system,io.read_bytes,size)
+                    if metrics!=last_metrics:last_metrics=metrics;last_advance=now
+                except (OSError,psutil.Error):pass
+                try:
+                    span=owner.get('progress_span')
+                    if telemetry.is_file():
+                        with telemetry.open('rb') as report:
+                            report.seek(max(0,report.seek(0,2)-4096))
+                            times=[int(line[12:]) for line in report.read().splitlines()
+                                   if line.startswith(b'out_time_us=') and line[12:].isdigit()]
+                        if times:
+                            if times[-1]>last_output_time:
+                                last_output_time=times[-1];last_advance=now
+                            if span:
+                                lo,hi,seconds=span
+                                amount=lo+(hi-lo)*min(1,last_output_time/1e6/seconds)
+                                owner['store'].execute('UPDATE jobs SET progress=MAX(progress,?) WHERE id=?',(amount,owner['job_id']))
+                except OSError:pass
+            if (now-last_advance>max(300,min(timeout,900)) if telemetry else now-started>timeout):
+                raise subprocess.TimeoutExpired(arguments,timeout)
             try:
                 output,error=process.communicate(timeout=.5);break
             except subprocess.TimeoutExpired:continue
         if process.returncode:raise ValueError('Media processing failed: '+error[-1500:])
+        if capture_progress and telemetry:
+            with telemetry.open('rb') as report:
+                report.seek(max(0,report.seek(0,2)-4096))
+                return report.read().decode('ascii','replace')
         return output
     except subprocess.TimeoutExpired:
         process.kill();process.communicate()
@@ -109,23 +150,40 @@ def run_tool(arguments, timeout=180):
         if process.poll() is None:
             process.kill();process.communicate()
         if marker:marker.unlink(missing_ok=True)
+        if telemetry:telemetry.unlink(missing_ok=True)
 
 
 def probe(path, decode=True):
     safe_inputs=['-protocol_whitelist','file,pipe','-format_whitelist','mov,matroska,webm,wav,mp3,flac,ogg,aac,avi']
-    data = json.loads(run_tool([executable('ffprobe'), '-v', 'error', *safe_inputs, '-show_format', '-show_streams', '-count_frames', '-of', 'json', str(path)]))
+    command = [executable('ffprobe'), '-v', 'error', *safe_inputs]
+    data = json.loads(run_tool([*command, '-show_format', '-show_streams', '-of', 'json', str(path)]))
+    duration = float(data.get('format', {}).get('duration', 0))
+    timeout = max(300, min(86400, duration * 8 + 300))
     videos = [s for s in data['streams'] if s['codec_type']=='video']
     audios = [s for s in data['streams'] if s['codec_type']=='audio']
     result = {'duration': float(data.get('format', {}).get('duration', 0)), 'bytes': path.stat().st_size, 'audio_streams': len(audios), 'subtitle_streams':sum(s['codec_type']=='subtitle' for s in data['streams']), 'audio': [{'sample_rate': s.get('sample_rate'), 'channels': s.get('channels'), 'channel_layout': s.get('channel_layout')} for s in audios]}
     if videos:
         stream = videos[0]
         numerator, denominator = stream.get('avg_frame_rate', '0/1').split('/')
-        result.update(width=stream['width'], height=stream['height'], fps=float(numerator)/float(denominator or 1), frames=int(stream.get('nb_read_frames', stream.get('nb_frames', 0)) or 0), codec=stream['codec_name'])
+        count = stream.get('nb_frames')
+        if not decode and (not str(count).isdigit() or int(count) < 1):
+            value = run_tool([*command, '-select_streams', 'v:0', '-count_frames',
+                              '-show_entries', 'stream=nb_read_frames', '-of', 'json', str(path)], timeout=timeout)
+            count = json.loads(value)['streams'][0].get('nb_read_frames', 0)
+        result.update(width=stream['width'], height=stream['height'], fps=float(numerator)/float(denominator or 1), frames=int(count) if str(count).isdigit() else 0, codec=stream['codec_name'])
         if stream.get('duration'):result['video_duration']=float(stream['duration'])
+        if stream.get('start_time'):result['video_start']=float(stream['start_time'])
+    if audios and audios[0].get('start_time'):result['audio_start']=float(audios[0]['start_time'])
     if audios and audios[0].get('duration'):result['audio_duration']=float(audios[0]['duration'])
     if 'video_duration' in result and 'audio_duration' in result:result['av_duration_difference']=abs(result['video_duration']-result['audio_duration'])
     if decode:
-        run_tool([executable('ffmpeg'), '-v', 'error', '-xerror', *safe_inputs, '-i', str(path), '-map', '0:v?', '-map', '0:a?', '-f', 'null', '-'], timeout=max(300,min(7200,result['duration']*2)))
+        progress=run_tool([executable('ffmpeg'), '-v', 'error', '-xerror', *safe_inputs, '-i', str(path),
+                           '-map', '0:v:0?', '-map', '0:a?', *(['-fps_mode','passthrough'] if videos else []), '-f', 'null', '-'],
+                          timeout=timeout,capture_progress=bool(videos))
+        if videos:
+            counts=[line[6:].strip() for line in progress.splitlines() if line.startswith('frame=')]
+            if not counts or not counts[-1].isdigit():raise ValueError('Media verification could not count decoded frames.')
+            result['frames']=int(counts[-1])
     return result
 
 
@@ -148,7 +206,7 @@ def verify(path, kind):
     return result
 
 
-def add_asset(project_id, scene_id, job_id, kind, incoming, source_asset_id=None, extra=None):
+def add_asset(project_id, scene_id, job_id, kind, incoming, source_asset_id=None, extra=None, *, validate_output=None):
     if source_asset_id:
         source = db.one('SELECT * FROM assets WHERE id=?', (source_asset_id,))
         if not source or source['project_id'] != project_id or (scene_id and source['scene_id'] != scene_id):
@@ -167,8 +225,15 @@ def add_asset(project_id, scene_id, job_id, kind, incoming, source_asset_id=None
     destination.parent.mkdir(parents=True, exist_ok=True)
     require_space(destination.parent, incoming.stat().st_size)
     temporary = destination.with_suffix(destination.suffix+'.part')
-    shutil.copyfile(incoming, temporary)
-    metadata = {**verify(temporary, kind), **(extra or {})}
+    try:
+        shutil.copyfile(incoming, temporary)
+        measured = verify(temporary, kind)
+        if validate_output:
+            validate_output(measured)
+        metadata = {**measured, **(extra or {})}
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     if job_id and kind in ['image','video']:
         job=db.one('SELECT snapshot FROM jobs WHERE id=?',(job_id,))
         expected=json.loads(job['snapshot']) if job else {}

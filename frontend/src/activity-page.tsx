@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request, useConnection } from "./api";
 import type { Project, Job } from "./types";
+import {HardwareCalibration, JobBudget} from "./hardware-panel";
 const status: Record<string, string> = {
   completed: "Done",
   failed: "Needs review",
@@ -126,6 +127,7 @@ export function ActivityPage({
     <section>
       <h1>Activity</h1>
       <p>See what is working, waiting, or ready for your review.</p>
+      {token && !legacyJobs && <HardwareCalibration/>}
       <div className="activity-filters">
         <label>
           Show activity for
@@ -191,7 +193,7 @@ export function ActivityPage({
               <button className="button" onClick={() => openProjectStep(j.project_id, pages[j.kind] || "Storyboard", j.scene_id)}>
                 {j.kind === "image" ? "Open scene photos" : j.kind === "video" ? "Open scene clips" : j.kind === "export" ? "Open saved videos" : "Open video"}
               </button>}
-            {["failed", "cancelled"].includes(j.status) && (
+            {["failed", "cancelled"].includes(j.status) && !j.error?.startsWith("Hardware memory exhausted") && (
               <button
                 className="button"
                 onClick={() =>
@@ -266,6 +268,7 @@ export function ActivityPage({
               </button>
             </details>
           )}
+          {!legacyJobs && <JobBudget job={j} act={act}/>}
           <TaskDetails job={j} legacyJob={legacyJobs ? j : undefined} act={act}/>
         </article>
       ))}

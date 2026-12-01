@@ -16,12 +16,18 @@ from .store import db,uid
 router=APIRouter(prefix='/api')
 
 
-def visual_inputs(scene,project,kind):
+def visual_inputs(scene,project,kind,*,memory=None):
     body=scene['body'];config=project['settings']
     references=body.get('reference_asset_ids',config.get('reference_asset_ids',[])) if kind=='image' else []
     if not isinstance(references,list) or len(references)>3 or len(set(references))!=len(references) or any(not isinstance(v,str) for v in references):
         raise ValueError('Choose up to three different project reference images.')
     prompt=body.get('image_prompt' if kind=='image' else 'video_prompt','')
+    from .story_memory import bound_shot
+    if memory is None:memory=bound_shot(scene,db)
+    if memory:
+        if memory['prompt']:prompt+='\nApproved shot continuity:\n'+memory['prompt']
+        if kind=='image':
+            references=list(dict.fromkeys([*references,*memory['reference_ids']]))[:3]
     rules=config.get('visual_rules','').strip()
     if rules:prompt+='\nLocked appearance and style rules: '+rules
     workflow=body.get(kind+'_workflow') or config.get(kind+'_workflow')

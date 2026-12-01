@@ -1,0 +1,21 @@
+.episode-workspace { display: grid; gap: 1rem; max-width: 78rem; min-width: 0; }
+.episode-workspace h1, .episode-workspace h3, .episode-workspace p { overflow-wrap: anywhere; }
+.episode-workspace .back-link { justify-self: start; }
+.episode-workspace .button-row { flex-wrap: wrap; }
+.episode-workspace .button { white-space: normal; }
+.episode-workspace label { display: grid; gap: .4rem; min-width: 0; }
+.episode-workspace input, .episode-workspace textarea, .episode-workspace select { width: 100%; max-width: 100%; }
+.episode-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(10rem,100%),1fr)); gap: .65rem; }
+.episode-metrics div, .episode-sequences > li { background: #1b1b24; border: 1px solid #34333f; border-radius: .7rem; padding: .9rem 1rem; }
+.episode-metrics dt { color: #bbbaca; font-size: .82rem; }
+.episode-metrics dd { margin: .4rem 0 0; font-size: 1.4rem; font-variant-numeric: tabular-nums; }
+.episode-plan, .episode-plan form, .episode-preview { display: grid; gap: .8rem; min-width: 0; }
+.episode-plan fieldset { display: grid; gap: .65rem; border: 0; padding: 0; min-width: 0; }
+.episode-plan legend { font-weight: 600; margin-bottom: .6rem; }
+.episode-plan form > button { justify-self: start; }
+.episode-beats, .episode-sequences { display: grid; gap: .8rem; padding-left: 1.5rem; }
+.episode-sequences li::marker, .episode-beats li::marker { color: #c3afdf; }
+.episode-sequences > li > * + *, .episode-beats label { margin-top: .65rem; }
+.episode-preview { padding-top: 1rem; border-top: 1px solid #383842; }
+.episode-frame { display: grid; gap: .6rem; background: #101017; border-radius: .4rem; padding: 1rem; }
+.episode-frame img { max-height: 45vh; width: 100%; object-fit: contain; }

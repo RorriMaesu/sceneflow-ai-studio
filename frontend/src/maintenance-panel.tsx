@@ -14,6 +14,8 @@ export function MaintenancePanel({
 }) {
   const paired = !!useConnection((s) => s.token);
   const [plan, setPlan] = useState<any>();
+  const [cache, setCache] = useState<{ id: string; bytes: number; items: {key: string}[] }>();
+  const [recoveredBytes, setRecoveredBytes] = useState<number>();
   const history = useQuery<any[]>({
     queryKey: ["maintenance"],
     queryFn: () => request("/api/maintenance/history"),
@@ -54,6 +56,24 @@ export function MaintenancePanel({
           </p>
         </>
       )}
+      <h4>Free render cache space</h4>
+      <p>SceneFlow can rebuild these video sections and audio mixes from their sources.
+        Clearing them may make a future export take longer.</p>
+      <button className="button" disabled={!paired} onClick={() => act(async () => {
+        const review = await request<NonNullable<typeof cache>>("/api/maintenance/cache/review", {});
+        setCache(review);
+        setRecoveredBytes(undefined);
+      }, "")}>Review reusable cache</button>
+      {cache && <div>
+        <p role="status">{cache.items.length ? `${cache.items.length} reusable sections · ${(cache.bytes / 1024 ** 2).toFixed(1)} MiB available to clear`
+          : "No reusable cache is available to clear."}</p>
+        {cache.items.length > 0 && <button className="button" onClick={() => act(async () => {
+          const result = await request<{bytes: number}>(`/api/maintenance/cache/${cache.id}/clear`, {});
+          setRecoveredBytes(result.bytes);
+          setCache(undefined);
+        }, "")}>Clear reviewed cache</button>}
+      </div>}
+      {recoveredBytes !== undefined && <p role="status">Freed {(recoveredBytes / 1024 ** 2).toFixed(1)} MiB of render cache.</p>}
       <h4>Review old temporary export files</h4>
       <p>
         Only export scratch folders from finished jobs older than a day are

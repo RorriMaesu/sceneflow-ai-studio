@@ -3,13 +3,17 @@ import asyncio
 import ctypes
 import json
 import os
+import shutil
 import time
 
 import httpx
 import psutil
+from fastapi import APIRouter, Depends
 
 from .config import ROOT, settings
+from . import hardware_budget as budget
 from .resources import resources
+from .security import require_session
 from .store import db, encode, now
 
 GIB = 1024 ** 3
@@ -22,6 +26,7 @@ def migrate():
         con.executescript('''
         CREATE TABLE IF NOT EXISTS resource_reservations(resource TEXT PRIMARY KEY,job_id TEXT,owner_pid INTEGER,owner_created REAL,started REAL,updated REAL,body TEXT);
         CREATE TABLE IF NOT EXISTS resource_measurements(job_id TEXT PRIMARY KEY,body TEXT,updated REAL);
+        CREATE INDEX IF NOT EXISTS resource_preset_recent ON resource_measurements(json_extract(body,'$.signature'),updated DESC);
         ''')
 
 
@@ -90,6 +95,8 @@ def required(job):
     """Conservative admission floors; new providers also require a qualified profile."""
     snapshot = json.loads(job['snapshot']) if isinstance(job['snapshot'], str) else job['snapshot']
     kind = job['kind']
+    if kind in budget.CPU_EXPORTS:
+        return {'gpu_free': 0, 'ram_free': 2 * GIB, 'basis': 'CPU assembly with at least 3 GiB available RAM and 4 GiB commit headroom.'}
     if kind == 'video':
         scale = max(1, snapshot.get('width', 640) * snapshot.get('height', 352) * snapshot.get('frames', 49) / (640 * 352 * 49))
         return {'gpu_free': min(14 * GIB, (10 + scale) * GIB), 'ram_free': min(16 * GIB, (6 + 2 * scale) * GIB), 'basis': 'Conservative admission for the existing offloaded Wan preset; measured peaks are recorded per task.'}
@@ -106,18 +113,24 @@ def required(job):
 
 
 def admission(profile, telemetry):
-    gpu = telemetry.get('gpu')
-    if not gpu:
-        return 'Graphics memory could not be measured. Studio is waiting before loading another model.'
-    reserve = max(2 * GIB, settings['vram_reserve_mb'] * 1024 ** 2)
-    # Profiles express minimum free GPU including model/activation workspace; reserve stays outside it.
-    if gpu['free'] < profile['gpu_free'] + reserve:
-        return 'Waiting for enough graphics memory. Close another graphics-heavy app, or choose a lighter creation setting.'
-    if telemetry.get('ram_available', 0) < profile['ram_free'] + GIB:
-        return 'Waiting for enough computer memory. Close memory-heavy apps, or choose a lighter creation setting.'
-    if telemetry.get('commit_limit') and telemetry['commit_limit'] - telemetry['commit_total'] < profile['ram_free'] + 2 * GIB:
-        return 'Windows has too little memory headroom for this task. Your saved work is safe; free memory before continuing.'
-    return None
+    return budget.wait_reason(budget.checks(profile, telemetry))
+
+
+def observed_profile(job, telemetry):
+    profile = required(job)
+    hardware, preset, signature = budget.identity(job, telemetry)
+    if job['kind'] not in budget.VISUALS or not (hardware['driver'] and hardware['uuid'] and preset['workflow_hash']):
+        return profile
+    rows = db.all("""SELECT body FROM resource_measurements WHERE json_extract(body,'$.signature')=?
+                     AND json_extract(body,'$.outcome')='completed' ORDER BY updated DESC LIMIT 12""", (signature,))
+    records = [json.loads(r['body']) for r in rows]
+    if len(records) >= 3:
+        for key, prefix in [('gpu_free','gpu_used'),('ram_free','ram_used')]:
+            growth = [r[prefix+'_peak']-r[prefix+'_start'] for r in records if r.get(prefix+'_start') is not None]
+            if growth:
+                profile[key] = max(profile[key], int(max(growth)*1.1))
+        profile['basis'] += f' Accounts for observed growth across {len(records)} recent successful matching tasks.'
+    return profile
 
 
 class ResourceBroker:
@@ -126,6 +139,9 @@ class ResourceBroker:
         self.job_id = None
         self.monitor = None
         self.measurement = None
+        self.cache_state = 'cold_or_unknown'
+        self.last_visual = None
+        self.disks = []
 
     async def prepare_backend(self, job):
         """Only release cached Studio-owned Comfy weights after checking it is idle."""
@@ -150,10 +166,21 @@ class ResourceBroker:
                     owner = prompt[3].get('sceneflow', {}).get('job_id') if len(prompt) > 3 and isinstance(prompt[3], dict) else None
                     original = db.one('SELECT status FROM jobs WHERE id=?', (owner,)) if owner else None
                     if original and original['status'] not in ACTIVE:
+                        telemetry = resources()
+                        hw, preset, signature = budget.identity(job, telemetry)
+                        warm = (job['kind'] in budget.VISUALS and original['status'] == 'completed'
+                                and self.last_visual == (owner, signature) and hw['uuid'] and hw['driver']
+                                and preset['workflow_hash'] and not admission(observed_profile(job, telemetry), telemetry))
                         check = (await client.get(settings['comfy_url'] + '/queue')).json()
-                        if not check.get('queue_running') and not check.get('queue_pending'):
+                        if check.get('queue_running') or check.get('queue_pending'):
+                            return 'Waiting for the current photo or video work to finish.'
+                        if warm:
+                            self.cache_state = 'warm_eligible'
+                        else:
                             response = await client.post(settings['comfy_url'] + '/free', json={'unload_models': True, 'free_memory': True})
                             response.raise_for_status()
+                            self.cache_state = 'unload_requested'
+                            self.last_visual = None
             except (httpx.HTTPError, ValueError):
                 if job['kind'] in {'image', 'video'}:
                     return 'The local photo/video service is unavailable. Start it and this task can continue.'
@@ -167,15 +194,23 @@ class ResourceBroker:
         return None
 
     async def acquire(self, job, recovering=False):
-        if job['kind'] not in GPU_KINDS:
-            if job['kind'] in {'export','master_export'} and resources().get('ram_available',0)<3*GIB:
-                return 'Waiting for enough computer memory to assemble video. Close memory-heavy apps; saved render sections are kept.'
-            return None
-        migrate()
         if self.job_id == job['id']:
             return None
+        if job['kind'] not in GPU_KINDS and job['kind'] not in budget.CPU_EXPORTS:
+            return None
+        migrate()
         if self.job_id:
-            return 'Another Studio task is still using the graphics card.'
+            return 'Waiting for the current Studio task to finish.'
+        self.cache_state = 'cold_or_unknown'
+        self.disks = budget.disk_checks(job['kind'], db, job)
+        if job['kind'] in budget.CPU_EXPORTS:
+            self.cache_state = 'cpu'
+            initial = resources()
+            profile = required(job)
+            reason = budget.wait_reason(budget.checks(profile, initial, self.disks, cpu=True))
+            if not reason:
+                self.start_monitor(job, profile, initial)
+            return reason
         if not self.lock.acquire():
             return 'Another Studio window or process is using the graphics card. This task will wait.'
         process = psutil.Process()
@@ -193,25 +228,34 @@ class ResourceBroker:
                 if reason:
                     self.drop(job['id'])
                     return reason
-                profile = required(job)
-                reason = admission(profile, resources())
+                initial = resources()
+                profile = observed_profile(job, initial)
+                reason = budget.wait_reason(budget.checks(profile, initial, self.disks))
                 if reason:
                     self.drop(job['id'])
                     return reason
             else:
                 profile = {'basis': 'Recovery: no new model may start until the original backend task is reconciled.'}
-            self.job_id = job['id']
-            self.measurement = {'job_id': job['id'], 'kind': job['kind'], 'started': now(), 'profile': profile,
-                                'gpu_used_peak': 0, 'ram_used_peak': 0, 'commit_used_peak': 0, 'samples': 0,
-                                'note': 'Device-wide sampled peaks include other apps. They are observations, not guaranteed model maxima.'}
-            initial=resources()
-            self.measurement.update(gpu_used_start=(initial.get('gpu') or {}).get('used',0),ram_used_start=initial.get('ram_used',0))
-            self.sample()
-            self.monitor = asyncio.create_task(self.watch())
+                initial = resources()
+                self.cache_state = 'recovered'
+            self.start_monitor(job, profile, initial)
             return None
         except BaseException:
             self.drop(job['id'])
             raise
+
+    def start_monitor(self, job, profile, initial):
+        hardware, preset, signature = budget.identity(job, initial)
+        self.job_id = job['id']
+        self.measurement = {'job_id': job['id'], 'kind': job['kind'], 'started': now(), 'profile': profile,
+                            'hardware': hardware, 'preset': preset, 'signature': signature, 'cache_state': self.cache_state,
+                            'gpu_used_start': (initial.get('gpu') or {}).get('used'), 'ram_used_start': initial.get('ram_used'),
+                            'commit_used_start': initial.get('commit_total'),
+                            'disks': [{**{k:v for k,v in d.items() if k!='probe'}, 'minimum_free':d['available']} for d in self.disks],
+                            'gpu_used_peak': 0, 'ram_used_peak': 0, 'commit_used_peak': 0, 'samples': 0,
+                            'note': 'Device-wide sampled peaks include other apps. Disk observations cover the whole volume.'}
+        self.sample()
+        self.monitor = asyncio.create_task(self.watch())
 
     def sample(self):
         if not self.measurement:
@@ -222,7 +266,14 @@ class ResourceBroker:
         values['gpu_used_peak'] = max(values['gpu_used_peak'], (telemetry.get('gpu') or {}).get('used', 0))
         values['ram_used_peak'] = max(values['ram_used_peak'], telemetry.get('ram_used', 0))
         values['commit_used_peak'] = max(values['commit_used_peak'], telemetry.get('commit_total') or 0)
-        db.execute('UPDATE resource_reservations SET updated=?,body=? WHERE resource=? AND job_id=?', (now(), encode(values), 'gpu:0', self.job_id))
+        for probe, disk in zip(self.disks,values.get('disks', [])):
+            if probe.get('probe') and disk.get('minimum_free') is not None:
+                try:
+                    disk['minimum_free'] = min(disk['minimum_free'], shutil.disk_usage(probe['probe']).free)
+                except OSError:
+                    continue
+        if values['kind'] in GPU_KINDS:
+            db.execute('UPDATE resource_reservations SET updated=?,body=? WHERE resource=? AND job_id=?', (now(), encode(values), 'gpu:0', self.job_id))
         db.execute('INSERT OR REPLACE INTO resource_measurements VALUES(?,?,?)', (self.job_id, encode(values), now()))
 
     async def watch(self):
@@ -258,11 +309,15 @@ class ResourceBroker:
             self.monitor = None
         if self.job_id:
             self.sample()
+            row = db.one('SELECT status,error FROM jobs WHERE id=?', (self.job_id,))
             if self.measurement:
                 self.measurement['finished'] = now()
+                self.measurement['outcome'] = row['status'] if row else 'unknown'
+                self.measurement['oom'] = bool(row and (row['error'] or '').startswith('Hardware memory exhausted on this preset.'))
+                if self.measurement['kind'] in budget.VISUALS:
+                    self.last_visual = (self.job_id, self.measurement['signature']) if row and row['status']=='completed' else None
                 db.execute('INSERT OR REPLACE INTO resource_measurements VALUES(?,?,?)', (self.job_id, encode(self.measurement), now()))
             # On shutdown preserve durable ownership of uncertain backend work for reconciliation.
-            row = db.one('SELECT status FROM jobs WHERE id=?', (self.job_id,))
             if not stopping or not row or row['status'] not in ACTIVE:
                 db.execute('DELETE FROM resource_reservations WHERE resource=? AND job_id=?', ('gpu:0', self.job_id))
         self.job_id = None
@@ -278,3 +333,24 @@ def status():
     row = db.one('SELECT * FROM resource_reservations WHERE resource=?', ('gpu:0',))
     return {'policy': 'One graphics-heavy task at a time', 'active': {k: v for k, v in row.items() if k not in {'owner_pid', 'owner_created'}} if row else None,
             'memory_unknown_policy': 'Wait before loading a model', 'external_apps': 'Preserved; never stopped automatically'}
+
+
+router = APIRouter()
+from . import hardware_calibration, memory_recovery
+router.include_router(hardware_calibration.router)
+router.include_router(memory_recovery.router)
+
+
+@router.get('/api/hardware/jobs/{identifier}')
+async def job_budget(identifier: str, session=Depends(require_session)):
+    migrate()
+    job = db.one('SELECT id,kind,status,error,snapshot FROM jobs WHERE id=?', (identifier,))
+    if not job:
+        raise KeyError('Task not found')
+    telemetry = resources()
+    record = db.one('SELECT body FROM resource_measurements WHERE job_id=?', (identifier,))
+    supported = job['kind'] in GPU_KINDS or job['kind'] in budget.CPU_EXPORTS
+    profile = observed_profile(job, telemetry) if supported else None
+    rows = budget.checks(profile, telemetry, budget.disk_checks(job['kind'], db, job), job['kind'] in budget.CPU_EXPORTS) if profile else []
+    return {'checks':rows, 'basis':profile['basis'] if profile else None, 'observed_at':telemetry.get('observed_at', now()),
+            'measurement':json.loads(record['body']) if record else None, 'reason':job['error']}

@@ -38,6 +38,14 @@ The launcher reuses running services. If it starts Ollama, it honors your existi
 
 A browser may ask for local-network permission. The agent-served interface at `http://127.0.0.1:8770` provides a same-origin fallback. Independent Edge/Chrome permission grant, deny and revoke cases remain unverified in this session because those browsers were unavailable to the test tools.
 
+## Create a timed episode
+
+Open **New video** and choose **Episode with a target runtime**. Enter a premise, style and runtime. A 20-minute target starts with ten two-minute sequences. Edit the story beats yourself or request a draft from your connected local planning model. **Create episode plan** saves the plan. Approving it creates the sequence workspaces.
+
+Open a sequence to review its shots, listen to scratch narration and choose the takes. In **Story**, save recurring cast, props and locations, then approve what actually happened at the end of the sequence. The next sequence can use that handoff. The episode workspace shows the target alongside the running time of finished sequence files. After exporting the sequences, open assembly to save the episode MP4.
+
+Use **Activity → Calibrate this computer** to measure a sample before committing to a long render. A queued task can show how much graphics memory, computer memory, Windows commit headroom and drive space are available. You can pause an episode and reopen it while keeping the reviewed work.
+
 ## Production modes
 
 **Assisted / Hybrid** is the default. Review stills, video takes and the timeline at independent checkpoints. Other scenes can continue while a review waits. Storyboard and prompt reviews can also be enabled.
@@ -99,6 +107,8 @@ Storage review considers only export scratch folders from terminal export jobs o
 Open a project, then **Settings → Back up selected project**. Bundles are saved under `backups/` and can be downloaded through authenticated, expiring links. They include metadata, revisions, job provenance and original media with hashes.
 
 Restore creates a separate paused project with fresh project/scene/job/asset IDs. It verifies media and rejects unsafe paths or cross-project references. Credentials, executables and global workflow registrations are not imported. Failed restores are quarantined under `backups/failed-restore-*`.
+
+Episode timing, approvals and shared story memory live in the Studio database. For a complete installation backup, stop Studio and back up its database and project media together, including the media folders you configured on other drives. A single project bundle restores one sequence's media and editing history.
 
 Private directories include `projects/`, `database/`, `config/`, `models/`, `tools/`, `logs/`, `cache/`, `temp/`, `local/` and `backups/`. The agent binds only to loopback and uses exact origin/host checks, revocable sessions, one-use WebSocket tickets and asset-scoped expiring media links with Range support.
 

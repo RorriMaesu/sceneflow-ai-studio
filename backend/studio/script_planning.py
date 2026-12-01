@@ -24,6 +24,10 @@ def signature(project_id,con=None):
             ('project','SELECT revision FROM projects WHERE id=?',(project_id,))]}
         if connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='productions'").fetchone():
             value['shared']=[dict(r) for r in connection.execute('SELECT canon,revision FROM productions WHERE root_project_id=?',(scope,))]
+        from .story_memory import digest,read_context
+        memory=read_context(connection,project_id)
+        if any(memory[k] for k in ('facts','previous','episode_timing','planned_ending','actual_ending')):
+            value['story_memory']=digest(memory)
         return hashlib.sha256(encode(value).encode()).hexdigest()
     if con:return read(con)
     with db.connect() as connection:return read(connection)
@@ -37,6 +41,7 @@ class Character(Strict):
 class Dialogue(Strict):
     speaker:str=Field(max_length=100)
     text:str=Field(min_length=1,max_length=600)
+    scene_id:str|None=Field(default=None,max_length=100)
 class Script(Strict):
     characters:list[Character]=Field(max_length=6)
     lines:list[Dialogue]=Field(min_length=1,max_length=40)
@@ -69,7 +74,10 @@ async def execute(job,snapshot):
             update_job(job['id'],'queued',error=reason);return
         update_job(job['id'],'running',started=now(),error=None)
         try:
-            result=await structured(client,snapshot['model'],[{'role':'system','content':'Draft short spoken dialogue or narration for the selected sequence. Use the shared story guide and existing characters. Return exactly count lines, each up to 600 characters. Append after existing_lines. Reuse existing character names exactly; propose only needed new characters with available preset voices. Empty speaker means narrator. Do not include stage directions inside spoken text. This draft does not generate audio or change any script.'},{'role':'user','content':encode({k:snapshot[k] for k in ['context','cast','existing_lines','instruction','count']})}],Script,{'num_predict':6000})
+            result=await structured(client,snapshot['model'],[{'role':'system','content':'Draft short spoken dialogue or narration for the selected sequence. Use the shared story guide and existing characters. Return exactly count lines, each up to 600 characters. Link each line for a specific shot to its exact scene_id from context.scene_index; leave scene_id null for unassigned narration. Append after existing_lines. Reuse existing character names exactly; propose only needed new characters with available preset voices. Empty speaker means narrator. Do not include stage directions inside spoken text. This draft does not generate audio or change any script.'},{'role':'user','content':encode({k:snapshot[k] for k in ['context','cast','existing_lines','instruction','count']})}],Script,{'num_predict':6000})
+            shot_ids={s['id'] for s in snapshot['context'].get('scene_index',[])}
+            if any(line.scene_id is not None and line.scene_id not in shot_ids for line in result.lines):
+                raise ValueError('A dialogue line referred to a shot outside this sequence draft.')
             names={c['name'].casefold() for c in snapshot['cast']}
             # Some planners repeat the supplied cast in this list. Reuse those
             # characters and their saved voices rather than adding duplicates.
@@ -90,6 +98,9 @@ async def apply(identifier:str,proposal_id:str,session=Depends(require_session))
         row=con.execute("SELECT * FROM script_proposals WHERE id=? AND project_id=? AND status='pending'",(proposal_id,identifier)).fetchone()
         if not row or row['signature']!=signature(identifier,con):raise Conflict('The script, cast or story changed. Request a fresh draft before adding it.')
         value=Script.model_validate_json(row['body'])
+        shot_ids={s[0] for s in con.execute('SELECT id FROM scenes WHERE project_id=?',(identifier,))}
+        if any(line.scene_id is not None and line.scene_id not in shot_ids for line in value.lines):
+            raise Conflict('A dialogue line refers to a shot that is no longer in this sequence.')
         cast={r['name'].casefold():r['id'] for r in con.execute('SELECT id,name FROM cast_members WHERE project_id=?',(scope,))}
         for character in value.characters:
             if character.name.casefold() in cast:raise Conflict('That character was added after the draft. Request a fresh draft.')
@@ -98,7 +109,7 @@ async def apply(identifier:str,proposal_id:str,session=Depends(require_session))
         for i,line in enumerate(value.lines):
             speaker=cast.get(line.speaker.casefold()) if line.speaker else None
             if line.speaker and not speaker:raise ValueError('The script names a character outside this production.')
-            con.execute('INSERT INTO script_lines VALUES(?,?,?,?,?,?,?,?,?,?)',(uid(),identifier,None,speaker,line.text,0,1,None,now()+i*.00001,1))
+            con.execute('INSERT INTO script_lines VALUES(?,?,?,?,?,?,?,?,?,?)',(uid(),identifier,line.scene_id,speaker,line.text,0,1,None,now()+i*.00001,1))
         con.execute("UPDATE script_proposals SET status='applied' WHERE id=?",(proposal_id,))
     script_audio.retime(identifier)
     return script_audio.view(identifier)

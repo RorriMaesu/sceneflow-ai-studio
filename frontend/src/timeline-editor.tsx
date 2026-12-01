@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request, upload } from "./api";
 import { TimelinePreview, AudioWaveform } from "./timeline-preview";
@@ -24,6 +24,8 @@ export function TimelineEditor({
     (v) => Array.isArray(v?.clips) && Array.isArray(v?.audio) && !!v?.settings,
   );
   const { value, setValue, dirty } = draft;
+  const stillIds = useMemo(() => new Set(project.scenes.flatMap(scene =>
+    scene.assets.filter(asset => asset.kind === "image").map(asset => asset.id))), [project.scenes]);
   const revision = draft.revision;
   const enabledScenes = project.scenes.filter((scene) => !scene.body.disabled);
   const missing = enabledScenes.filter((scene) => !scene.selected_video_id);
@@ -172,7 +174,7 @@ export function TimelineEditor({
           the saved version before replacing it.
         </p>
       )}
-      <TimelinePreview value={value} />
+      <TimelinePreview value={value} stillIds={stillIds} />
       <label>
         Timeline zoom
         <input

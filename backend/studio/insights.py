@@ -2,12 +2,10 @@
 import asyncio
 import hashlib
 import json
+import math
 import statistics
-import wave
-from array import array
-from pathlib import Path
 
-from fastapi import APIRouter,Depends
+from fastapi import APIRouter,Depends,Query
 
 from .config import ROOT
 from .media import asset_path,executable,run_tool
@@ -43,27 +41,64 @@ async def performance_report(identifier:str,session=Depends(require_session)):
     return {**performance(db,identifier),'production':state(identifier),'run':db.one('SELECT * FROM production_runs WHERE project_id=?',(identifier,))}
 
 
-def waveform(asset):
-    path=asset_path(asset['id'])
-    with path.open('rb') as file:
-        if hashlib.file_digest(file,'sha256').hexdigest()!=asset['sha256']:raise ValueError('Audio source changed on disk.')
-    from .storage import role_folder,cache_file
-    folder=role_folder('cache')/'waveforms';folder.mkdir(parents=True,exist_ok=True);cache=folder/(asset['sha256']+'.json')
-    if cache.is_file():return json.loads(cache.read_text())
-    target=cache_file('waveform-'+uid()+'.wav')
+WAVE_RATE = 8000
+WAVE_TILE_SECONDS = 60
+waveform_workers = asyncio.Semaphore(2)
+
+
+def waveform(asset, tile=None):
+    from .storage import role_folder
+    path = asset_path(asset['id'])
+    with path.open('rb') as source:
+        if hashlib.file_digest(source, 'sha256').hexdigest() != asset['sha256']:
+            raise ValueError('Audio source changed on disk.')
+    meta = json.loads(asset['metadata'])
+    duration = float(meta.get('duration') or 0)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError('A measured audio duration is required for its waveform.')
+    start = 0 if tile is None else tile * WAVE_TILE_SECONDS
+    if start < 0 or start >= duration:
+        raise ValueError('Choose a minute inside the source track.')
+    span = duration if tile is None else min(WAVE_TILE_SECONDS, duration - start)
+    folder = role_folder('cache') / 'waveforms'
+    folder.mkdir(parents=True, exist_ok=True)
+    section = 'all' if tile is None else str(tile)
+    cache = folder / f"{asset['sha256']}-v2-{section}.json"
+    if cache.is_file():
+        return json.loads(cache.read_text(encoding='utf-8'))
+
+    # FFmpeg emits one peak per display column. Raw PCM never crosses into
+    # Python or a full-duration scratch file. Trim by decoded sample index:
+    # some valid, highly compressed FLAC files have unreliable seek tables.
+    samples_per_peak = max(1, math.ceil(WAVE_RATE * span / 256))
+    filters = (
+        f'aformat=sample_fmts=flt:sample_rates={WAVE_RATE}:channel_layouts=mono,'
+        f'apad,atrim=start_sample={round(WAVE_RATE * start)}:end_sample={math.ceil(WAVE_RATE * (start + span))},'
+        f'asetnsamples=n={samples_per_peak}:p=0,'
+        'astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,'
+        'ametadata=mode=print:key=lavfi.astats.Overall.Peak_level:file=-'
+    )
+    command = [executable('ffmpeg'), '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe']
+    output = run_tool([*command, '-i', str(path), '-map', '0:a:0', '-vn', '-af', filters, '-f', 'null', '-'],
+                      timeout=max(180, math.ceil(start + span)))
+    peaks = [round(min(1.0, 10 ** (float(line.split('=', 1)[1]) / 20)), 4)
+             for line in output.splitlines() if line.startswith('lavfi.astats.Overall.Peak_level=')]
+    if not peaks:
+        raise ValueError('The chosen track has no decodable audio at this position.')
+    result = {'peaks': peaks, 'duration': duration, 'start': start, 'span': span,
+              'tile_seconds': WAVE_TILE_SECONDS, 'truncated': False, 'source_sha256': asset['sha256']}
+    temporary = cache.with_suffix('.' + uid() + '.part')
     try:
-        run_tool([executable('ffmpeg'),'-y','-v','error','-i',str(path),'-t','600','-vn','-ac','1','-ar','8000','-c:a','pcm_s16le',str(target)])
-        with wave.open(str(target),'rb') as audio:
-            samples=array('h',audio.readframes(audio.getnframes()));duration=audio.getnframes()/audio.getframerate()
-        stride=max(1,(len(samples)+255)//256);peaks=[round(max(abs(min(samples[i:i+stride])),abs(max(samples[i:i+stride])))/32768,4) for i in range(0,len(samples),stride)]
-        result={'peaks':peaks,'duration':duration,'truncated':json.loads(asset['metadata']).get('duration',duration)>600,'source_sha256':asset['sha256']}
-        temporary=cache.with_suffix('.'+uid()+'.part');temporary.write_text(json.dumps(result));temporary.replace(cache)
-        return result
-    finally:target.unlink(missing_ok=True)
+        temporary.write_text(json.dumps(result), encoding='utf-8')
+        temporary.replace(cache)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return result
 
 
 @router.get('/assets/{identifier}/waveform')
-async def audio_waveform(identifier:str,session=Depends(require_session)):
+async def audio_waveform(identifier:str,tile:int|None=Query(None,ge=0),session=Depends(require_session)):
     asset=db.one("SELECT * FROM assets WHERE id=? AND kind IN ('audio','video')",(identifier,))
     if not asset:raise ValueError('Choose an audio track or video with sound.')
-    return await asyncio.to_thread(waveform,asset)
+    async with waveform_workers:
+        return await asyncio.to_thread(waveform,asset,tile)

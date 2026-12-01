@@ -7,6 +7,7 @@ export const STEPS = [
   ["Exports", "Save video"],
 ] as const;
 export const PAGE_NAMES: Record<string, string> = {
+  Episode: "Episode workspace",
   Overview: "My productions",
   Storyboard: "Story",
   "Image Studio": "Look & photos",

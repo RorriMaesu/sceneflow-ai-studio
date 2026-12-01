@@ -153,7 +153,10 @@ async def outline(identifier:str,body:OutlineRequest,session=Depends(require_ses
     from .production import queue_snapshot
     production=get(identifier)
     await model_details(body.model)
-    job=queue_snapshot('outline',{'project_id':production['root_project_id'],'production_id':identifier,'base_revision':production['revision'],'title':production['title'],'brief':production['brief'],'canon':production['canon'],**body.model_dump(),'manual_override':True,'manual_requested_at':now()})
+    from .story_memory import outline_history,latest_facts
+    with db.connect() as con:
+        facts=latest_facts(con,production['root_project_id'])[:16]
+    job=queue_snapshot('outline',{'project_id':production['root_project_id'],'production_id':identifier,'base_revision':production['revision'],'title':production['title'],'brief':production['brief'],'canon':production['canon'],'approved_facts':facts,'earlier_episodes':outline_history(db,identifier,body.season),**body.model_dump(),'manual_override':True,'manual_requested_at':now()})
     return {'job_id':job['id']}
 @router.post('/productions/{identifier}/outlines/{proposal_id}/apply')
 async def apply(identifier:str,proposal_id:str,session=Depends(require_session)):
@@ -170,6 +173,9 @@ async def apply(identifier:str,proposal_id:str,session=Depends(require_session))
     return get(identifier)
 
 async def execute_outline(job,snapshot):
+    if snapshot.get('episode_beats'):
+        from .episode_workflow import execute_beats
+        return await execute_beats(job,snapshot)
     from .director import prepare_gpu,structured,unload
     from .production import update_job
     production=get(snapshot['production_id'])
@@ -179,7 +185,7 @@ async def execute_outline(job,snapshot):
             update_job(job['id'],'queued',error=reason);return
         update_job(job['id'],'running',started=now(),error=None)
         try:
-            result=await structured(client,snapshot['model'],[{'role':'system','content':'Plan a complete connected season or film chapter outline. Return exactly the requested episode count. Use concise summaries with clear start/end character states. Respect the shared story guide. Do not generate footage or claim installed tools.'},{'role':'user','content':encode({k:snapshot[k] for k in ['title','brief','canon','count']})}],Outline,{'num_predict':6000})
+            result=await structured(client,snapshot['model'],[{'role':'system','content':'Plan a connected season or film outline from the accepted earlier episodes and approved facts. Return exactly the requested count with concise start/end character states. Do not generate footage.'},{'role':'user','content':encode({k:snapshot.get(k) for k in ['title','brief','canon','count','season','approved_facts','earlier_episodes']})}],Outline,{'num_predict':6000})
             if len(result.episodes)!=snapshot['count']:raise ValueError('The outline did not contain the requested number of episodes. No episodes were added.')
             db.execute('INSERT INTO production_outlines VALUES(?,?,?,?,?,?,?,?)',(uid(),production['id'],job['id'],snapshot['base_revision'],snapshot['season'],encode(result.model_dump()),'pending',now()))
         finally:await unload(client,snapshot['model'])

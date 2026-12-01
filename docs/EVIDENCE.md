@@ -1,5 +1,15 @@
 # Verification ledger
 
+## Episode workflow in the 0.21.0 candidate
+
+An isolated Windows run created one 20-minute episode, approved ten two-minute sequences and exported each from synthetic 160×90 clips. With five finished sequences, the episode was paused, the dispatcher was recreated, and the sixth export stayed held until resume. The final MP4 decoded to 2,400 frames at 2 fps with stereo 48 kHz AAC. FFprobe measured 1,200.000 seconds for video, audio and container. All ten distinct colors appeared at their expected cut points, and the download matched the saved file byte for byte.
+
+The story regression follows a broken key across a sequence boundary, including a character reference and a dialogue line. Editing a relevant story fact after a proposal has been drafted flags the stale work. The audio regressions exercise a cue after minute ten and edits that cross render-window boundaries.
+
+A ten-sequence fixture with 240 long shot prompts measured the serialized episode overview at about 5.8 KB after moving camera directions into the individual sequence review. The same fixture returned about 1.99 MB when every status refresh included every prompt.
+
+Developers can run the opt-in duration check from the repository root with `python backend/tests/test_episode_delivery.py`, using the backend dependencies and FFmpeg/FFprobe on PATH. The test creates a disposable studio. Its inputs test editing and delivery. Generating a twenty-minute original pilot on consumer GPU hardware remains a separate qualification.
+
 ## Phase 1 — Foundation
 
 - Published commit `d65ccc8`; GitHub Actions run `40386284221` passed backend tests, frontend build and Pages deployment.

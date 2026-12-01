@@ -1,15 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { parseRoute, rememberRoute, routeHash } from "./workspace-route";
+import { parseRoute, rememberRoute, routeHash, startupRoute } from "./workspace-route";
 import type { WorkspaceRoute } from "./workspace-route";
 
 const canLeave = () => !document.querySelector('[data-unprotected="true"]');
 
 export function useWorkspaceRoute(onBlocked: () => void) {
-  const [route, setRoute] = useState(() => {
-    let lastProject = "";
-    try { lastProject = localStorage.getItem("sceneflow.project") || ""; } catch {}
-    return parseRoute(location.hash, lastProject);
-  });
+  const [route, setRoute] = useState(() => startupRoute(location.hash));
   const current = useRef(route);
   const blocked = useRef(onBlocked);
   blocked.current = onBlocked;
