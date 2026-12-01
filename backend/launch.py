@@ -22,10 +22,10 @@ def get(url):
     except Exception:return None
 
 
-def start(arguments,name,environment=None):
+def start(arguments,name,environment=None,*,cwd=None):
     logs=root/'logs';logs.mkdir(exist_ok=True)
     with (logs/(name+'_stdout.log')).open('a',encoding='utf-8') as output,(logs/(name+'_stderr.log')).open('a',encoding='utf-8') as error:
-        return subprocess.Popen(arguments,cwd=root,env=environment or os.environ.copy(),stdin=subprocess.DEVNULL,stdout=output,stderr=error,creationflags=0x08000000 if os.name=='nt' else 0)
+        return subprocess.Popen(arguments,cwd=cwd or root,env=environment or os.environ.copy(),stdin=subprocess.DEVNULL,stdout=output,stderr=error,creationflags=0x08000000 if os.name=='nt' else 0)
 
 
 def stop_owned_agent():
@@ -52,12 +52,13 @@ def main():
         current=None
     comfy=Path(settings.get('comfy_launcher','M:/ComfyUI/run_nvidia_gpu.bat'))
     if settings.get('auto_start_comfy',True) and not get(settings['comfy_url']+'/system_stats') and comfy.is_file():
-        start(['cmd.exe','/d','/c',str(comfy)],'comfy_launcher')
+        comfy = comfy.resolve()
+        start(['cmd.exe','/d','/c',str(comfy)],'comfy_launcher',cwd=comfy.parent)
     ollama=shutil.which('ollama') or str(Path(os.environ.get('LOCALAPPDATA',''))/'Programs'/'Ollama'/'ollama.exe')
     if settings.get('auto_start_ollama',True) and not get(settings['ollama_url']+'/api/tags') and Path(ollama).is_file():
-        model_root=Path(settings.get('ollama_models','M:/AiStudio/OllamaModels'))
-        if not model_root.exists():model_root=root/'models'/'ollama';model_root.mkdir(parents=True,exist_ok=True)
-        env={**os.environ,'OLLAMA_HOST':'127.0.0.1:11434','OLLAMA_MODELS':str(model_root),'OLLAMA_ORIGINS':address,'OLLAMA_KEEP_ALIVE':'5m','OLLAMA_NO_CLOUD':'1'}
+        env={**os.environ,'OLLAMA_HOST':'127.0.0.1:11434','OLLAMA_ORIGINS':address,'OLLAMA_KEEP_ALIVE':'5m','OLLAMA_NO_CLOUD':'1'}
+        if settings.get('ollama_models'):
+            env['OLLAMA_MODELS'] = settings['ollama_models']
         start([ollama,'serve'],'ollama_launcher',env)
     code=rotate_pair_code()
     if not current:start([str(root/'.venv'/'Scripts'/'python.exe'),str(root/'backend'/'run.py')],'agent_launcher')

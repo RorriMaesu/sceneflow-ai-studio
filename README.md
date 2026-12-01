@@ -34,7 +34,7 @@ A developer source checkout still requires building `frontend` with Node before 
 
 **Updates:** Setup separates application updates from creation-model metadata. Check → prepare verified package → update and reopen while idle. Program dependency changes require a separately reviewed setup. An interrupted or failed application update restores application files before opening. Current projects, models, recordings and pairing remain local; the update backup also retains a database snapshot for advanced recovery.
 
-The launcher uses process-local settings. Defaults recognize `M:\ComfyUI\run_nvidia_gpu.bat` and `M:\AiStudio\OllamaModels`. Other installations can set `comfy_launcher`, `ollama_models`, `auto_start_comfy` and `auto_start_ollama` in private `config/settings.json`. Existing services are reused. Setup preserves ComfyUI's Python, packages and models.
+The launcher reuses running services. If it starts Ollama, it honors your existing `OLLAMA_MODELS` setting or Ollama's default model folder. Set `ollama_models` in private `config/settings.json` to choose another folder explicitly. Studio starts a configured ComfyUI launcher from its own directory. The default launcher path is `M:\ComfyUI\run_nvidia_gpu.bat`. Other installations can set `comfy_launcher`, `auto_start_comfy` and `auto_start_ollama` in the same settings file.
 
 A browser may ask for local-network permission. The agent-served interface at `http://127.0.0.1:8770` provides a same-origin fallback. Independent Edge/Chrome permission grant, deny and revoke cases remain unverified in this session because those browsers were unavailable to the test tools.
 

@@ -4,7 +4,7 @@ import secrets
 import time
 from pathlib import Path
 
-VERSION = '0.20.0'
+VERSION = '0.20.1'
 PHASE = 'Phase 20 · Easier setup and updates'
 ROOT = Path(os.environ.get('STUDIO_ROOT', Path(__file__).resolve().parents[2])).resolve()
 PORT = int(os.environ.get('STUDIO_PORT', '8770'))

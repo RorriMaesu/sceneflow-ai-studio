@@ -333,8 +333,17 @@ from .music_planning import router as music_router
 app.include_router(music_router)
 from .caption_engine import router as caption_router
 app.include_router(caption_router)
+from .master_export import router as master_router
+app.include_router(master_router)
+from .script_planning import router as script_router
+app.include_router(script_router)
+from .tool_setup import router as setup_tools_router
+app.include_router(setup_tools_router)
+from .app_updates import router as app_updates_router
+app.include_router(app_updates_router)
 
 
+# Starlette uses the first matching route. Keep this fallback after every API router.
 @app.get('/{path:path}')
 async def frontend(path: str):
     if path.startswith(('api/', 'ws')):
@@ -348,15 +357,3 @@ async def frontend(path: str):
     if (root / 'index.html').exists():
         return FileResponse(root / 'index.html')
     return JSONResponse({'detail': 'The frontend has not been built. Run the setup script.'}, status_code=503)
-
-from .master_export import router as master_router
-app.include_router(master_router)
-
-from .script_planning import router as script_router
-app.include_router(script_router)
-
-from .tool_setup import router as setup_tools_router
-app.include_router(setup_tools_router)
-
-from .app_updates import router as app_updates_router
-app.include_router(app_updates_router)
