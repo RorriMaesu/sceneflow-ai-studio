@@ -22,6 +22,9 @@ class EditLine(Line):
 class Place(Strict):
     asset_id:str
     start:float=Field(default=0,ge=0,le=36000,allow_inf_nan=False)
+class PlaceLine(Strict):
+    revision:int=Field(ge=1)
+    asset_id:str=Field(min_length=1)
 class Cue(Strict):
     kind:str=Field(pattern='^(music|effects)$')
     prompt:str=Field(min_length=1,max_length=2000)
@@ -43,13 +46,17 @@ async def line(project_id:str,body:Line,session=Depends(require_session)):
     return script_audio.save_line(project_id,body.model_dump())
 @router.patch('/projects/{project_id}/lines/{identifier}')
 async def edit_line(project_id:str,identifier:str,body:EditLine,session=Depends(require_session)):
-    return script_audio.save_line(project_id,body.model_dump(exclude={'revision'}),identifier,body.revision)
+    omitted={'revision'} if 'scene_id' in body.model_fields_set else {'revision','scene_id'}
+    return script_audio.save_line(project_id,body.model_dump(exclude=omitted),identifier,body.revision)
 @router.post('/projects/{project_id}/lines/{identifier}/speak')
 async def speak(project_id:str,identifier:str,session=Depends(require_session)):
     return await asyncio.to_thread(script_audio.queue_line,project_id,identifier)
 @router.post('/projects/{project_id}/sound/place')
 async def place(project_id:str,body:Place,session=Depends(require_session)):
     return script_audio.place(project_id,body.asset_id,body.start)
+@router.post('/projects/{project_id}/lines/{identifier}/place')
+async def place_line(project_id:str,identifier:str,body:PlaceLine,session=Depends(require_session)):
+    return script_audio.place_script(project_id,identifier,body.revision,body.asset_id)
 @router.post('/projects/{project_id}/sound/cues')
 async def cue(project_id:str,body:Cue,session=Depends(require_session)):
     db.project(project_id)

@@ -61,6 +61,16 @@ async def director(identifier:str,body:RequestAI,session=Depends(require_session
 async def history(identifier:str,session=Depends(require_session)):
     db.project(identifier);migrate()
     proposals=db.all('SELECT * FROM proposals WHERE project_id=? ORDER BY created DESC LIMIT 30',(identifier,))
+    from .story_memory import proposal_stale,exists
+    with db.connect() as con:
+        for item in proposals:
+            if item['status']=='pending':item['story_stale']=proposal_stale(con,item)
+        if exists(con,'story_proposal_inputs') and proposals and 'sources' in {r['name'] for r in con.execute('PRAGMA table_info(story_proposal_inputs)')}:
+            sources={r['proposal_id']:json.loads(r['sources']) for r in con.execute(
+                '''SELECT i.proposal_id,i.sources FROM story_proposal_inputs i JOIN
+                (SELECT id FROM proposals WHERE project_id=? ORDER BY created DESC LIMIT 30) p ON p.id=i.proposal_id
+                WHERE i.sources IS NOT NULL''',(identifier,))}
+            for item in proposals:item['story_sources']=sources.get(item['id'])
     for item in proposals:
         item['body']=json.loads(item['body']);item['scene_revisions']=json.loads(item['scene_revisions'])
         from .director import impact

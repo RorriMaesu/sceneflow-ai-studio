@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {changed,readDraft,writeDraft,draftConflicts} from '../src/draft-store.ts';
+import {applySavedDraft,changed,readDraft,writeDraft,draftConflicts} from '../src/draft-store.ts';
 const memory=()=>{const map=new Map();return {getItem:k=>map.get(k)||null,setItem:(k,v)=>map.set(k,v),removeItem:k=>map.delete(k)}};
 const valid=v=>Array.isArray(v?.clips)&&Array.isArray(v?.audio)&&!!v?.settings;
 test('a timeline trim survives navigation/reload and remains separate from the saved cut',()=>{
@@ -30,4 +30,23 @@ test('a save completed after leaving a screen is recognized despite server bookk
   const saved={...draft,settings:{fps:30,manual_edit:true},revision:3};
   assert.equal(changed(draft,saved),false);
   assert.equal(changed({...draft,clips:[{trim_in:.125}]},saved),true);
+});
+
+test('a delayed save advances the scene baseline and preserves newer edits from either editor tab', () => {
+  const baseline = { title: 'Scene', body: { seed: 100 } };
+  const submitted = { version: 1, revision: 3, baseline, value: { title: 'Arrival', body: { seed: 200 } } };
+  const current = { ...submitted, value: { ...submitted.value, title: 'Later title' } };
+  const saved = { ...submitted.value };
+  const after = applySavedDraft(current, submitted, saved, 4);
+  assert.equal(after.revision, 4);
+  assert.deepEqual(after.baseline, saved);
+  assert.deepEqual(after.value, current.value);
+  assert.equal(changed(after.value, after.baseline), true);
+  const storage = memory();
+  const validScene = v => typeof v?.title === 'string' && !!v.body;
+  writeDraft(storage, 'scene.s', after);
+  assert.deepEqual(readDraft(storage, 'scene.s', validScene), after);
+  assert.deepEqual(applySavedDraft(after, submitted, saved, 4), after);
+  const settled = applySavedDraft(submitted, submitted, saved, 4);
+  assert.equal(changed(settled.value, settled.baseline), false);
 });

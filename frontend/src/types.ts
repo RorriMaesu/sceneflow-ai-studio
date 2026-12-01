@@ -48,16 +48,17 @@ export interface Job {
   status: string;
   progress: number;
   comfy_prompt_id?: string | null;
-  snapshot: Record<string, any>;
-  error: string | null;
+  snapshot?: Record<string, any>;
+  error?: string | null;
   created: number;
-  dependencies: string[];
+  dependencies?: string[];
 }
 export interface Bootstrap {
   version: string;
   phase: string;
   projects: Project[];
   jobs: Job[];
+  compact_jobs?: boolean;
   assets: Asset[];
   resources: any;
   services: {

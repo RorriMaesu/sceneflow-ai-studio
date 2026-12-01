@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
 import { request } from "./api";
 import { PAGE_NAMES, STEPS, nextStep, neededScenes } from "./flow";
+import { ImportFootageButton } from "./import-footage";
 import type { Project, Job } from "./types";
 export function ProjectSteps({
   project,
@@ -43,6 +44,9 @@ export function NextStep({
   jobs,
   page,
   go,
+  openScene,
+  canGenerate,
+  importFootage,
   act,
   busy,
 }: {
@@ -50,6 +54,9 @@ export function NextStep({
   jobs: Job[];
   page: string;
   go: (p: string) => void;
+  openScene?: (id: string, page: string) => void;
+  canGenerate: boolean;
+  importFootage: (file: File, sceneId?: string) => void;
   act: any;
   busy: boolean;
 }) {
@@ -62,14 +69,14 @@ export function NextStep({
   const pendingProposal = proposals.data?.proposals?.some(
     (p: any) => p.status === "pending" && p.base_revision === project.revision,
   );
-  const next = pendingProposal
+  const next: ReturnType<typeof nextStep> = pendingProposal
     ? {
         page: "AI Director",
         label: "Review your suggested scenes",
         detail:
           "Your Director prepared a proposal. Review and apply it before creating photos.",
       }
-    : nextStep(project, jobs);
+    : nextStep(project, jobs, canGenerate);
   const [more, setMore] = useState(false);
   const kind =
     page === "Image Studio"
@@ -77,12 +84,7 @@ export function NextStep({
       : page === "Video Studio"
         ? "video"
         : null;
-  const needed = kind ? neededScenes(project, kind) : [];
-  const waiting = jobs.some(
-    (j) =>
-      j.project_id === project.id &&
-      ["queued", "running", "submitted", "reconciling"].includes(j.status),
-  );
+  const needed = kind && canGenerate && next.page === page && !next.sceneId ? neededScenes(project, kind) : [];
   const create = () =>
     act(
       () =>
@@ -106,19 +108,24 @@ export function NextStep({
             : next.detail}
         </p>
       </div>
-      {kind && needed.length ? (
+      {next.action === "import" ? (
+        <ImportFootageButton primary busy={busy} onFile={file => importFootage(file, next.sceneId)} />
+      ) : kind && needed.length ? (
         <button
           className="button primary"
-          disabled={busy || waiting}
+          disabled={busy}
           onClick={create}
         >
           Create {needed.length} {kind === "image" ? "photos" : "clips"}
         </button>
       ) : (
-        (next.page !== page || page === "Storyboard") && (
+        (next.page !== page || next.sceneId || page === "Storyboard") && (
           <button
             className="button primary"
-            onClick={() => go(next.page === page ? "AI Director" : next.page)}
+            onClick={() => {
+              if (next.sceneId && openScene) openScene(next.sceneId, next.page);
+              else go(next.page === page && page === "Storyboard" ? "AI Director" : next.page);
+            }}
           >
             {next.label}
           </button>
@@ -133,6 +140,7 @@ export function NextStep({
       </button>
       {more && (
         <div className="expert-actions">
+          {next.action !== "import" && <ImportFootageButton busy={busy} onFile={file => importFootage(file)} />}
           <p>
             Project-wide production uses this video's saved settings and mode.
             It may resume automatic work. Review your scenes first.

@@ -18,6 +18,11 @@ export function proposalSummary(proposal: any, project: Project) {
         { label: "What happens", before: "New scene", after: s.summary },
         { label: "Starting picture", before: "", after: s.image_prompt },
         { label: "Motion", before: "", after: s.video_prompt },
+        ...(s.story_fact_ids?.length ? [{ label: "Approved story facts", before: "", after:
+          s.story_fact_ids.map((id:string) => {
+            const fact=proposal.story_sources?.facts?.find((f:{id:string})=>f.id===id);
+            return fact ? fact.name+" (revision "+fact.revision+")" : id;
+          }).join(", ") }] : []),
       ],
       operation: false,
     }));

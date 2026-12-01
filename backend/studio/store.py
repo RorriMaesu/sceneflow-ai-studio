@@ -7,6 +7,10 @@ from contextlib import contextmanager
 from .config import ROOT
 
 
+FINISHED_JOBS = "('completed','failed','cancelled','superseded')"
+JOB_SUMMARY = 'id,project_id,scene_id,kind,status,progress,created'
+
+
 def uid():
     return str(uuid.uuid4())
 
@@ -62,9 +66,15 @@ class Store:
             CREATE TABLE IF NOT EXISTS chat(id TEXT PRIMARY KEY,project_id TEXT,role TEXT,content TEXT,created REAL);
             CREATE TABLE IF NOT EXISTS qa(id TEXT PRIMARY KEY,asset_id TEXT,model TEXT,body TEXT,created REAL);
             CREATE TABLE IF NOT EXISTS asset_selections(scene_id TEXT,kind TEXT,asset_id TEXT,input_signature TEXT,PRIMARY KEY(scene_id,kind));
+            CREATE TABLE IF NOT EXISTS visual_execution_times(job_id TEXT PRIMARY KEY, started REAL NOT NULL, finished REAL NOT NULL CHECK(finished>started));
             CREATE INDEX IF NOT EXISTS scenes_project ON scenes(project_id,position);
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status,priority,created);
             CREATE INDEX IF NOT EXISTS jobs_scene_kind ON jobs(scene_id,kind);
+            CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created DESC,id DESC);
+            CREATE INDEX IF NOT EXISTS jobs_project_created ON jobs(project_id,created DESC,id DESC);
+            CREATE INDEX IF NOT EXISTS jobs_scene_latest ON jobs(scene_id,created DESC,id DESC) WHERE status NOT IN ('cancelled','superseded');
+            CREATE INDEX IF NOT EXISTS jobs_live ON jobs(id) WHERE status NOT IN ('completed','failed','cancelled','superseded');
+            CREATE INDEX IF NOT EXISTS jobs_recent_finish ON jobs(COALESCE(finished,created) DESC,id DESC) WHERE status IN ('completed','failed','cancelled','superseded');
             CREATE INDEX IF NOT EXISTS assets_project ON assets(project_id,created);
             CREATE INDEX IF NOT EXISTS assets_scene ON assets(scene_id,created);
             CREATE INDEX IF NOT EXISTS qa_asset ON qa(asset_id,created);
@@ -101,7 +111,7 @@ class Store:
             row['scene_count'] = self.one('SELECT COUNT(*) n FROM scenes WHERE project_id=?', (row['id'],))['n']
         return rows
 
-    def create_project(self, title, brief='', mode='hybrid', settings=None):
+    def insert_project(self, con, title, brief='', mode='hybrid', settings=None):
         identifier = uid()
         shape=(settings or {}).get('video_shape','landscape')
         if shape not in ['landscape','portrait','square']:raise ValueError('Choose a supported video shape.')
@@ -110,8 +120,13 @@ class Store:
         values.setdefault('auto_approve_images',True)
         values.setdefault('auto_approve_videos',True)
         values['auto_export']=(settings or {}).get('auto_export',True)
-        self.execute('INSERT INTO projects(id,title,brief,mode,settings,created,updated) VALUES(?,?,?,?,?,?,?)', (identifier, title, brief, mode, encode(values), now(), now()))
-        self.execute('INSERT INTO timelines VALUES(?,?,?,?)', (identifier, 1, encode({'clips': [], 'audio': [], 'settings': {'width': export_width, 'height': export_height, 'fps': 30, 'codec': 'h264', 'crf': 18, 'audio_mode': 'silent', 'fit': 'pad', 'transition': 'cut', 'loop': 'none', 'repeats': 1}}), now()))
+        con.execute('INSERT INTO projects(id,title,brief,mode,settings,created,updated) VALUES(?,?,?,?,?,?,?)', (identifier, title, brief, mode, encode(values), now(), now()))
+        con.execute('INSERT INTO timelines VALUES(?,?,?,?)', (identifier, 1, encode({'clips': [], 'audio': [], 'settings': {'width': export_width, 'height': export_height, 'fps': 30, 'codec': 'h264', 'crf': 18, 'audio_mode': 'silent', 'fit': 'pad', 'transition': 'cut', 'loop': 'none', 'repeats': 1}}), now()))
+        return identifier
+
+    def create_project(self, title, brief='', mode='hybrid', settings=None):
+        with self.connect(True) as con:
+            identifier = self.insert_project(con, title, brief, mode, settings)
         self.event('project.created', {'project_id': identifier})
         return self.project(identifier)
 
@@ -199,6 +214,77 @@ class Store:
             row['snapshot'] = json.loads(row['snapshot'])
             row['dependencies'] = json.loads(row['dependencies'])
         return rows
+
+    def workspace_jobs(self, project_id=None):
+        # Preserve progress for every live job, including old queued work, without loading frozen render inputs.
+        sources = [
+            f'SELECT id FROM jobs WHERE status NOT IN {FINISHED_JOBS}',
+            f'SELECT id FROM (SELECT id FROM jobs WHERE status IN {FINISHED_JOBS} ORDER BY COALESCE(finished,created) DESC,id DESC LIMIT 40)',
+        ]
+        args = ()
+        if project_id:
+            sources.extend([
+                'SELECT id FROM (SELECT id FROM jobs WHERE project_id=? ORDER BY created DESC,id DESC LIMIT 1)',
+                """SELECT (SELECT id FROM jobs WHERE scene_id=s.id AND status NOT IN ('cancelled','superseded')
+                    ORDER BY created DESC,id DESC LIMIT 1) FROM scenes s WHERE project_id=?""",
+            ])
+            args = (project_id, project_id)
+        selected = ' UNION '.join(sources)
+        return self.all(f'SELECT {JOB_SUMMARY} FROM jobs WHERE id IN ({selected}) ORDER BY created DESC,id DESC', args)
+
+    def activity_job(self, identifier):
+        rows = self.activity_page(include_finished=True, identifier=identifier)['items']
+        if not rows:
+            raise KeyError('Task not found')
+        return rows[0]
+
+    def activity_page(self, project_id=None, include_finished=False, before=None, limit=30, identifier=None):
+        filters, args = [], []
+        if identifier:
+            filters.append('id=?')
+            args.append(identifier)
+        if project_id:
+            filters.append('project_id=?')
+            args.append(project_id)
+        if not include_finished:
+            filters.append("status NOT IN ('completed','cancelled','superseded')")
+        if before:
+            filters.append('(created,id) < (SELECT created,id FROM jobs WHERE id=?)')
+            args.append(before)
+        where = ' WHERE ' + ' AND '.join(filters) if filters else ''
+        # Filtering and limiting happen before reading any snapshot fields.
+        rows = self.all(f"""WITH page AS (
+            SELECT {JOB_SUMMARY},snapshot,error,cancel_requested,comfy_prompt_id FROM jobs{where} ORDER BY created DESC,id DESC LIMIT ?
+        ) SELECT id,project_id,scene_id,kind,status,progress,created,substr(error,1,500) AS error,cancel_requested,
+            (comfy_prompt_id IS NOT NULL AND comfy_prompt_id!='') has_prompt,
+            json_extract(snapshot,'$.source_asset_id') source_asset_id,
+            json_extract(snapshot,'$.scene_title') scene_title, json_extract(snapshot,'$.title') title,
+            json_extract(snapshot,'$.production_id') production_id, json_extract(snapshot,'$.setup_probe') setup_probe,
+            json_extract(snapshot,'$.pack_id') pack_id, json_extract(snapshot,'$.inputs.seconds') sample_seconds,
+            json_extract(snapshot,'$.inputs.instrumental') sample_instrumental
+            FROM page ORDER BY created DESC,id DESC""", (*args, limit + 1))
+        items = rows[:limit]
+        if items:
+            from .activity_state import add_wait_context
+            add_wait_context(self, items)
+        # Earlier master exports only carry the archived root project's ID.
+        roots = {j['project_id'] for j in items if j['kind'] in ('master_export', 'outline') and not j['production_id']}
+        if roots and self.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='productions'"):
+            placeholders = ','.join('?' for _ in roots)
+            mapping = {r['root_project_id']: r['id'] for r in self.all(
+                f'SELECT id,root_project_id FROM productions WHERE root_project_id IN ({placeholders})', tuple(roots))}
+            for job in items:
+                if job['kind'] in ('master_export', 'outline') and not job['production_id']:
+                    job['production_id'] = mapping.get(job['project_id'])
+        return {'items': items, 'next_cursor': items[-1]['id'] if len(rows) > limit else None}
+
+    def job_detail(self, identifier):
+        row = self.one('SELECT * FROM jobs WHERE id=?', (identifier,))
+        if not row:
+            raise KeyError('Task not found')
+        row['snapshot'] = json.loads(row['snapshot'])
+        row['dependencies'] = json.loads(row['dependencies'])
+        return row
 
 
 db = Store()

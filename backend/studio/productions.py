@@ -21,6 +21,20 @@ def list_productions():
     migrate()
     return db.all('SELECT p.*,COUNT(e.id) episode_count FROM productions p LEFT JOIN production_episodes e ON e.production_id=p.id GROUP BY p.id ORDER BY p.updated DESC')
 
+@router.get('/studio-search/catalog')
+async def search_catalog(session=Depends(require_session)):
+    migrate()
+    with db.connect() as con:
+        productions = con.execute("SELECT id,title FROM productions ORDER BY updated DESC").fetchall()
+        episodes = con.execute("""SELECT e.id,e.production_id,e.season,e.number,e.title FROM production_episodes e
+            JOIN productions p ON e.production_id=p.id ORDER BY p.updated DESC,e.season,e.number""").fetchall()
+        sequences = con.execute("""SELECT s.episode_id,s.project_id,s.position,s.title FROM production_sequences s
+            JOIN projects v ON v.id=s.project_id AND v.archived=0
+            JOIN production_episodes e ON e.id=s.episode_id JOIN productions p ON p.id=e.production_id
+            ORDER BY p.updated DESC,e.season,e.number,s.position""").fetchall()
+    return {"productions": [dict(p) for p in productions], "episodes": [dict(e) for e in episodes],
+            "sequences": [dict(s) for s in sequences]}
+
 def get(identifier):
     migrate()
     row=db.one('SELECT * FROM productions WHERE id=?',(identifier,))
@@ -153,7 +167,10 @@ async def outline(identifier:str,body:OutlineRequest,session=Depends(require_ses
     from .production import queue_snapshot
     production=get(identifier)
     await model_details(body.model)
-    job=queue_snapshot('outline',{'project_id':production['root_project_id'],'production_id':identifier,'base_revision':production['revision'],'title':production['title'],'brief':production['brief'],'canon':production['canon'],**body.model_dump(),'manual_override':True,'manual_requested_at':now()})
+    from .story_memory import outline_history,latest_facts
+    with db.connect() as con:
+        facts=latest_facts(con,production['root_project_id'])[:16]
+    job=queue_snapshot('outline',{'project_id':production['root_project_id'],'production_id':identifier,'base_revision':production['revision'],'title':production['title'],'brief':production['brief'],'canon':production['canon'],'approved_facts':facts,'earlier_episodes':outline_history(db,identifier,body.season),**body.model_dump(),'manual_override':True,'manual_requested_at':now()})
     return {'job_id':job['id']}
 @router.post('/productions/{identifier}/outlines/{proposal_id}/apply')
 async def apply(identifier:str,proposal_id:str,session=Depends(require_session)):
@@ -170,6 +187,9 @@ async def apply(identifier:str,proposal_id:str,session=Depends(require_session))
     return get(identifier)
 
 async def execute_outline(job,snapshot):
+    if snapshot.get('episode_beats'):
+        from .episode_workflow import execute_beats
+        return await execute_beats(job,snapshot)
     from .director import prepare_gpu,structured,unload
     from .production import update_job
     production=get(snapshot['production_id'])
@@ -179,7 +199,7 @@ async def execute_outline(job,snapshot):
             update_job(job['id'],'queued',error=reason);return
         update_job(job['id'],'running',started=now(),error=None)
         try:
-            result=await structured(client,snapshot['model'],[{'role':'system','content':'Plan a complete connected season or film chapter outline. Return exactly the requested episode count. Use concise summaries with clear start/end character states. Respect the shared story guide. Do not generate footage or claim installed tools.'},{'role':'user','content':encode({k:snapshot[k] for k in ['title','brief','canon','count']})}],Outline,{'num_predict':6000})
+            result=await structured(client,snapshot['model'],[{'role':'system','content':'Plan a connected season or film outline from the accepted earlier episodes and approved facts. Return exactly the requested count with concise start/end character states. Do not generate footage.'},{'role':'user','content':encode({k:snapshot.get(k) for k in ['title','brief','canon','count','season','approved_facts','earlier_episodes']})}],Outline,{'num_predict':6000})
             if len(result.episodes)!=snapshot['count']:raise ValueError('The outline did not contain the requested number of episodes. No episodes were added.')
             db.execute('INSERT INTO production_outlines VALUES(?,?,?,?,?,?,?,?)',(uid(),production['id'],job['id'],snapshot['base_revision'],snapshot['season'],encode(result.model_dump()),'pending',now()))
         finally:await unload(client,snapshot['model'])

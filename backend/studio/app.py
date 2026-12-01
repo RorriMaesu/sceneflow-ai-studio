@@ -5,13 +5,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .config import ALLOWED_ORIGINS, PHASE, PORT, ROOT, VERSION, rotate_pair_code, save_settings, settings
+from .config import ALLOWED_ORIGINS, PHASE, PORT, ROOT, VERSION, installation_id, rotate_pair_code, save_settings, settings
 from .resources import resources, services
 from .security import check_origin, pair, require_session, ticket, verify_ticket
 from .store import Conflict, db
@@ -117,7 +117,8 @@ class SceneEdit(Strict):
 
 @app.get('/api/health')
 async def health():
-    return {'service': 'SceneFlow Studio Agent', 'version': VERSION, 'phase': PHASE, 'pairing_required': True}
+    return {'service': 'SceneFlow Studio Agent', 'version': VERSION, 'phase': PHASE,
+            'pairing_required': True, 'installation_id': installation_id(ROOT)}
 
 
 def validate_workflows(values):
@@ -144,8 +145,10 @@ async def new_pair_code(session=Depends(require_session)):
 
 
 @app.get('/api/bootstrap')
-async def bootstrap(session=Depends(require_session)):
-    return {'version': VERSION, 'phase': PHASE, 'projects': db.projects(), 'jobs': db.jobs(), 'assets': db.assets(), 'resources': resources(), 'services': await services(), 'settings': settings}
+async def bootstrap(compact_jobs: bool = False, project_id: str | None = None, session=Depends(require_session)):
+    jobs = db.workspace_jobs(project_id) if compact_jobs else db.jobs()
+    return {'version': VERSION, 'phase': PHASE, 'projects': db.projects(), 'jobs': jobs, 'compact_jobs': compact_jobs,
+            'assets': db.assets(), 'resources': resources(), 'services': await services(), 'settings': settings}
 
 
 @app.get('/api/resources')
@@ -254,6 +257,17 @@ async def jobs(project_id: str | None = None, session=Depends(require_session)):
     return db.jobs(project_id)
 
 
+@app.get('/api/activity')
+async def activity(project_id: str | None = None, include_finished: bool = False, before: str | None = None,
+                   limit: int = Query(30, ge=1, le=100), session=Depends(require_session)):
+    return db.activity_page(project_id, include_finished, before, limit)
+
+
+@app.get('/api/activity/jobs/{identifier}')
+async def activity_detail(identifier: str, summary: bool = False, session=Depends(require_session)):
+    return db.activity_job(identifier) if summary else db.job_detail(identifier)
+
+
 @app.get('/api/assets')
 async def assets(project_id: str | None = None, session=Depends(require_session)):
     return db.assets(project_id=project_id)
@@ -281,7 +295,7 @@ async def update_settings(values: dict, session=Depends(require_session)):
 
 @app.post('/api/events/ticket')
 async def events_ticket(session=Depends(require_session)):
-    return {'ticket': ticket(session, 'events')}
+    return {'ticket': ticket(session, 'events'), 'cursor': db.one('SELECT COALESCE(MAX(id),0) n FROM events')['n']}
 
 
 @app.websocket('/ws')
@@ -292,20 +306,30 @@ async def websocket(websocket: WebSocket):
     except HTTPException:
         await websocket.close(code=1008)
         return
+    try:
+        cursor = max(0, int(websocket.query_params.get('after', '0')))
+    except ValueError:
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
-    cursor = int(websocket.query_params.get('after', '0'))
+    changes_only = websocket.query_params.get('mode') == 'changes'
     try:
         while True:
             from .store import now
             if not db.one('SELECT hash FROM sessions WHERE hash=? AND expires>?',(authorization['session'],now())):
                 await websocket.close(code=1008)
                 return
-            rows = db.all('SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100', (cursor,))
-            for row in rows:
-                row['data'] = json.loads(row['data'])
-                await websocket.send_json(row)
-                cursor = row['id']
-            await websocket.send_json({'kind': 'heartbeat', 'cursor': cursor})
+            if changes_only:
+                latest = db.one('SELECT COALESCE(MAX(id),0) n FROM events')['n']
+                await websocket.send_json({'kind': 'changed' if latest != cursor else 'heartbeat', 'cursor': latest})
+                cursor = latest
+            else:
+                rows = db.all('SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100', (cursor,))
+                for row in rows:
+                    row['data'] = json.loads(row['data'])
+                    await websocket.send_json(row)
+                    cursor = row['id']
+                await websocket.send_json({'kind': 'heartbeat', 'cursor': cursor})
             await asyncio.sleep(2)
     except (WebSocketDisconnect, RuntimeError):
         return
@@ -333,8 +357,23 @@ from .music_planning import router as music_router
 app.include_router(music_router)
 from .caption_engine import router as caption_router
 app.include_router(caption_router)
+from .master_export import router as master_router
+app.include_router(master_router)
+from .script_planning import router as script_router
+app.include_router(script_router)
+from .tool_setup import router as setup_tools_router
+app.include_router(setup_tools_router)
+from .app_updates import router as app_updates_router
+app.include_router(app_updates_router)
+from .resource_broker import router as hardware_router
+app.include_router(hardware_router)
+from .story_memory import router as story_memory_router
+app.include_router(story_memory_router)
+from .episode_workflow import router as episode_router
+app.include_router(episode_router)
 
 
+# Starlette uses the first matching route. Keep this fallback after every API router.
 @app.get('/{path:path}')
 async def frontend(path: str):
     if path.startswith(('api/', 'ws')):
@@ -348,15 +387,3 @@ async def frontend(path: str):
     if (root / 'index.html').exists():
         return FileResponse(root / 'index.html')
     return JSONResponse({'detail': 'The frontend has not been built. Run the setup script.'}, status_code=503)
-
-from .master_export import router as master_router
-app.include_router(master_router)
-
-from .script_planning import router as script_router
-app.include_router(script_router)
-
-from .tool_setup import router as setup_tools_router
-app.include_router(setup_tools_router)
-
-from .app_updates import router as app_updates_router
-app.include_router(app_updates_router)

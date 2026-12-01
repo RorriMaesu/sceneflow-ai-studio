@@ -178,6 +178,17 @@ def require_space(folder, required):
     return free
 
 
+def require_volume_space(allocations):
+    """Check simultaneous allocations together when configured folders share a drive."""
+    volumes = {}
+    for folder, size in allocations:
+        key = identity(folder)
+        previous = volumes.get(key, (folder, 0))[1]
+        volumes[key] = (folder, previous + size)
+    for folder, size in volumes.values():
+        require_space(folder, size)
+
+
 def worker_environment():
     cache = role_folder('cache')
     environment = {k:v for k,v in os.environ.items() if not k.upper().endswith(('_TOKEN','_SECRET','_PASSWORD','_API_KEY')) and not k.upper().startswith(('AWS_','AZURE_'))}

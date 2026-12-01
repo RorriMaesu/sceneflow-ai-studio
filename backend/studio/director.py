@@ -22,6 +22,7 @@ class PlannedScene(BaseModel):
     duration:float=Field(default=5,ge=1,le=5)
     start_state:str=Field(default='',max_length=1000)
     end_state:str=Field(default='',max_length=1000)
+    story_fact_ids:list[str]=Field(default_factory=list,max_length=8)
     transition:str=Field(default='cut',pattern='^(cut|fade|dissolve)$')
 
 
@@ -95,13 +96,18 @@ def context(project,selected=None):
     from .productions import membership
     from .music_planning import context as music_context
     member=membership(project['id'],db)
+    from .story_memory import read_context,digest
+    with db.connect() as con:
+        memory=read_context(con,project['id'],selected)
     shared={k:member[k] for k in ['production_title','purpose','canon_revision','season','number','title','start_state','end_state']} if member else None
-    if shared:shared['canon']=member['canon'][:6000]
+    if shared:
+        shared['canon']=member['canon'][:6000]
+        shared['summary']=member['summary']
     # A compact scene index preserves identity without sending every full prompt.
     ordered=sorted(project['scenes'],key=lambda s:s['id']!=selected)
     index=[{'id':s['id'],'revision':s['revision'],'title':s['title'][:80],'summary':s['body'].get('summary','')[:70]} for s in ordered[:40]]
     detailed=[s for s in project['scenes'] if s['id']==selected][:1]
-    return {'music':music_context(project['id'],db),'shared_production':shared,'title':project['title'],'brief':project['brief'][:3000],'style_guide':project['settings'].get('style_guide','')[:1500],'characters':str(project['settings'].get('characters',[]))[:1000],'scene_index':index,'visual_rules':project['settings'].get('visual_rules','')[:1500],'reference_asset_ids':project['settings'].get('reference_asset_ids',[]),'production_mode':project['mode'],'selected_assets':[{'scene_id':s['id'],'still':s['selected_image_id'],'video':s['selected_video_id']} for s in ordered[:40]],'available_workflows':[{'id':w['id'],'task':w['task'],'status':w['status']} for w in registry.list()],'omitted_scenes':max(0,len(ordered)-40),'selected_scenes':[{'id':s['id'],'body':{k:str(v)[:1200] for k,v in s['body'].items() if k in ['summary','image_prompt','video_prompt']}} for s in detailed]}
+    return {'episode_timing':project['settings'].get('episode_timing'),'story_signature':digest(memory),'story_memory':{k:v for k,v in memory.items() if k!='canon'},'music':music_context(project['id'],db),'shared_production':shared,'title':project['title'],'brief':project['brief'][:3000],'style_guide':project['settings'].get('style_guide','')[:1500],'characters':str(project['settings'].get('characters',[]))[:1000],'scene_index':index,'visual_rules':project['settings'].get('visual_rules','')[:1500],'reference_asset_ids':project['settings'].get('reference_asset_ids',[]),'production_mode':project['mode'],'selected_assets':[{'scene_id':s['id'],'still':s['selected_image_id'],'video':s['selected_video_id']} for s in ordered[:40]],'available_workflows':[{'id':w['id'],'task':w['task'],'status':w['status']} for w in registry.list()],'omitted_scenes':max(0,len(ordered)-40),'selected_scenes':[{'id':s['id'],'body':{k:str(v)[:1200] for k,v in s['body'].items() if k in ['summary','image_prompt','video_prompt','start_state','end_state']}} for s in detailed]}
 
 
 async def model_details(model,client=None):
@@ -140,14 +146,7 @@ async def prepare_gpu(client,model):
         response.raise_for_status();queue=response.json()
         if queue.get('queue_running') or queue.get('queue_pending'):
             return 'Your Director request is waiting for a safe GPU window after the current ComfyUI work.'
-        history=(await client.get(settings['comfy_url']+'/history',params={'max_items':1})).json()
-        latest=next(iter(history.values()),{})
-        prompt=latest.get('prompt',[])
-        if len(prompt)>3 and prompt[3].get('sceneflow',{}).get('job_id'):
-            # Release cached Studio weights only after rechecking that the backend is idle.
-            fresh=(await client.get(settings['comfy_url']+'/queue')).json()
-            if not fresh.get('queue_running') and not fresh.get('queue_pending'):
-                await client.post(settings['comfy_url']+'/free',json={'unload_models':True,'free_memory':True})
+        # The resource broker owns cache release and verifies the previous job against this installation.
     except httpx.HTTPError:
         pass
     telemetry=resources();gpu=telemetry.get('gpu')
@@ -186,21 +185,38 @@ async def unload(client,model):
 
 def add_proposal(project,job_id,kind,body,snapshot=None):
     migrate()
+    from . import story_memory
+    story_memory.migrate(db)
     identifier=uid()
     revisions=(snapshot or {}).get('scene_revisions',{s['id']:s['revision'] for s in project['scenes']})
     base=(snapshot or {}).get('base_revision',project['revision'])
-    db.execute('INSERT INTO proposals VALUES(?,?,?,?,?,?,?,?,?)',(identifier,project['id'],job_id,kind,base,encode(revisions),encode(body),'pending',now()))
+    selected=(snapshot or {}).get('scene_id')
+    with db.connect(True) as con:
+        frozen=(snapshot or {}).get('context',{}).get('story_signature')
+        if frozen is None and snapshot and snapshot.get('context') is not None and story_memory.membership(con,project['id']):
+            frozen='legacy-unversioned'
+        memory=(snapshot or {}).get('context',{}).get('story_memory')
+        if memory is None:memory=story_memory.read_context(con,project['id'],selected)
+        signature=frozen or story_memory.context_signature(con,project['id'],selected)
+        con.execute('INSERT INTO proposals VALUES(?,?,?,?,?,?,?,?,?)',(identifier,project['id'],job_id,kind,base,encode(revisions),encode(body),'pending',now()))
+        con.execute('INSERT INTO story_proposal_inputs(proposal_id,scene_id,signature,sources) VALUES(?,?,?,?)',
+                    (identifier,selected,signature,encode(story_memory.source_versions(memory))))
     db.event('director.proposal',{'project_id':project['id'],'proposal_id':identifier})
     return identifier
 
 
 def apply_proposal(identifier):
     changed=[]
+    from .story_memory import prepare_planned_shots,insert_planned_shot
+    bindings=prepare_planned_shots(db,identifier)
     with db.connect(True) as con:
         row=con.execute('SELECT * FROM proposals WHERE id=?',(identifier,)).fetchone()
         if not row or row['status']!='pending':
             raise Conflict('This proposal is missing or has already been applied.')
         proposal=dict(row);project=dict(con.execute('SELECT * FROM projects WHERE id=?',(row['project_id'],)).fetchone())
+        from .story_memory import proposal_stale
+        if proposal_stale(con,proposal):
+            raise Conflict('The approved story, cast or sequence handoff changed. Request a fresh proposal.')
         if project['revision']!=proposal['base_revision']:
             raise Conflict('The project changed. Request a fresh proposal before applying it.')
         revisions=json.loads(proposal['scene_revisions']);body=json.loads(proposal['body']);config=json.loads(project['settings'])
@@ -210,7 +226,7 @@ def apply_proposal(identifier):
             plan=StoryPlan.model_validate(body)
             if {k:v['revision'] for k,v in scenes.items()}!=revisions:
                 raise Conflict('The storyboard changed while planning. Review a fresh plan.')
-            creates=[(s.title,s.model_dump(exclude={'title'})) for s in plan.scenes]
+            creates=[(s.title,s.model_dump(exclude={'title','story_fact_ids'})) for s in plan.scenes]
             config.update(style_guide=plan.style_guide,synopsis=plan.synopsis)
         else:
             job=con.execute('SELECT snapshot FROM jobs WHERE id=?',(proposal['job_id'],)).fetchone()
@@ -246,10 +262,11 @@ def apply_proposal(identifier):
         if len(set(commands))!=len(commands):raise ValueError('The proposal repeats the same production command.')
         if any(op=='pause_production' for _,op in commands) and len(commands)>1:raise ValueError('Apply a pause separately from other production commands.')
         position=max((s['position'] for s in scenes.values()),default=-1)+1
-        for title,body in creates:
+        for index,(title,body) in enumerate(creates):
             sid,rid=uid(),uid();data={'summary':'','image_prompt':'','video_prompt':'','negative_prompt':'','duration':3,'seed':26102026,'locked':False,**body}
             con.execute('INSERT INTO scenes(id,project_id,title,position,revision,revision_id,body,created,updated) VALUES(?,?,?,?,?,?,?,?,?)',(sid,project['id'],title,position,1,rid,encode(data),now(),now()))
             con.execute('INSERT INTO scene_revisions VALUES(?,?,?,?,?)',(rid,sid,1,encode({'title':title,**data}),now()));position+=1
+            if bindings:insert_planned_shot(con,project['id'],sid,bindings[index])
         for scene,title,data in edits:
             rid=uid();revision=scene['revision']+1
             con.execute('UPDATE scenes SET title=?,body=?,revision=?,revision_id=?,updated=? WHERE id=?',(title,encode(data),revision,rid,now(),scene['id']))
@@ -322,6 +339,10 @@ async def execute_ai(job,snapshot):
             creative=snapshot['context']
             if job['kind']=='plan':
                 system='You are a practical film director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts and image-to-video motion prompts. Preserve character identity and style. Use one or two readable actions per shot, a locked camera unless requested, no unsupported transformations or camera cuts. Each duration must be between 1 and 5 seconds. Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
+                if creative.get('episode_timing'):
+                    system+=' Follow this approved episode beat and budget the requested shot durations toward its target_seconds, retaining the five-second per-shot limit.'
+                if creative.get('story_memory'):
+                    system+=' Follow the approved previous ending. Put only the IDs of relevant approved characters, props, locations and story threads from story_memory.facts in each shot’s story_fact_ids. Use [] when none apply. Never invent IDs.'
                 music_section=(creative.get('music') or {}).get('section')
                 if music_section:system+=' Cover at least '+str(music_section['target_seconds'])+' seconds across the requested shots. Follow the selected song section and visual theme. Extra visuals can be trimmed; never stretch or regenerate the locked song.'
                 messages=[{'role':'system','content':system},{'role':'user','content':encode({'creative_context':creative,'scene_count':snapshot['scene_count']})}]
@@ -334,7 +355,9 @@ async def execute_ai(job,snapshot):
                     detailed=[]
                     for start in range(0,len(outline.scenes),4):
                         batch=outline.scenes[start:start+4]
-                        request={'creative_context':creative,'synopsis':outline.synopsis,'style_guide':outline.style_guide,'requested_scenes':[s.model_dump() for s in batch]}
+                        request={'creative_context':creative,'synopsis':outline.synopsis,'style_guide':outline.style_guide,
+                                 'preceding_planned_ending':detailed[-1].end_state if detailed else None,
+                                 'requested_scenes':[s.model_dump() for s in batch]}
                         part=await structured(client,model,[{'role':'system','content':system+' Detail only the supplied requested_scenes, in the same order.'},{'role':'user','content':encode(request)}],StoryPlan)
                         if len(part.scenes)!=len(batch):
                             raise ValueError('A planning batch returned the wrong count. No partial plan was applied.')

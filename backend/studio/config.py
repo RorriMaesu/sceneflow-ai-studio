@@ -1,11 +1,12 @@
 import json
+import hashlib
 import os
 import secrets
 import time
 from pathlib import Path
 
-VERSION = '0.20.0'
-PHASE = 'Phase 20 · Easier setup and updates'
+VERSION = '0.21.1'
+PHASE = 'Phase 21 · Episode production'
 ROOT = Path(os.environ.get('STUDIO_ROOT', Path(__file__).resolve().parents[2])).resolve()
 PORT = int(os.environ.get('STUDIO_PORT', '8770'))
 for name in ['config', 'database', 'cache', 'temp', 'logs', 'projects', 'backups', 'workflows']:
@@ -21,6 +22,13 @@ SETTINGS_FILE = ROOT / 'config' / 'settings.json'
 settings = {**DEFAULTS, **(json.loads(SETTINGS_FILE.read_text()) if SETTINGS_FILE.exists() else {})}
 ALLOWED_ORIGINS = {f'http://127.0.0.1:{PORT}', f'http://localhost:{PORT}', 'http://127.0.0.1:5173', 'http://localhost:5173', 'https://rorrimaesu.github.io'}
 SECRET_FILE = ROOT / 'config' / 'agent.json'
+
+
+def installation_id(root):
+    normalized = os.path.normcase(str(root.resolve()))
+    return hashlib.sha256(os.fsencode(normalized)).hexdigest()
+
+
 if SECRET_FILE.exists():
     private = json.loads(SECRET_FILE.read_text())
 else:

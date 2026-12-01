@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request, upload, useConnection } from "./api";
 import type { Asset, Project, Scene } from "./types";
+import { isScenePhoto } from "./flow";
 import { AssetQuality } from "./quality-panel";
 import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
 
@@ -546,7 +547,7 @@ export function CandidateReview({
   renderMedia: (a: Asset) => React.ReactNode;
 }) {
   const [ids, setIds] = useState<string[]>([]);
-  const images = scene.assets.filter((a) => a.kind === "image");
+  const images = scene.assets.filter(isScenePhoto);
   const chosen = images.filter((a) => ids.includes(a.id));
   return (
     <details className="candidate-review">

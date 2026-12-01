@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request, upload } from "./api";
 import { TimelinePreview, AudioWaveform } from "./timeline-preview";
+import { alignDialogueInCut } from "./timeline-dialogue";
+import { replacementTake } from "./timeline-takes";
 import type { Asset, Project } from "./types";
 import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
 
@@ -9,10 +11,12 @@ export function TimelineEditor({
   project,
   act,
   renderMedia,
+  go,
 }: {
   project: Project;
   act: any;
   renderMedia: (a?: Asset) => React.ReactNode;
+  go: (page: string, sceneId?: string) => void;
 }) {
   const draft = useRecoverableDraft(
     "timeline." + project.id,
@@ -21,7 +25,12 @@ export function TimelineEditor({
     (v) => Array.isArray(v?.clips) && Array.isArray(v?.audio) && !!v?.settings,
   );
   const { value, setValue, dirty } = draft;
+  const stillIds = useMemo(() => new Set(project.scenes.flatMap(scene =>
+    scene.assets.filter(asset => asset.kind === "image").map(asset => asset.id))), [project.scenes]);
   const revision = draft.revision;
+  const enabledScenes = project.scenes.filter((scene) => !scene.body.disabled);
+  const missing = enabledScenes.filter((scene) => !scene.selected_video_id);
+  const chosenCount = enabledScenes.length - missing.length;
   const [clipPage,setClipPage]=useState(0),[audioPage,setAudioPage]=useState(0);
   useEffect(()=>setClipPage(p=>Math.min(p,Math.max(0,Math.ceil(value.clips.length/25)-1))),[value.clips.length]);
   useEffect(()=>setAudioPage(p=>Math.min(p,Math.max(0,Math.ceil(value.audio.length/25)-1))),[value.audio.length]);
@@ -42,7 +51,7 @@ export function TimelineEditor({
   const change = (next: any) => {
     setPast((p) => [...p.slice(-49), value]);
     setFuture([]);
-    setValue(next);
+    setValue(alignDialogueInCut(next));
   };
   const clip = (index: number, changes: any) =>
     change({
@@ -66,10 +75,8 @@ export function TimelineEditor({
         i === index ? { ...t, ...changes } : t,
       ),
     });
-  const adopt = (v: any) => {
-    draft.adopt(v, v.revision);
-    setPast([]);
-    setFuture([]);
+  const acknowledge = (v: any) => {
+    draft.acknowledgeSave(v, v.revision);
     history.refetch();
   };
   const total = value.clips.reduce(
@@ -87,29 +94,35 @@ export function TimelineEditor({
             scrubbing and fullscreen. {total.toFixed(2)} s before transition
             overlaps.
           </p>
+          {missing.length > 0 && (
+            <div>
+              <p>{chosenCount} of {enabledScenes.length} included scenes have chosen clips. Select a clip for each missing scene to build the full edit.</p>
+              <ul>{missing.map((scene) => <li key={scene.id}>
+                <button className="button" onClick={() => go("Video Studio", scene.id)}>{scene.title}</button>
+              </li>)}</ul>
+            </div>
+          )}
         </div>
         <div className="button-row">
           <button
             className="button"
-            disabled={dirty}
+            disabled={dirty || !chosenCount}
             onClick={() =>
               act(
                 async () =>
-                  adopt(
+                  acknowledge(
                     await request(
                       `/api/projects/${project.id}/timeline/rebuild`,
                       {
-                        partial: project.scenes.some(
-                          (s) => !s.selected_video_id,
-                        ),
+                        partial: missing.length > 0,
                       },
                     ),
                   ),
-                "Timeline built from selected takes.",
+                missing.length ? "Partial edit built from scenes with chosen clips." : "Timeline built from selected takes.",
               )
             }
           >
-            Build from chosen clips
+            {missing.length ? "Build partial edit from chosen clips" : "Build from chosen clips"}
           </button>
           <button
             className="button"
@@ -139,7 +152,7 @@ export function TimelineEditor({
             onClick={() =>
               act(
                 async () =>
-                  adopt(
+                  acknowledge(
                     await request(
                       `/api/projects/${project.id}/timeline`,
                       { ...value, revision },
@@ -160,7 +173,7 @@ export function TimelineEditor({
           the saved version before replacing it.
         </p>
       )}
-      <TimelinePreview value={value} />
+      <TimelinePreview value={value} stillIds={stillIds} />
       <label>
         Timeline zoom
         <input
@@ -324,11 +337,7 @@ export function TimelineEditor({
                         const a = scene?.assets.find(
                           (a) => a.id === e.target.value,
                         );
-                        clip(index, {
-                          asset_id: e.target.value,
-                          trim_in: 0,
-                          trim_out: a?.metadata.duration || 5,
-                        });
+                        if (scene && a) clip(index, replacementTake(a, scene.assets));
                       }}
                     >
                       {scene?.assets
@@ -482,6 +491,7 @@ export function TimelineEditor({
         {value.audio.slice(audioPage*25,audioPage*25+25).map((t: any, localIndex: number) => {const i=audioPage*25+localIndex;return (
           <article className="audio-edit" key={t.id}>
             <AudioWaveform assetId={t.asset_id} />
+            {t.script_anchor && <p>Follows {project.scenes.find(s=>s.id===t.script_anchor.scene_id)?.title||"its assigned shot"} in this cut. <button className="button" onClick={()=>audio(i,{script_anchor:null})}>Keep at fixed position</button></p>}
             <div className="settings-grid">
               <label>
                 Track
@@ -630,14 +640,9 @@ export function TimelineEditor({
         <button
           className="button primary"
           disabled={dirty || !value.clips.length}
-          onClick={() =>
-            act(
-              () => request(`/api/projects/${project.id}/export`, {}),
-              "Frozen movie export queued.",
-            )
-          }
+          onClick={() => go("Exports")}
         >
-          Export saved timeline
+          {value.settings.partial ? "Review partial preview" : "Continue to Save video"}
         </button>
         <label>
           Restore a saved version
@@ -648,7 +653,7 @@ export function TimelineEditor({
               if (e.target.value)
                 act(
                   async () =>
-                    adopt(
+                    acknowledge(
                       await request(
                         `/api/projects/${project.id}/timeline/restore/${e.target.value}`,
                         {},

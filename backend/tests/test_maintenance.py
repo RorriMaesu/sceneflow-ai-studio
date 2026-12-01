@@ -67,3 +67,46 @@ def test_desktop_notices_are_opt_in_and_never_contain_prompts(tmp_path,monkeypat
     desktop.settings['desktop_notifications']=True;desktop.notice('job.updated',event)
     assert json.loads(path.read_text())['message']=='Animation completed.'
     assert 'private' not in path.read_text()
+
+
+def test_cleaning_verified_cache_skips_reused_and_newly_pinned_sections(care):
+    import hashlib
+    m,root,scratch,session=care
+    completed=scratch(); active=scratch('running')
+    from studio.render_cache import PIN_SCHEMA
+    m.db.execute(PIN_SCHEMA)
+    directory=root/'temp'/'render-sections-v2';directory.mkdir()
+    keys=['a'*64,'b'*64,'c'*64]
+    for key in keys:
+        data=key.encode()
+        (directory/(key+'.mp4')).write_bytes(data)
+        (directory/(key+'.json')).write_text(json.dumps({'frames':1,'sha256':hashlib.sha256(data).hexdigest()}))
+    personal=directory/'notes.txt';personal.write_text('Keep this.')
+    plan=m.review_cache(session)
+    assert {i['key'] for i in plan['items']}==set(keys)
+    m.db.execute('INSERT INTO render_cache_pins VALUES(?,?,?)',(str(directory),keys[0],active.name[7:]))
+    (directory/(keys[1]+'.mp4')).write_bytes(b'new bytes')
+    result=m.clear_cache(plan['id'],session)
+    assert result['removed']==1 and result['skipped']==2 and result['bytes']>64
+    assert (directory/(keys[0]+'.mp4')).is_file() and (directory/(keys[1]+'.mp4')).is_file()
+    assert not (directory/(keys[2]+'.mp4')).exists()
+    assert completed.exists() and personal.read_text()=='Keep this.'
+
+
+def test_registered_master_scratch_quarantines_and_restores_on_its_own_volume(care,monkeypatch):
+    from studio import storage
+    m,root,scratch,session=care
+    monkeypatch.setattr(storage,'db',m.db)
+    external=root/'second-drive';external.mkdir()
+    storage_id=storage.grant(external)['id']
+    old=scratch(kind='master_export')
+    destination=storage.child(storage_id,'sceneflow/cache/'+old.name,True)
+    old.rename(destination)
+    m.db.execute('INSERT INTO scratch_locations VALUES(?,?)',(old.name,'@'+storage_id+'/sceneflow/cache/'+old.name))
+    plan=m.review(session)
+    assert [i['name'] for i in plan['items']]==[old.name]
+    m.quarantine(plan['id'],session)
+    assert not destination.exists()
+    assert list((external/'sceneflow/cache/quarantine').rglob('segment.mp4'))
+    m.restore(plan['id'],session)
+    assert (destination/'segment.mp4').is_file()

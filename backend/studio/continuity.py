@@ -16,12 +16,18 @@ from .store import db,uid
 router=APIRouter(prefix='/api')
 
 
-def visual_inputs(scene,project,kind):
+def visual_inputs(scene,project,kind,*,memory=None):
     body=scene['body'];config=project['settings']
     references=body.get('reference_asset_ids',config.get('reference_asset_ids',[])) if kind=='image' else []
     if not isinstance(references,list) or len(references)>3 or len(set(references))!=len(references) or any(not isinstance(v,str) for v in references):
         raise ValueError('Choose up to three different project reference images.')
     prompt=body.get('image_prompt' if kind=='image' else 'video_prompt','')
+    from .story_memory import bound_shot
+    if memory is None:memory=bound_shot(scene,db)
+    if memory:
+        if memory['prompt']:prompt+='\nApproved shot continuity:\n'+memory['prompt']
+        if kind=='image':
+            references=list(dict.fromkeys([*references,*memory['reference_ids']]))[:3]
     rules=config.get('visual_rules','').strip()
     if rules:prompt+='\nLocked appearance and style rules: '+rules
     workflow=body.get(kind+'_workflow') or config.get(kind+'_workflow')
@@ -107,11 +113,18 @@ async def correct(identifier:str,body:Correction,session=Depends(require_session
 
 @router.get('/projects/{identifier}/exports')
 async def project_exports(identifier:str,page:int=1,session=Depends(require_session)):
+    from .exports import embedded_caption_revision,export_file_status
     db.project(identifier)
     if not 1<=page<=100000:raise ValueError('Choose a valid export history page.')
     rows=db.all("SELECT * FROM assets WHERE project_id=? AND kind='export' ORDER BY created DESC,id DESC LIMIT 21 OFFSET ?",(identifier,(page-1)*20))
-    for row in rows:row['metadata']=json.loads(row['metadata']);row.pop('path',None)
-    return {'items':rows[:20],'page':page,'has_more':len(rows)>20,'total':db.one("SELECT COUNT(*) n FROM assets WHERE project_id=? AND kind='export'",(identifier,))['n']}
+    for row in rows:
+        row['file_status']=export_file_status(row)
+        row['can_recreate']=row['file_status']=='missing' and bool(db.one(
+            "SELECT 1 FROM jobs WHERE id=? AND project_id=? AND kind IN ('export','master_export') AND json_array_length(snapshot,'$.timeline.clips')>0",
+            (row['job_id'],identifier)))
+        row['metadata']=json.loads(row['metadata']);row.pop('path',None)
+    return {'items':rows[:20],'page':page,'has_more':len(rows)>20,'caption_revision':embedded_caption_revision(db,identifier),
+            'total':db.one("SELECT COUNT(*) n FROM assets WHERE project_id=? AND kind='export'",(identifier,))['n']}
 
 
 @router.get('/assets/{identifier}/review-frames')

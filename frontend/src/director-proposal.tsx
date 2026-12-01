@@ -14,7 +14,7 @@ export function DirectorProposal({
 }) {
   const [busy, setBusy] = useState(false);
   const changes = proposalSummary(proposal, project);
-  const stale = proposal.base_revision !== project.revision;
+  const stale = proposal.base_revision !== project.revision || proposal.story_stale;
   return (
     <article className="panel readable-proposal">
       <span className="badge">Proposed · not applied</span>
@@ -24,6 +24,7 @@ export function DirectorProposal({
           : "Review these changes"}
       </h3>
       <p>{proposal.body.synopsis || proposal.body.reply}</p>
+      {proposal.story_sources?.previous?.actual && <p><strong>Approved previous ending</strong><br/>{proposal.story_sources.previous.actual}</p>}
       {changes.map((change: any, index: number) => (
         <section key={index}>
           <h4>{change.title}</h4>
@@ -52,8 +53,7 @@ export function DirectorProposal({
       ))}
       {stale && (
         <p role="alert">
-          This video changed since the proposal was prepared. Ask the Director
-          for a fresh proposal before applying it.
+          {proposal.story_stale ? "Approved story facts, cast or sequence context changed." : "This video changed since the proposal was prepared."} Ask the Director for a fresh proposal.
         </p>
       )}
       <div className="button-row">

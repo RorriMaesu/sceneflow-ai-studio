@@ -56,6 +56,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { initialPairCode, request, upload, useConnection } from "./api";
+import { pairWithAgent } from "./agent-request";
 import type {
   Asset,
   Bootstrap,
@@ -80,11 +81,19 @@ import { FriendlySettings } from "./settings-page";
 import { StudioSetup } from "./studio-setup";
 import { SoundStudio } from "./sound-studio";
 import { ProductionsHub,ProductionNavigator } from './productions';
+import type { ProductionSummary } from "./productions";
+import { importProjectFootage } from "./import-footage";
+import { StudioSearchResults } from "./studio-search";
+import { DashboardHome } from "./dashboard-home";
+import { EpisodeWorkspace } from "./episode-workspace";
+import { StoryMemory } from "./story-memory";
 import { TimingCaptions } from './timing-captions';
 import { ProjectSteps, NextStep, StoryGuide, HelpPage } from "./guided-project";
-import { PAGE_NAMES, STEPS } from "./flow";
-import { NewVideoWizard } from "./new-video";
-import type { NewVideoOptions } from "./new-video";
+import { PAGE_NAMES, STEPS, isScenePhoto, reviewCandidate } from "./flow";
+import { hasProductionDraft, NewVideoWizard } from "./new-video";
+import { projectLocation } from "./workspace-route";
+import { useWorkspaceRoute } from "./use-workspace-route";
+import type { CreationDraftKey, NewVideoOptions } from "./new-video";
 import { MaintenancePanel } from "./maintenance-panel";
 import {
   ReadinessCoach,
@@ -301,14 +310,9 @@ function Studio() {
   const cache = useQueryClient();
   const connection = useConnection();
   const reduced = useReducedMotion();
-  const [page, setPage] = useState("Overview");
-  const [active, setActive] = useState(
-    localStorage.getItem("sceneflow.project") || "",
-  );
-  const [selected, setSelected] = useState("");
   const [pairOpen, setPairOpen] = useState(!!initialPairCode);
   const [newOpen, setNewOpen] = useState(false);
-  const [productionFocus,setProductionFocus]=useState('');
+  const [creationDraft, setCreationDraft] = useState<CreationDraftKey>("new-video");
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [toast, setToast] = useState("");
@@ -316,9 +320,41 @@ function Studio() {
   const [busy, setBusy] = useState(false);
   const actionBusy=useRef(false);
   const [sidebar, setSidebar] = useState(false);
+  const { route, navigate } = useWorkspaceRoute(() =>
+    setProblem("Save or discard the current draft before leaving. This browser could not protect it.")
+  );
+  const { page, projectId: active, sceneId: selected, productionId: productionFocus } = route;
+  const go = (next: string, sceneId?: string) => {
+    if (navigate({ page: next, ...(sceneId === undefined ? {} : { sceneId }), productionId: "", assembly: false }))
+      setSidebar(false);
+  };
+  const choose = (id: string, step?: string, sceneId?: string | null) => {
+    const saved = step ? undefined : projectLocation(id);
+    if (navigate({ projectId: id, page: step || saved?.page || "Storyboard", sceneId: sceneId ?? saved?.sceneId ?? "", productionId: "", assembly: false }))
+      setSidebar(false);
+  };
+  const openProduction = (id: string, assembly = false) => {
+    if (navigate({ page: "Overview", sceneId: "", productionId: id, assembly })) setSidebar(false);
+  };
+  const openEpisode = (productionId: string, episodeId: string) => {
+    if (navigate({page:"Episode", productionId, episodeId, projectId:"", sceneId:"", assembly:false})) setSidebar(false);
+  };
+  const openActivity = (jobId?: string) => {
+    if (navigate({page: "Generation Queue", jobId, sceneId: "", productionId: "", assembly: false})) setSidebar(false);
+  };
+  const openApproval = (projectId: string, sceneId: string | null, approvalKind: "storyboard" | "photo", assetId?: string | null) => {
+    const scene = approvalKind === "photo" ? sceneId || "" : "";
+    if (navigate({page: approvalKind === "photo" ? "Image Studio" : "Storyboard", projectId, sceneId: scene, approvalKind, assetId: assetId || undefined})) setSidebar(false);
+  };
+  const openStorySources = (projectId: string, sceneId: string) => {
+    if (navigate({page: "Storyboard", projectId, sceneId, approvalKind: "story"})) setSidebar(false);
+  };
+  const setSelected = (id: string) => navigate({ sceneId: id });
   const boot = useQuery<Bootstrap>({
-    queryKey: ["bootstrap", connection.token],
-    queryFn: () => request("/api/bootstrap"),
+    queryKey: ["bootstrap", connection.token, connection.url, active],
+    queryFn: () => request("/api/bootstrap?compact_jobs=true&project_id=" + encodeURIComponent(active)),
+    placeholderData: (previous, query) =>
+      query?.queryKey[1] === connection.token && query?.queryKey[2] === connection.url ? previous : undefined,
     enabled: !!connection.token,
     refetchInterval: 7000,
   });
@@ -336,6 +372,25 @@ function Studio() {
   });
   const project = projectQuery.data;
   const data = boot.data;
+  const connected = !!connection.token && !!data && !boot.isError;
+  const canGenerate = connected && !!data?.services.comfy.connected &&
+    ["text_to_image", "image_to_video"].every(task=>models.data?.some(w=>w.task===task && w.status==="ready"));
+  const productions = useQuery<ProductionSummary[]>({
+    queryKey: ["productions", connection.token],
+    queryFn: () => request("/api/productions"),
+    enabled: connected && page === "Overview",
+    refetchInterval: 10000,
+  });
+  const resumeProject = data?.projects.find((p) => p.id === active) ?? data?.projects[0];
+  const latestPlan = productions.data?.[0];
+  const resumeProduction = productions.data?.find((p) => p.id === productionFocus) ??
+    (latestPlan && (!resumeProject || (resumeProject.id !== active && latestPlan.updated > resumeProject.updated)) ? latestPlan : undefined);
+  const openIdea = (key: CreationDraftKey = "new-video") => {
+    setCreationDraft(key);
+    setProblem("");
+    setNewOpen(true);
+    setSidebar(false);
+  };
   const scene = project?.scenes.find((s) => s.id === selected);
   const jobs = data?.jobs || [];
   const activeJobs = jobs.filter((j) =>
@@ -353,6 +408,7 @@ function Studio() {
       cache.invalidateQueries({ queryKey: ["bootstrap"] }),
       cache.invalidateQueries({ queryKey: ["project"] }),
       cache.invalidateQueries({ queryKey: ["models"] }),
+      cache.invalidateQueries({ queryKey: ["activity"] }),
     ]);
   };
   useCompletionNotifications(jobs, notify);
@@ -373,38 +429,28 @@ function Studio() {
       setBusy(false);
     }
   }
-  const choose = (id: string) => {
-    if (document.querySelector('[data-unprotected="true"]')) {
-      setProblem(
-        "Save or discard the current draft before leaving. This browser could not protect it.",
-      );
-      return;
-    }
-    setActive(id);
-    localStorage.setItem("sceneflow.project", id);
-    setSelected("");
-    setPage("Storyboard");
-  };
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key === "k") {
+        if (pairOpen || newOpen) return;
         event.preventDefault();
         setSearchOpen((v) => !v);
       }
       if (event.key === "Escape") {
-        setPairOpen(false);
-        setNewOpen(false);
-        setSearchOpen(false);
-        setSidebar(false);
+        if (pairOpen) setPairOpen(false);
+        else if (newOpen) setNewOpen(false);
+        else if (searchOpen) setSearchOpen(false);
+        else setSidebar(false);
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, []);
+  }, [pairOpen, newOpen, searchOpen]);
   useEffect(() => {
     if (!pairOpen && !newOpen && !searchOpen) return;
     const previous = document.activeElement as HTMLElement | null;
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]'))
+      .find((element) => element.getClientRects().length > 0);
     if (!dialog) return;
     dialog.querySelector<HTMLElement>("input,textarea,button")?.focus();
     const trap = (e: KeyboardEvent) => {
@@ -437,18 +483,33 @@ function Studio() {
     let socket: WebSocket | undefined;
     let stopped = false;
     let timer: number;
+    let cursor: number | undefined;
     const open = async () => {
       try {
-        const { ticket } = await request("/api/events/ticket", {});
+        const { ticket, cursor: latest } = await request("/api/events/ticket", {});
         if (stopped) return;
+        const first = cursor === undefined;
+        cursor ??= latest ?? 0;
         socket = new WebSocket(
           connection.url.replace("http:", "ws:") +
             "/ws?ticket=" +
-            encodeURIComponent(ticket),
+            encodeURIComponent(ticket) + "&mode=changes&after=" + cursor,
         );
+        // The initial HTTP snapshot may have finished before this event ticket was issued.
+        if (first) socket.onopen = () => { if (!stopped) void refresh(); };
+        let pendingEvents = false;
         socket.onmessage = (event) => {
+          if (stopped) return;
           const value = JSON.parse(event.data);
-          if (value.kind !== "heartbeat") refresh();
+          cursor = value.cursor ?? value.id ?? cursor;
+          if (value.kind === "changed") {
+            void refresh();
+          } else if (value.kind === "heartbeat") {
+            if (pendingEvents) void refresh();
+            pendingEvents = false;
+          } else {
+            pendingEvents = true;
+          }
         };
         socket.onclose = () => {
           if (!stopped) timer = window.setTimeout(open, 4000);
@@ -464,14 +525,43 @@ function Studio() {
       socket?.close();
     };
   }, [connection.token, connection.url]);
+  const importFootage = (file: File, existingProject?: Project, sceneId?: string) => act(async () => {
+    try {
+      const saved = await importProjectFootage(file, existingProject, sceneId, id => choose(id, "Timeline"));
+      choose(saved.projectId, "Timeline", saved.sceneId);
+    } finally {
+      await cache.invalidateQueries({queryKey: ["project"]});
+    }
+  }, "Footage imported.");
   async function newProject(
     title: string,
     brief: string,
     example = false,
     options?: NewVideoOptions,
   ) {
+    if (options?.purpose === "episode") {
+      return act(async()=>{
+        const parent = creationDraft.startsWith("episode.") ? creationDraft.slice("episode.".length) : "";
+        const result = await request<{production_id:string; episode_id:string}>("/api/episode-workflows", {
+          request_id: options.requestId, ...(options.season && options.season > 1 ? {season: options.season} : {}),
+          title, premise: brief.trim(), style: options.style || "",
+          target_seconds: (options.episodeMinutes || 20)*60, sequence_seconds: options.sequenceSeconds || 120,
+          ...(parent && {production_id:parent}),
+        });
+        await cache.invalidateQueries({queryKey:["productions"]});
+        openEpisode(result.production_id,result.episode_id);
+        return result;
+      }, "Episode plan created.");
+    }
     if(options?.purpose && options.purpose!=='short'){
-      return act(async()=>{const p=await request('/api/productions',{title,brief,purpose:options.purpose});setProductionFocus(p.id);if(options.purpose==='music_video'&&p.episodes[0]?.sequences[0]){choose(p.episodes[0].sequences[0].project_id);go('Timeline');}else go('Overview');return p;},'Production created. Plan it before making footage.');
+      return act(async () => {
+        const p = await request('/api/productions', { title, brief, purpose: options.purpose });
+        await cache.invalidateQueries({ queryKey: ["productions", connection.token] });
+        const sequence = p.episodes[0]?.sequences[0];
+        if (options.purpose === 'music_video' && sequence) choose(sequence.project_id, 'Timeline');
+        else openProduction(p.id);
+        return p;
+      }, 'Production created. Plan it before making footage.');
     }
     const created = await act(
       async () => {
@@ -581,7 +671,7 @@ function Studio() {
     if (!project) return;
     if (scope === "all" && !project.scenes.length) {
       if (!project.settings.llm || project.mode === "manual") {
-        setPage("AI Director");
+        go("AI Director");
         notify(
           "Add scenes manually, or choose a local planning model to develop the brief.",
         );
@@ -611,21 +701,20 @@ function Studio() {
     );
   }
   useEffect(() => {
+    if (route.approvalKind || route.jobId) return;
     window.scrollTo(0, 0);
     const heading = document.querySelector<HTMLElement>("main h1, main h2");
     if (heading) {
       heading.tabIndex = -1;
       heading.focus({ preventScroll: true });
     }
-  }, [page, active]);
+  }, [page, active, route.approvalKind, route.jobId]);
   useEffect(() => {
-    if (scene && ["Storyboard", "Image Studio", "Video Studio"].includes(page))
-      requestAnimationFrame(() =>
-        document
-          .querySelector(".scene-editor")
-          ?.scrollIntoView({ block: "start" }),
-      );
-  }, [scene?.id, page]);
+    if (!route.approvalKind && scene && ["Storyboard", "Image Studio", "Video Studio"].includes(page)) {
+      const frame = requestAnimationFrame(() => document.querySelector(".scene-editor")?.scrollIntoView({block:"start"}));
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [scene?.id, page, route.approvalKind]);
   useEffect(() => {
     if (problem && !newOpen && !pairOpen) {
       const banner = document.querySelector<HTMLElement>(".problem-banner");
@@ -633,16 +722,6 @@ function Studio() {
       banner?.focus();
     }
   }, [problem, newOpen, pairOpen]);
-  const go = (next: string) => {
-    if (document.querySelector('[data-unprotected="true"]')) {
-      setProblem(
-        "Save or discard the current draft before leaving. This browser could not protect it.",
-      );
-      return;
-    }
-    setPage(next);
-    setSidebar(false);
-  };
   return (
     <div
       className={
@@ -669,14 +748,12 @@ function Studio() {
           </span>
         </a>
         <div className="workspace-label">YOUR LOCAL STUDIO</div>
-        <button
+        {page !== "Overview" && <button
           className="button primary sidebar-create"
-          onClick={() =>
-            connection.token ? setNewOpen(true) : setPairOpen(true)
-          }
+          onClick={() => { if (connected) openIdea(); else { setSidebar(false); setPairOpen(true); } }}
         >
-          + Create a production
-        </button>
+          {connected ? "+ Create a production" : "Connect Studio"}
+        </button>}
         <nav>
           {["workspace", "production", "studio"]
             .filter((group) => NAV.some((n) => n[2] === group))
@@ -709,9 +786,9 @@ function Studio() {
             </div>
           </div>
           <button className="agent-button" onClick={() => setPairOpen(true)}>
-            <span className={`status-dot ${data ? "online" : ""}`} />
+            <span className={`status-dot ${connected ? "online" : ""}`} />
             <span>
-              {data ? "Studio Agent connected" : "Connect Studio Agent"}
+              {connected ? "Studio Agent connected" : "Connect Studio Agent"}
             </span>
             <Link2 size={14} />
           </button>
@@ -735,6 +812,7 @@ function Studio() {
           <div className="top-actions">
             <button
               className="search-button"
+              aria-label="Search projects and tools"
               onClick={() => setSearchOpen(true)}
             >
               <Search size={15} />
@@ -779,7 +857,7 @@ function Studio() {
               exit={{ opacity: 0 }}
               transition={{ duration: 0 }}
             >
-              {(!connection.token || boot.isError) && (
+              {page !== "Overview" && (!connection.token || boot.isError) && (
                 <div className="connection-banner">
                   <Link2 size={17} />
                   <span>
@@ -799,94 +877,24 @@ function Studio() {
                 </section>
               ) : page === "Overview" ? (
                 <>
-                  {data && !data.settings.setup_complete && <section className="panel setup-welcome"><h2>Make this studio yours</h2><p>Choose where files go and add voices or music when you need them.</p><Button primary onClick={() => go("Setup")}>Set up my studio</Button></section>}
-                  <ReadinessCoach
-                    data={data}
-                    onSettings={() => go("Settings")}
-                    onModels={() => go("Model Library")}
+                  <DashboardHome connected={connected} project={resumeProject} production={resumeProduction}
+                    importFootage={file=>importFootage(file)} busy={busy} canGenerate={canGenerate}
+                    jobs={jobs} connect={() => setPairOpen(true)} openDraft={() => openIdea()}
+                    openProject={choose} openProduction={(id) => {
+                      openProduction(id);
+                      document.getElementById("production-planner")?.focus();
+                    }}
                   />
-
-                  <section className="hero">
-                    <div className="hero-copy">
-                      <span className="eyebrow">
-                        <span /> YOUR IDEAS. IN MOTION.
-                      </span>
-                      <h1>
-                        What would you like to make?
-                        <br />
-                        <em>Your next video starts here.</em>
-                      </h1>
-                      <p>
-                        Turn a spark of an idea into something worth watching.
-                        <br />
-                        Plan, create, and direct — all in your own studio.
-                      </p>
-                      <div className="hero-actions">
-                        <Button
-                          primary
-                          onClick={() =>
-                            connection.token
-                              ? setNewOpen(true)
-                              : setPairOpen(true)
-                          }
-                        >
-                          <Plus size={17} />
-                          Create a production
-                        </Button>
-                        <Button onClick={() => go("Help")}>How it works</Button>
+                  {hasProductionDraft() && <button className="button" onClick={() => openIdea("new-production")}>Resume saved production draft</button>}
+                  {connected && <ProductionsHub act={act} choose={choose} models={data.services.ollama.models.filter((m:any)=>!m.remote_host)}
+                    openEpisode={openEpisode} createEpisode={id=>openIdea(`episode.${id}`)}
+                    focusId={productionFocus} productions={productions.data || []} listError={productions.error?.message}
+                    refreshList={productions.refetch} assembly={route.assembly} onSelectProduction={openProduction} />}
+                  {connected && <section className="section">
+                    {data.projects.some(p=>!p.production_id) ? <>
+                      <div className="section-heading">
+                        <h2>Standalone videos <span>{data.projects.filter(p=>!p.production_id).length}</span></h2>
                       </div>
-                    </div>
-                    <div className="hero-art" aria-hidden="true">
-                      <div className="orbit orbit-one" />
-                      <div className="orbit orbit-two" />
-                      <div className="orbit orbit-three" />
-                      <div className="art-frame frame-back">
-                        <div className="mountain mountain-back" />
-                        <div className="planet" />
-                        <span className="frame-dot" />
-                      </div>
-                      <div className="art-frame frame-front">
-                        <div className="cinema-sun" />
-                        <div className="mountain" />
-                        <div className="mountain two" />
-                        <div className="frame-grain" />
-                        <div className="art-caption">
-                          <span>FROM IDEA TO FINAL CUT</span>
-                          <Play size={15} />
-                        </div>
-                      </div>
-                      <div className="art-spark">
-                        <Sparkles size={24} />
-                      </div>
-                      <div className="art-chip">
-                        <span className="status-dot online" /> Powered by your
-                        imagination
-                      </div>
-                    </div>
-                  </section>
-                  {data && <ProductionsHub act={act} choose={choose} models={data.services.ollama.models.filter((m:any)=>!m.remote_host)} focusId={productionFocus}/>}
-                  <section className="section">
-                    <div className="section-heading">
-                      <div>
-                        <h2>
-                          Standalone videos <span>{data?.projects.filter(p=>!p.production_id).length || 0}</span>
-                        </h2>
-                        <p>Every great story starts somewhere.</p>
-                      </div>
-                      <Button
-                        title="New project"
-                        aria-label="New project"
-                        onClick={() =>
-                          connection.token
-                            ? setNewOpen(true)
-                            : setPairOpen(true)
-                        }
-                      >
-                        <Plus size={16} />
-                        Create a production
-                      </Button>
-                    </div>
-                    {data?.projects.some(p=>!p.production_id) ? (
                       <div className="project-grid">
                         {data.projects.filter(p=>!p.production_id).map((p, index) => (
                           <button
@@ -935,53 +943,24 @@ function Studio() {
                           </button>
                         ))}
                       </div>
-                    ) : (
-                      <div className="new-project-area">
-                        <div className="new-project-copy">
-                          <span className="tiny-label">
-                            THE BLANK CANVAS IS YOURS
-                          </span>
-                          <h3>What will you make first?</h3>
-                          <p>
-                            A short film. A Halloween projection. Something
-                            nobody has seen before.
-                          </p>
-                          <Button
-                            primary
-                            onClick={() =>
-                              connection.token
-                                ? setNewOpen(true)
-                                : setPairOpen(true)
-                            }
-                          >
-                            <Plus size={16} />
-                            Start a production
-                          </Button>
-                        </div>
-                        <div className="starter-card">
-                          <span className="starter-icon">✦</span>
-                          <h4>A little inspiration</h4>
-                          <p>
-                            Open an eight-scene Halloween storyboard, ready for
-                            your own direction.
-                          </p>
-                          <button
-                            disabled={!connection.token || busy}
-                            onClick={() =>
-                              newProject(
-                                "A Springfield Halloween",
-                                "An eight-scene cartoon Halloween window projection. Preserve recognizable characters, dark backgrounds, subtle readable motion and a looping atmosphere.",
-                                true,
-                              )
-                            }
-                          >
-                            Use Halloween starter <ArrowRight size={15} />
-                          </button>
-                        </div>
-                      </div>
+                    </> : !resumeProduction && !resumeProject && (
+                      <details className="panel sample-project">
+                        <summary>Try an example storyboard</summary>
+                        <p>Start with eight scenes for a looping Halloween projection.</p>
+                        <Button disabled={busy} onClick={() => newProject(
+                          "A Springfield Halloween",
+                          "An eight-scene cartoon Halloween window projection. Preserve recognizable characters, dark backgrounds, subtle readable motion and a looping atmosphere.",
+                          true,
+                        )}>Use Halloween starter <ArrowRight size={15} /></Button>
+                      </details>
                     )}
-                  </section>
-                  <section className="studio-status">
+                  </section>}
+                  {connected && !data.settings.setup_complete && <section className="panel setup-welcome">
+                    <h2>Set up this studio</h2><p>Choose where to save your work and which tools to install.</p>
+                    <Button onClick={() => go("Setup")}>Setup &amp; downloads</Button>
+                  </section>}
+                  <ReadinessCoach data={connected ? data : undefined} onSettings={() => go("Settings")} onModels={() => go("Model Library")} />
+                  {connected && <section className="studio-status">
                     <div className="section-heading">
                       <div>
                         <h2>Your local studio</h2>
@@ -1055,19 +1034,23 @@ function Studio() {
                         <small>Projects, media, and exports stay local.</small>
                       </div>
                     </div>
-                  </section>
+                  </section>}
                 </>
+              ) : page === "Episode" ? (
+                connected ? <EpisodeWorkspace key={route.episodeId} productionId={route.productionId} episodeId={route.episodeId}
+                  act={act} busy={busy} canUseModel={!!data.services.ollama.connected} openProject={choose} openProduction={openProduction} openActivity={openActivity} openStorySources={openStorySources} renderMedia={a=><Media asset={a}/>}/> :
+                  <Empty title="Connect your studio to reopen this episode" description="The episode and its checkpoints are saved on your PC." action={<Button primary onClick={()=>setPairOpen(true)}>Connect Studio</Button>}/>
               ) : page === "Help" ? (
                 <HelpPage go={go} />
               ) : page === "Generation Queue" ? (
                 <ActivityPage
+                  openEpisode={openEpisode} focusedJobId={route.jobId} openActivity={openActivity} openApproval={openApproval}
                   projects={data?.projects || []}
-                  jobs={jobs}
+                  legacyJobs={data && !data.compact_jobs ? jobs : undefined}
                   act={act}
-                  active={active}
-                  choose={choose}
+                  openProjectStep={choose}
                   goSetup={()=>go('Setup')}
-                  openProduction={(id)=>{setProductionFocus(id);go('Overview');}}
+                  openProduction={openProduction}
                 />
               ) : page === "Setup" ? (
                 data ? <StudioSetup act={act} done={() => go("Overview")} /> : <Empty title="Connect your studio first" description="Start SceneFlow on this PC, then connect this browser." action={<Button primary onClick={() => setPairOpen(true)}>Connect</Button>} />
@@ -1139,10 +1122,12 @@ function Studio() {
                     </div>
                   </div>
                   <ProjectStatus project={project} jobs={jobs} act={act} />
-                  <ProductionNavigator projectId={project.id} choose={choose}/>
+                  <ProductionNavigator projectId={project.id} choose={choose} openEpisode={openEpisode}/>
                   <ProjectSteps project={project} page={page} go={go} />
                   <NextStep
+                    canGenerate={canGenerate} importFootage={(file,sceneId)=>importFootage(file,project,sceneId)}
                     project={project}
+                    openScene={(id, step) => go(step, id)}
                     jobs={jobs}
                     page={page}
                     go={go}
@@ -1150,7 +1135,9 @@ function Studio() {
                     busy={busy}
                   />
                   {page === "Storyboard" && (
-                    <StoryGuide project={project} go={go} act={act} />
+                    <><StoryGuide project={project} go={go} act={act} />
+                      <StoryMemory key={project.id} project={project} act={act} go={go} choose={choose} initialScene={selected}
+                        openStorySources={openStorySources} focusSceneId={route.approvalKind==="story" ? selected : undefined}/></>
                   )}
                   {['Storyboard','Timeline'].includes(page) && <SoundStudio key={project.id} project={project} act={act} renderMedia={(a)=><Media asset={a}/>} goSetup={()=>go('Setup')}/>}
                   {page === "Image Studio" && (
@@ -1161,7 +1148,7 @@ function Studio() {
                       renderMedia={(a) => <Media asset={a} />}
                     />
                   )}
-                  <details className="project-advanced">
+                  <details className="project-advanced" open={route.approvalKind==="storyboard" || undefined}>
                     <summary>Video settings & advanced controls</summary>
                     <p>
                       {MODES.find((m) => m.id === project.mode)?.description}{" "}
@@ -1169,6 +1156,7 @@ function Studio() {
                       {project.settings.qa_enabled ? "on" : "off"}.
                     </p>
                     <ProductionSettings
+                      approvalFocus={route.approvalKind==="storyboard"}
                       key={project.id}
                       project={project}
                       workflows={models.data || []}
@@ -1221,13 +1209,11 @@ function Studio() {
                         {project.scenes.length ? (
                           <div className="scene-grid">
                             {project.scenes.map((s, index) => {
-                              const image =
-                                s.assets.find(
-                                  (a) => a.id === s.selected_image_id,
-                                ) || s.assets.find((a) => a.kind === "image");
-                              const video = s.assets.find(
-                                (a) => a.id === s.selected_video_id,
-                              );
+                              const image = reviewCandidate(s, "image") ||
+                                s.assets.find((a) => a.id === s.selected_image_id) ||
+                                s.assets.find(isScenePhoto);
+                              const video = reviewCandidate(s, "video") ||
+                                s.assets.find((a) => a.id === s.selected_video_id);
                               const job = jobs.find(
                                 (j) =>
                                   j.scene_id === s.id &&
@@ -1296,17 +1282,17 @@ function Studio() {
                                         {s.body.disabled
                                           ? "Excluded"
                                           : video
-                                            ? s.selected_video_id &&
+                                            ? video.id === s.selected_video_id &&
                                               s.video_current === false
                                               ? "Clip needs updating"
-                                              : video.approved
+                                              : video.approved && video.id === s.selected_video_id
                                                 ? "Clip ready"
                                                 : "Review clip"
                                             : image
-                                              ? s.selected_image_id &&
+                                            ? image.id === s.selected_image_id &&
                                                 s.image_current === false
                                                 ? "Photo needs updating"
-                                                : image.approved
+                                                : image.approved && image.id === s.selected_image_id
                                                   ? "Photo ready"
                                                   : "Choose a photo"
                                               : job
@@ -1315,9 +1301,7 @@ function Studio() {
                                       </Badge>
                                       <span>
                                         {
-                                          s.assets.filter(
-                                            (a) => a.kind === "image",
-                                          ).length
+                                          s.assets.filter(isScenePhoto).length
                                         }{" "}
                                         photos ·{" "}
                                         {
@@ -1348,6 +1332,7 @@ function Studio() {
                       </section>
                       {scene && (
                         <SceneInspector
+                          approvalAssetId={route.approvalKind==="photo" ? route.assetId : undefined}
                           key={scene.id}
                           scene={scene}
                           project={project}
@@ -1378,6 +1363,7 @@ function Studio() {
                     <>
                     <TimingCaptions key={'timing-'+project.id} project={project} act={act} goSetup={()=>go('Setup')} models={data?.services.ollama.models||[]} goPlanning={()=>go('AI Director')}/>
                     <TimelineEditor
+                      go={go}
                       key={project.id}
                       project={project}
                       act={act}
@@ -1436,12 +1422,21 @@ function Studio() {
         />
       )}
       {newOpen && (
-        <NewVideoWizard
+        <div hidden={pairOpen}><NewVideoWizard
+          key={creationDraft}
+          draftKey={creationDraft}
+          openRecoveredEpisode={(productionId,episodeId)=>{openEpisode(productionId,episodeId);setNewOpen(false);}}
+          productionTitle={productions.data?.find(p=>creationDraft==="episode."+p.id)?.title}
+          visualWorkflows={data?.services.comfy.connected ? models.data : []}
+          onConnect={() => setPairOpen(true)}
+          connected={connected}
+          connecting={!!connection.token && boot.isPending}
+          problem={problem}
           close={() => setNewOpen(false)}
           create={(v) => newProject(v.title, v.brief, false, v)}
           busy={busy}
-          models={data?.services.ollama.models || []}
-        />
+          canUseModel={connected && !!data?.services.ollama.connected}
+        /></div>
       )}
       {searchOpen && (
         <div className="modal-backdrop" onClick={() => setSearchOpen(false)}>
@@ -1456,46 +1451,16 @@ function Studio() {
               <Search size={19} />
               <input
                 autoFocus
+                aria-label="Search productions, episodes, sequences and tools"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search projects and studio tools…"
+                placeholder="Search productions, episodes, sequences and tools"
               />
               <kbd>ESC</kbd>
             </div>
-            {(data?.projects || [])
-              .filter((p) =>
-                p.title.toLowerCase().includes(search.toLowerCase()),
-              )
-              .map((p) => (
-                <button
-                  key={p.id}
-                  onClick={() => {
-                    choose(p.id);
-                    setSearchOpen(false);
-                  }}
-                >
-                  <Folder size={17} />
-                  {p.title}
-                  <ArrowRight size={14} />
-                </button>
-              ))}
-            {SEARCH_NAV.filter((n) =>
-              (PAGE_NAMES[n[0]] || n[0])
-                .toLowerCase()
-                .includes(search.toLowerCase()),
-            ).map(([name, Icon]) => (
-              <button
-                key={name}
-                onClick={() => {
-                  go(name);
-                  setSearchOpen(false);
-                }}
-              >
-                <Icon size={17} />
-                {PAGE_NAMES[name] || name}
-                <ArrowRight size={14} />
-              </button>
-            ))}
+            <StudioSearchResults query={search} connected={connected} projects={data?.projects || []}
+              tools={SEARCH_NAV} projectId={active} choose={choose} go={go} openEpisode={openEpisode}
+              openProduction={openProduction} close={()=>setSearchOpen(false)} clear={()=>setSearch("")}/>
           </div>
         </div>
       )}
@@ -1547,18 +1512,8 @@ function PairDialog({
     setWorking(true);
     setError("");
     try {
-      const parsed = new URL(url);
-      if (
-        !["127.0.0.1", "localhost"].includes(parsed.hostname) ||
-        parsed.protocol !== "http:"
-      )
-        throw new Error("Use a loopback address on this computer.");
-      connection.set(parsed.origin, "");
-      const value = await request("/api/pair", {
-        code,
-        label: "SceneFlow browser",
-      });
-      connection.set(parsed.origin, value.token);
+      const paired = await pairWithAgent(url, code);
+      connection.set(paired.origin, paired.token);
       refresh();
       notify("Your private studio is connected.");
       close();
@@ -1639,6 +1594,7 @@ function PairDialog({
   );
 }
 function SceneInspector({
+  approvalAssetId,
   scene,
   project,
   workflows,
@@ -1649,6 +1605,7 @@ function SceneInspector({
   busy,
   askDirector,
 }: {
+  approvalAssetId?: string;
   scene: Scene;
   project: Project;
   workflows: Workflow[];
@@ -1687,7 +1644,23 @@ function SceneInspector({
     draft.setValue((v) => ({ ...v, body }));
   const change = (key: string, value: any) =>
     setBody({ ...body, [key]: value });
+  const saveScene = () =>
+    act(async () => {
+      const saved = await request<Scene>("/api/scenes/" + scene.id, {
+        revision: baseRevision,
+        title,
+        body,
+      }, "PATCH");
+      draft.acknowledgeSave({ title: saved.title, body: saved.body }, saved.revision);
+      return saved;
+    }, "Scene changes saved.");
   const [tab, setTab] = useState(view === "story" ? "Direction" : "Takes");
+  useEffect(() => {
+    if (!approvalAssetId) return;
+    setTab("Takes");
+    const frame = requestAnimationFrame(() => document.getElementById("review-take-"+approvalAssetId)?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [approvalAssetId, view]);
   const versions = scene.assets.filter(
     (a) =>
       (view === "story"
@@ -1862,23 +1835,10 @@ function SceneInspector({
             <Button
               primary
               disabled={!dirty || draft.conflict || busy}
-              onClick={() =>
-                act(async () => {
-                  const result = await request(
-                    "/api/scenes/" + scene.id,
-                    { revision: baseRevision, title, body },
-                    "PATCH",
-                  );
-                  draft.adopt(
-                    { title: result.title, body: result.body },
-                    result.revision,
-                  );
-                  return result;
-                }, "New scene revision saved. Active jobs keep their original settings.")
-              }
+              onClick={saveScene}
             >
               <Save size={15} />
-              Save direction
+              Save scene changes
             </Button>
           </>
         ) : tab === "Settings" ? (
@@ -1948,23 +1908,10 @@ function SceneInspector({
             <Button
               primary
               disabled={!dirty || draft.conflict || busy}
-              onClick={() =>
-                act(async () => {
-                  const result = await request(
-                    "/api/scenes/" + scene.id,
-                    { revision: baseRevision, body },
-                    "PATCH",
-                  );
-                  draft.adopt(
-                    { title: result.title, body: result.body },
-                    result.revision,
-                  );
-                  return result;
-                }, "Settings saved as a new revision.")
-              }
+              onClick={saveScene}
             >
               <Save size={15} />
-              Save settings
+              Save scene changes
             </Button>
             <p className="muted">
               Scene overrides are saved independently from project defaults.
@@ -1984,7 +1931,8 @@ function SceneInspector({
             )}
             {versions.length ? (
               versions.map((a, index) => (
-                <div className="take" key={a.id}>
+                <div className="take" key={a.id} id={"review-take-"+a.id} tabIndex={-1}>
+                  {a.id === approvalAssetId && <Badge>Photo requested for this task</Badge>}
                   <h3>
                     {a.kind === "image" ? "Photo" : "Clip"} version{" "}
                     {versions.length - index}
@@ -2371,7 +2319,7 @@ function ModelsPage({
                 {w.task === "image_to_video" ? <Video /> : <ImageIcon />}
               </div>
               <Badge tone={w.status === "ready" ? "green" : ""}>
-                {w.tested ? "Generation verified" : w.status}
+                {w.tested && w.status === "ready" ? "Generation verified" : w.status}
               </Badge>
               <h3>{w.name}</h3>
               <p>

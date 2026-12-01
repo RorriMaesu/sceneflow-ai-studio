@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { changed, readDraft, writeDraft, draftConflicts } from "./draft-store";
+import { applySavedDraft, changed, readDraft, writeDraft, draftConflicts } from "./draft-store";
+import type { DraftRecord } from "./draft-store";
 
 export function useRecoverableDraft<T>(
   key: string,
@@ -7,10 +8,11 @@ export function useRecoverableDraft<T>(
   revision: number,
   valid: (v: any) => boolean,
   legacy?: () => { value: T; revision: number } | null,
+  protectTab = false,
 ) {
   const [record, setRecord] = useState(() => {
     try {
-      const saved = readDraft<T>(localStorage, key, valid);
+      const saved = (protectTab && readDraft<T>(sessionStorage, key, valid)) || readDraft<T>(localStorage, key, valid);
       if (saved)
         return changed(saved.value, server)
           ? saved
@@ -30,7 +32,19 @@ export function useRecoverableDraft<T>(
   const dirty = changed(record.value, record.baseline);
   const conflict = dirty && draftConflicts(record.revision, revision);
   useEffect(() => {
+    const eventName = "sceneflow-draft-saved." + key;
+    const onSave = (event: Event) => {
+      const { submitted, value, revision: savedRevision } = (event as CustomEvent<{
+        submitted: DraftRecord<T>; value: T; revision: number;
+      }>).detail;
+      setRecord((current) => applySavedDraft(current, submitted, value, savedRevision));
+    };
+    window.addEventListener(eventName, onSave);
+    return () => window.removeEventListener(eventName, onSave);
+  }, [key]);
+  useEffect(() => {
     try {
+      if (protectTab) writeDraft(sessionStorage, key, record);
       writeDraft(localStorage, key, record);
       window.dispatchEvent(new Event("sceneflow-draft-changed"));
       setStorageError("");
@@ -69,6 +83,7 @@ export function useRecoverableDraft<T>(
       revision: base,
     };
     try {
+      if (protectTab) writeDraft(sessionStorage, key, next);
       writeDraft(localStorage, key, next);
       window.dispatchEvent(new Event("sceneflow-draft-changed"));
       setStorageError("");
@@ -79,14 +94,31 @@ export function useRecoverableDraft<T>(
     }
     setRecord(next);
   };
+  const acknowledgeSave = (value: T, savedRevision: number) => {
+    // The user may have edited again, or reopened this scene while the save was pending.
+    try {
+      for (const storage of (protectTab ? [sessionStorage,localStorage] : [localStorage])) {
+        const stored = readDraft<T>(storage, key, valid);
+        if (stored) writeDraft(storage, key, applySavedDraft(stored, record, value, savedRevision));
+      }
+    } catch {
+      setStorageError("This browser could not update its protected draft.");
+    }
+    window.dispatchEvent(new CustomEvent("sceneflow-draft-saved." + key, {
+      detail: { submitted: record, value, revision: savedRevision },
+    }));
+    window.dispatchEvent(new Event("sceneflow-draft-changed"));
+  };
   return {
     value: record.value,
+    baseline: record.baseline,
     setValue,
     revision: record.revision,
     dirty,
     conflict,
     storageError,
     adopt,
+    acknowledgeSave,
     discard: () => adopt(server, revision),
   };
 }

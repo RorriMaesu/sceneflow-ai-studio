@@ -5,7 +5,7 @@ import type {Project,Scene} from './types';
 
 export function BackupPanel({project,act}:{project?:Project;act:any}){
   const backups=useQuery<any[]>({queryKey:['backups'],queryFn:()=>request('/api/backups'),refetchInterval:30000});
-  return <section className="panel settings-panel"><h3>Project backups & portable bundles</h3><p>Bundles contain the selected project’s media and history. Restore creates a separate paused copy with new identifiers.</p>
+  return <section className="panel settings-panel"><h3>Project backups & portable bundles</h3><p>Each bundle restores the selected project's media and editing history as a separate, paused project. Episode plans and shared story memory live in the Studio database.</p>
     <div className="button-row"><button className="button" disabled={!project} onClick={()=>act(async()=>{await request(`/api/projects/${project!.id}/backup`,{});backups.refetch()},'Project bundle saved on the project drive.')}>Back up {project?.title || 'selected project'}</button><label className="upload-label">Restore a project bundle<input type="file" accept=".zip" onChange={e=>{const file=e.target.files?.[0];if(file)act(()=>upload('/api/backups/restore',file),'Restored as a separate paused project. Open it from Overview.')}}/></label></div>
     {backups.data?.map(b=><div className="setting-row" key={b.id}><span>{new Date(b.created*1000).toLocaleString()} · {(b.bytes/1024**2).toFixed(1)} MB</span><button className="button" onClick={()=>act(async()=>{const result=await request(`/api/backups/${b.id}/ticket`,{});const link=document.createElement('a');link.href=useConnection.getState().url+result.url;link.download=b.filename;link.click()},'')}>Download bundle</button></div>)}
   </section>

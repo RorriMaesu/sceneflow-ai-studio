@@ -30,6 +30,17 @@ def test_stale_outline_cannot_overwrite_new_shared_guide(collection):
     with pytest.raises(Conflict):asyncio.run(library.apply(p['id'],'proposal'))
     assert library.get(p['id'])['episodes']==[]
 
+def test_search_catalog_preserves_parentage_with_repeated_titles_and_archived_sequences(collection):
+    db,production=collection
+    result=asyncio.run(library.episode(production['id'],library.Episode(season=2,number=1,title='Pilot')))
+    episode=result['episodes'][0]
+    asyncio.run(library.sequence(production['id'],episode['id'],library.Sequence(title='Night train')))
+    db.execute('UPDATE projects SET archived=1 WHERE id=?',(episode['sequences'][0]['project_id'],))
+    catalog=asyncio.run(library.search_catalog())
+    assert catalog['productions']==[{'id':production['id'],'title':'A whole show'}]
+    assert catalog['episodes']==[{'id':episode['id'],'production_id':production['id'],'season':2,'number':1,'title':'Pilot'}]
+    assert [(s['episode_id'],s['title'],s['position']) for s in catalog['sequences']]==[(episode['id'],'Night train',2)]
+
 def test_sequence_and_cast_scope_are_bound_to_real_membership(collection):
     db,p=collection
     result=asyncio.run(library.episode(p['id'],library.Episode(number=1,title='Pilot')))

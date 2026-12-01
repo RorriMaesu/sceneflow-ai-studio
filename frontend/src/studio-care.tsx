@@ -12,41 +12,20 @@ export function ReadinessCoach({
 }) {
   const connected = !!data;
   const comfy = !!data?.services.comfy.connected;
-  const count = data?.projects.length || 0;
   return (
-    <details className="panel readiness-coach" open={!connected || !comfy}>
-      <summary>
-        {connected && comfy
-          ? "Studio ready · startup guidance"
-          : "Finish connecting your studio"}
-      </summary>
-      <p>
-        {!connected
-          ? "Start the local agent and pair this browser."
-          : !comfy
-            ? "Start ComfyUI, then refresh the workflow library."
-            : !count
-              ? "Your local services are connected. Create a project, choose a visual reference and add your first scene."
-              : "Open a video, then follow its five steps. Review your photos and clips as you go."}
-      </p>
-      <div className="readiness-steps">
-        <span className={connected ? "ready" : ""}>
-          1 · Agent {connected ? "connected" : "needed"}
-        </span>
-        <span className={comfy ? "ready" : ""}>
-          2 · ComfyUI {comfy ? "connected" : "needed"}
-        </span>
-        <span className={count ? "ready" : ""}>
-          3 · {count} saved production{count === 1 ? "" : "s"}
-        </span>
-      </div>
+    <details className="panel readiness-coach">
+      <summary>{connected ? "Generation tools" : "Connection & readiness"}</summary>
+      <p>{connected
+        ? comfy ? "ComfyUI is connected. Check the installed workflows to see which photos and clips this studio can generate."
+          : "Connect ComfyUI to generate photos or video. You can already arrange footage you import."
+        : "Start the local Studio Agent on this PC to check its installed tools."}</p>
       <div className="button-row">
         <button className="button" onClick={onSettings}>
           Connection & readiness
         </button>
-        <button className="button" onClick={onModels}>
+        {connected && <button className="button" onClick={onModels}>
           Check installed workflows
-        </button>
+        </button>}
       </div>
     </details>
   );
@@ -101,7 +80,11 @@ export function useCompletionNotifications(
   const known = useRef<Map<string, string>>(new Map());
   const ready = useRef(false);
   useEffect(() => {
-    if (!jobs.length) return;
+    if (!jobs.length) {
+      known.current.clear();
+      ready.current = false;
+      return;
+    }
     if (!ready.current) {
       known.current = new Map(jobs.map((j) => [j.id, j.status]));
       ready.current = true;
@@ -124,8 +107,8 @@ export function useCompletionNotifications(
         )
           new Notification("SceneFlow", { body: message, tag: job.id });
       }
-      known.current.set(job.id, job.status);
     }
+    known.current = new Map(jobs.map((j) => [j.id, j.status]));
   }, [jobs.map((j) => j.id + ":" + j.status).join("|")]);
 }
 
