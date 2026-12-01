@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -144,8 +144,10 @@ async def new_pair_code(session=Depends(require_session)):
 
 
 @app.get('/api/bootstrap')
-async def bootstrap(session=Depends(require_session)):
-    return {'version': VERSION, 'phase': PHASE, 'projects': db.projects(), 'jobs': db.jobs(), 'assets': db.assets(), 'resources': resources(), 'services': await services(), 'settings': settings}
+async def bootstrap(compact_jobs: bool = False, project_id: str | None = None, session=Depends(require_session)):
+    jobs = db.workspace_jobs(project_id) if compact_jobs else db.jobs()
+    return {'version': VERSION, 'phase': PHASE, 'projects': db.projects(), 'jobs': jobs, 'compact_jobs': compact_jobs,
+            'assets': db.assets(), 'resources': resources(), 'services': await services(), 'settings': settings}
 
 
 @app.get('/api/resources')
@@ -254,6 +256,17 @@ async def jobs(project_id: str | None = None, session=Depends(require_session)):
     return db.jobs(project_id)
 
 
+@app.get('/api/activity')
+async def activity(project_id: str | None = None, include_finished: bool = False, before: str | None = None,
+                   limit: int = Query(30, ge=1, le=100), session=Depends(require_session)):
+    return db.activity_page(project_id, include_finished, before, limit)
+
+
+@app.get('/api/activity/jobs/{identifier}')
+async def activity_detail(identifier: str, session=Depends(require_session)):
+    return db.job_detail(identifier)
+
+
 @app.get('/api/assets')
 async def assets(project_id: str | None = None, session=Depends(require_session)):
     return db.assets(project_id=project_id)
@@ -281,7 +294,7 @@ async def update_settings(values: dict, session=Depends(require_session)):
 
 @app.post('/api/events/ticket')
 async def events_ticket(session=Depends(require_session)):
-    return {'ticket': ticket(session, 'events')}
+    return {'ticket': ticket(session, 'events'), 'cursor': db.one('SELECT COALESCE(MAX(id),0) n FROM events')['n']}
 
 
 @app.websocket('/ws')
@@ -292,20 +305,30 @@ async def websocket(websocket: WebSocket):
     except HTTPException:
         await websocket.close(code=1008)
         return
+    try:
+        cursor = max(0, int(websocket.query_params.get('after', '0')))
+    except ValueError:
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
-    cursor = int(websocket.query_params.get('after', '0'))
+    changes_only = websocket.query_params.get('mode') == 'changes'
     try:
         while True:
             from .store import now
             if not db.one('SELECT hash FROM sessions WHERE hash=? AND expires>?',(authorization['session'],now())):
                 await websocket.close(code=1008)
                 return
-            rows = db.all('SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100', (cursor,))
-            for row in rows:
-                row['data'] = json.loads(row['data'])
-                await websocket.send_json(row)
-                cursor = row['id']
-            await websocket.send_json({'kind': 'heartbeat', 'cursor': cursor})
+            if changes_only:
+                latest = db.one('SELECT COALESCE(MAX(id),0) n FROM events')['n']
+                await websocket.send_json({'kind': 'changed' if latest != cursor else 'heartbeat', 'cursor': latest})
+                cursor = latest
+            else:
+                rows = db.all('SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100', (cursor,))
+                for row in rows:
+                    row['data'] = json.loads(row['data'])
+                    await websocket.send_json(row)
+                    cursor = row['id']
+                await websocket.send_json({'kind': 'heartbeat', 'cursor': cursor})
             await asyncio.sleep(2)
     except (WebSocketDisconnect, RuntimeError):
         return
