@@ -107,11 +107,13 @@ async def correct(identifier:str,body:Correction,session=Depends(require_session
 
 @router.get('/projects/{identifier}/exports')
 async def project_exports(identifier:str,page:int=1,session=Depends(require_session)):
+    from .exports import embedded_caption_revision
     db.project(identifier)
     if not 1<=page<=100000:raise ValueError('Choose a valid export history page.')
     rows=db.all("SELECT * FROM assets WHERE project_id=? AND kind='export' ORDER BY created DESC,id DESC LIMIT 21 OFFSET ?",(identifier,(page-1)*20))
     for row in rows:row['metadata']=json.loads(row['metadata']);row.pop('path',None)
-    return {'items':rows[:20],'page':page,'has_more':len(rows)>20,'total':db.one("SELECT COUNT(*) n FROM assets WHERE project_id=? AND kind='export'",(identifier,))['n']}
+    return {'items':rows[:20],'page':page,'has_more':len(rows)>20,'caption_revision':embedded_caption_revision(db,identifier),
+            'total':db.one("SELECT COUNT(*) n FROM assets WHERE project_id=? AND kind='export'",(identifier,))['n']}
 
 
 @router.get('/assets/{identifier}/review-frames')

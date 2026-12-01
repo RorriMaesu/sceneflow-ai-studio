@@ -23,9 +23,6 @@ def rebuild_timeline(project_id,partial=False):
             raise ValueError('A selected take no longer belongs to its scene.')
         metadata=json.loads(asset['metadata'])
         clips.append({'id':uid(),'scene_id':scene['id'],'asset_id':asset['id'],'trim_in':0,'trim_out':metadata['duration'],'speed':1,'volume':1,'mute':False,'transition':'inherit'})
-        if not metadata.get('audio_streams') and asset['job_id']:
-            audio=db.one("SELECT id FROM assets WHERE job_id=? AND scene_id=? AND kind='audio' ORDER BY created LIMIT 1",(asset['job_id'],scene['id']))
-            if audio:clips[-1]['audio_asset_id']=audio['id']
     timeline=project['timeline']
     return save_timeline(project_id,timeline['revision'],clips,timeline.get('audio',[]),{**timeline['settings'],'partial':len(clips)<sum(not s['body'].get('disabled') for s in project['scenes'])},automatic=True)
 
@@ -48,6 +45,11 @@ def save_timeline(project_id,revision,clips,audio,settings,automatic=False):
             raise ValueError('Invalid clip transition or volume.')
         if clip.get('audio_asset_id') and not db.one("SELECT id FROM assets WHERE id=? AND project_id=? AND scene_id=? AND kind='audio' AND job_id=?",(clip['audio_asset_id'],project_id,clip['scene_id'],asset['job_id'])):
             raise ValueError('A generated audio sidecar must share the clip’s exact scene and job.')
+        if asset['kind']=='video' and asset['job_id'] and not metadata.get('audio_streams') and not clip.get('audio_asset_id'):
+            sidecar=db.one("SELECT id FROM assets WHERE project_id=? AND scene_id=? AND job_id=? AND kind='audio' ORDER BY created,id LIMIT 1",
+                           (project_id,clip['scene_id'],asset['job_id']))
+            if sidecar:
+                clip['audio_asset_id']=sidecar['id']
     if len(audio)>200:
         raise ValueError('Use at most 200 audio tracks per sequence. Split longer scripts into more sequences.')
     for track in audio:
@@ -85,10 +87,20 @@ def save_timeline(project_id,revision,clips,audio,settings,automatic=False):
     return {**body,'revision':revision+1}
 
 
-def queue_export(project_id,automatic=False,preview=False):
+def embedded_caption_revision(store,project_id):
+    if not store.one("SELECT name FROM sqlite_master WHERE type='table' AND name='project_captions'"):
+        return 0
+    row=store.one("""SELECT revision FROM project_captions
+                     WHERE project_id=? AND json_extract(source,'$.include_mp4')=1 AND json_array_length(body)>0""",(project_id,))
+    return row['revision'] if row else 0
+
+
+def queue_export(project_id,automatic=False,preview=False,expected_revision=None):
     from .production import pause,queue_snapshot
     project=db.project(project_id)
     timeline=copy.deepcopy(project['timeline'])
+    if expected_revision is not None and timeline['revision']!=expected_revision:
+        raise Conflict('The saved edit changed. Check its current scenes before exporting.')
     if not timeline or not timeline['clips']:
         raise ValueError('Build and save a timeline before exporting.')
     frozen={'project_id':project_id,'scene_id':None,'title':project['title'],'timeline':timeline,'timeline_revision':timeline['revision']}

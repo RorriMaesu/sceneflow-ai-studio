@@ -217,9 +217,9 @@ async def timeline(identifier:str,values:dict,session=Depends(require_session)):
 
 
 @router.post('/projects/{identifier}/export')
-async def export(identifier:str,session=Depends(require_session)):
-    job=queue_export(identifier)
-    return {'job_id':job['id']}
+async def export(identifier:str,values:dict|None=None,session=Depends(require_session)):
+    job=queue_export(identifier,expected_revision=(values or {}).get('revision'))
+    return {'job_id':job['id'],'status':job['status']}
 
 
 @router.post('/projects/{identifier}/preview')

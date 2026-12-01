@@ -5,13 +5,13 @@ from pydantic import BaseModel,ConfigDict,Field
 from .store import db,now,uid
 from .security import require_session
 from . import productions,music_planning
+from .exports import embedded_caption_revision
 
 router=APIRouter(prefix='/api/productions')
 
 
 def current_export(project):
-    subs=music_planning.captions(project['id'],db)
-    expected=subs['revision'] if subs['source'].get('include_mp4') and subs['items'] else 0
+    expected=embedded_caption_revision(db,project['id'])
     for asset in db.all("SELECT * FROM assets WHERE project_id=? AND kind='export' ORDER BY created DESC",(project['id'],)):
         meta=json.loads(asset['metadata'])
         if not meta.get('partial') and not meta.get('is_editing_preview') and meta.get('timeline_revision')==project['timeline']['revision'] and meta.get('caption_revision',0)==expected:
