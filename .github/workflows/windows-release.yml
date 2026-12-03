@@ -2,12 +2,12 @@ name: Publish the Windows installer
 on:
   push:
     branches: [main]
-    paths: ['backend/studio/config.py']
+    paths: ['backend/studio/config.py', '.github/workflows/windows-release.yml']
   workflow_dispatch:
 
 concurrency:
   group: windows-release
-  cancel-in-progress: false
+  cancel-in-progress: true
 permissions:
   contents: read
 
@@ -77,13 +77,16 @@ jobs:
           python scripts/windows_release.py build --stage "$stage/payloads" --output $installer
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $installed = "$stage/installed"
-          $p = Start-Process -FilePath $installer -ArgumentList @('--headless','--approved','--offline','--no-shortcut','--no-browser','--port','8795','--install-dir',"`"$installed`"") -Wait -PassThru
+          # Studio keeps serving after the launcher exits. Wait for the launcher PID.
+          $p = Start-Process -FilePath $installer -ArgumentList @('--headless','--approved','--offline','--no-shortcut','--no-browser','--port','8795','--install-dir',"`"$installed`"") -WindowStyle Hidden -PassThru
+          if (!$p.WaitForExit(300000)) { throw 'Offline installation exceeded five minutes' }
           if ($p.ExitCode) { throw "Offline installer exited with $($p.ExitCode)" }
           try {
             $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8795/api/health'
             if ($health.version -ne $env:RELEASE_VERSION) { throw 'Installed version mismatch' }
           } finally {
-            $p = Start-Process -FilePath "$installed/SceneFlowSetup.exe" -ArgumentList @('--headless','--stop','--offline','--no-browser','--no-shortcut') -Wait -PassThru
+            $p = Start-Process -FilePath "$installed/SceneFlowSetup.exe" -ArgumentList @('--headless','--stop','--offline','--no-browser','--no-shortcut') -WindowStyle Hidden -PassThru
+            if (!$p.WaitForExit(60000)) { throw 'Stopping the installed Studio exceeded one minute' }
             if ($p.ExitCode) { throw 'Could not close the release smoke test' }
           }
       - name: Publish the verified files
