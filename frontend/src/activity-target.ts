@@ -24,7 +24,12 @@ export function activityTarget(job: Job, projects: Project[]): ActivityTarget {
     return { page: "Storyboard", label: "Review scene direction", sceneId };
   if (kind === "video" && status === "awaiting_review" && snapshot.source_asset_id)
     return { page: "Image Studio", label: "Review starting photo", sceneId, assetId: snapshot.source_asset_id };
-  if (kind === "qa") return { page: "Storyboard", label: "Review take", sceneId, assetId: snapshot.asset_id };
+  if (kind === "qa") {
+    const owner = projects.find((p) => p.id === job.project_id);
+    const asset = owner?.scenes.flatMap((s) => s.assets).find((a) => a.id === snapshot.asset_id);
+    const page = asset?.kind === "video" ? "Video Studio" : asset?.kind === "image" ? "Image Studio" : "Storyboard";
+    return { page, label: "Review take", sceneId, assetId: snapshot.asset_id };
+  }
   if (kind === "image" || kind === "video")
     return { page: kind === "image" ? "Image Studio" : "Video Studio", label: kind === "image" ? "Open scene photos" : "Open scene clips", sceneId, jobId: job.id };
   if (kind === "director" || kind === "plan") return { page: "AI Director", label: "Open Director", sceneId };

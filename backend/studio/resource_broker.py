@@ -86,7 +86,7 @@ def alive(pid, created):
         return False
 
 
-def required(job):
+def required(job, model_size=None):
     """Conservative admission floors; new providers also require a qualified profile."""
     snapshot = json.loads(job['snapshot']) if isinstance(job['snapshot'], str) else job['snapshot']
     kind = job['kind']
@@ -96,7 +96,14 @@ def required(job):
     if kind == 'image':
         return {'gpu_free': 10 * GIB, 'ram_free': 6 * GIB, 'basis': 'Existing offloaded still workflow.'}
     if kind in {'plan', 'director', 'qa', 'outline', 'script'}:
-        return {'gpu_free': 9 * GIB, 'ram_free': 3 * GIB, 'basis': 'Bounded local planning/review. Provider checks the selected model separately.'}
+        size = model_size or snapshot.get('model_size')
+        if isinstance(size, (int, float)) and size > 0:
+            gpu_free = max(2 * GIB, int(size) + 512 * 1024 ** 2)
+            basis = 'Bounded local planning/review sized from the selected Ollama model.'
+        else:
+            gpu_free = 4 * GIB
+            basis = 'Bounded local planning/review fallback; provider checks the selected model separately.'
+        return {'gpu_free': gpu_free, 'ram_free': 3 * GIB, 'basis': basis}
     profile = snapshot.get('resource_profile')
     if not isinstance(profile, dict) or set(profile) - {'gpu_free', 'ram_free', 'basis'}:
         raise ValueError('This creation tool needs a measured setup profile before it can use the graphics card.')
@@ -126,6 +133,7 @@ class ResourceBroker:
         self.job_id = None
         self.monitor = None
         self.measurement = None
+        self._model_sizes = {}
 
     async def prepare_backend(self, job):
         """Only release cached Studio-owned Comfy weights after checking it is idle."""
@@ -161,6 +169,15 @@ class ResourceBroker:
                 response = await client.get(settings['ollama_url'] + '/api/ps')
                 if response.status_code == 200 and response.json().get('models'):
                     return 'Waiting for an existing story-helper session to finish or unload. Other sessions are preserved.'
+                if job['kind'] in {'plan', 'director', 'qa', 'outline', 'script'}:
+                    snapshot = json.loads(job['snapshot']) if isinstance(job['snapshot'], str) else job['snapshot']
+                    model = snapshot.get('model')
+                    if model and not snapshot.get('model_size'):
+                        tags = await client.get(settings['ollama_url'] + '/api/tags')
+                        if tags.status_code == 200:
+                            found = next((m for m in tags.json().get('models', []) if m.get('name') == model), None)
+                            if found and isinstance(found.get('size'), (int, float)):
+                                self._model_sizes[job['id']] = int(found['size'])
             except (httpx.HTTPError, ValueError):
                 if job['kind'] in {'plan', 'director', 'qa', 'outline', 'script'}:
                     return 'The local story helper is unavailable. Start it and this task can continue.'
@@ -190,10 +207,11 @@ class ResourceBroker:
                 con.execute('INSERT OR REPLACE INTO resource_reservations VALUES(?,?,?,?,?,?,?)', ('gpu:0', job['id'], process.pid, process.create_time(), now(), now(), '{}'))
             if not recovering:
                 reason = await self.prepare_backend(job)
+                model_size = self._model_sizes.pop(job['id'], None)
                 if reason:
                     self.drop(job['id'])
                     return reason
-                profile = required(job)
+                profile = required(job, model_size=model_size)
                 reason = admission(profile, resources())
                 if reason:
                     self.drop(job['id'])

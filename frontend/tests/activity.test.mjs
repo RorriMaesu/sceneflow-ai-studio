@@ -14,3 +14,10 @@ test("assembly history without a production id still opens its production", () =
   const task = { ...motion, kind: "master_export", snapshot: { master_sequences: [{project_id: "sequence"}] } };
   assert.equal(activityTarget(task, [{id: "sequence", production_id: "film"}]).productionId, "film");
 });
+test("qa tasks jump straight to Image Studio or Video Studio for the reviewed asset", () => {
+  const projects = [{ id: "p", scenes: [{ id: "s", assets: [{ id: "img1", kind: "image" }, { id: "vid1", kind: "video" }] }] }];
+  const qaImg = { id: "q1", project_id: "p", scene_id: "s", kind: "qa", status: "completed", snapshot: { asset_id: "img1" } };
+  const qaVid = { id: "q2", project_id: "p", scene_id: "s", kind: "qa", status: "completed", snapshot: { asset_id: "vid1" } };
+  assert.deepEqual([activityTarget(qaImg, projects).page, activityTarget(qaImg, projects).assetId], ["Image Studio", "img1"]);
+  assert.deepEqual([activityTarget(qaVid, projects).page, activityTarget(qaVid, projects).assetId], ["Video Studio", "vid1"]);
+});

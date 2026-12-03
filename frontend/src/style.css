@@ -2619,6 +2619,30 @@ select {
 .expert-actions p {
   width: 100%;
 }
+.autopilot-readiness {
+  flex-basis: 100%;
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #493f37;
+  background: #201c1a;
+}
+.autopilot-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.autopilot-check > div {
+  flex: 1;
+  min-width: 200px;
+}
+.autopilot-check.blocked > svg { color: #f4bd89; margin-top: 3px; }
+.autopilot-check.warning > svg { color: #e8cf86; margin-top: 3px; }
+.autopilot-readiness > .button {
+  justify-self: start;
+}
 .project-advanced {
   margin: 14px 0 22px;
 }

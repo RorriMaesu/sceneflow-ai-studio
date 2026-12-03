@@ -47,3 +47,40 @@ test('replacing a take drops old sidecars and uses the earliest audio output of 
 test('an empty project can start manually without a story model',()=>{
   assert.equal(nextStep({...project,scenes:[]},[],false).label,'Add your first scene');
 });
+
+test('autopilot nextStep starts directly, surfaces QA or failures, and recognizes finished MP4 export',()=>{
+  const autoProject={...project,mode:'automatic',brief:'A train arrives at midnight.'};
+  const emptyStart=nextStep({...autoProject,scenes:[]},[],true);
+  assert.equal(emptyStart.actionKind,'start_autopilot');
+  assert.equal(emptyStart.label,'Start Autopilot');
+
+  const sceneStart=nextStep(autoProject,[],true);
+  assert.equal(sceneStart.actionKind,'start_autopilot');
+
+  const running=nextStep(autoProject,[{project_id:'p',kind:'plan',status:'running'}],true);
+  assert.equal(running.page,'Generation Queue');
+  assert.equal(running.label,'Autopilot is running');
+
+  const failed=nextStep(autoProject,[{project_id:'p',scene_id:'one',kind:'image',status:'failed',created:10}],true);
+  assert.equal(failed.page,'Generation Queue');
+  assert.equal(failed.label,'Review stopped task');
+
+  const qaFlagged={
+    ...autoProject,
+    scenes:[{
+      ...scene('one'),
+      assets:[{id:'still-1',kind:'image',approved:0,metadata:{scene_revision_id:'r',qa_needs_review:true,qa_review_reason:'Subject mismatch'}}],
+    }],
+  };
+  const review=nextStep(qaFlagged,[],true);
+  assert.deepEqual([review.page,review.sceneId,review.assetId],['Image Studio','one','still-1']);
+
+  const doneScene={...scene('one'),selected_video_id:'vid-1',video_current:true,assets:[{id:'vid-1',kind:'video',approved:1,metadata:{}}]};
+  const exported=nextStep(
+    {...autoProject,scenes:[doneScene],timeline:{revision:2,clips:[{id:'c1'}]}},
+    [{project_id:'p',kind:'export',status:'completed',snapshot:{timeline_revision:2}}],
+    true,
+  );
+  assert.equal(exported.page,'Exports');
+  assert.equal(exported.label,'Download finished video');
+});

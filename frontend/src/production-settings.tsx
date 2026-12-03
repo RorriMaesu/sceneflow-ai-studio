@@ -43,6 +43,51 @@ export function ProductionSettings({
   const set = (key: string, value: any) => {
     setValues((v) => ({ ...v, [key]: value }));
   };
+  const builtinLimits: Record<string, { name: string; multiple: number; max_width: number; max_height: number }> = {
+    "qwen-image-21": { name: "Qwen Image 2.1 · INT8", multiple: 32, max_width: 2048, max_height: 2048 },
+    "qwen-image-21-reference": { name: "Qwen Image 2.1 · References & correction", multiple: 32, max_width: 2048, max_height: 2048 },
+    "wan22-i2v": { name: "Wan 2.2 · I2V A14B FP8", multiple: 16, max_width: 832, max_height: 480 },
+    "wan22-first-last": { name: "Wan 2.2 · First & last frame", multiple: 16, max_width: 832, max_height: 480 },
+  };
+  const constraintFor = (workflowId: string | undefined) => {
+    if (!workflowId) return null;
+    const found = workflows.find((w) => w.id === workflowId);
+    if (found?.constraints) {
+      return {
+        name: found.name,
+        multiple: Number(found.constraints.multiple || 16),
+        max_width: Number(found.constraints.max_width || 2048),
+        max_height: Number(found.constraints.max_height || 2048),
+      };
+    }
+    return builtinLimits[workflowId] || null;
+  };
+  const widthVal = Number(values.width || 640);
+  const heightVal = Number(values.height || 352);
+  const imageLimits = constraintFor(values.image_workflow);
+  const videoLimits = constraintFor(values.video_workflow);
+  let resolutionError = "";
+  let resolutionWarning = "";
+  if (imageLimits) {
+    if (widthVal % imageLimits.multiple || heightVal % imageLimits.multiple) {
+      resolutionError = `Resolution ${widthVal}×${heightVal} must be divisible by ${imageLimits.multiple} for ${imageLimits.name}.`;
+    } else if (widthVal > imageLimits.max_width || heightVal > imageLimits.max_height) {
+      resolutionError = `Resolution ${widthVal}×${heightVal} exceeds ${imageLimits.name}'s maximum ${imageLimits.max_width}×${imageLimits.max_height}.`;
+    }
+  }
+  if (!resolutionError && videoLimits) {
+    const videoMsg =
+      widthVal % videoLimits.multiple || heightVal % videoLimits.multiple
+        ? `Resolution ${widthVal}×${heightVal} must be divisible by ${videoLimits.multiple} for ${videoLimits.name}.`
+        : widthVal > videoLimits.max_width || heightVal > videoLimits.max_height
+          ? `Resolution ${widthVal}×${heightVal} exceeds ${videoLimits.name}'s maximum ${videoLimits.max_width}×${videoLimits.max_height}.`
+          : "";
+    if (videoMsg) {
+      if (project.mode === "manual") resolutionWarning = videoMsg + " Stills-only generation still works in Manual mode.";
+      else resolutionError = videoMsg;
+    }
+  }
+  const isAutopilot = project.mode === "automatic";
   return (
     <details className="panel production-settings" onToggle={e => setExpanded(e.currentTarget.open)}>
       <summary>
@@ -298,9 +343,9 @@ export function ProductionSettings({
         </div>
       </div>
       <p className="muted">
-        Hybrid pauses at the checked reviews. Automatic uses technically valid
-        takes; Manual launches only work you request. An active render keeps its
-        saved inputs.
+        Assisted pauses at the checked reviews. Autopilot uses technically valid
+        takes (and AI Quality Control if enabled); Manual launches only work you
+        request. An active render keeps its saved inputs.
       </p>
       <p className="muted">
         The budget includes loading, waiting and review time. It is checked
@@ -308,20 +353,28 @@ export function ProductionSettings({
         fresh budget window. Draft settings trade detail for speed; larger
         presets require local measurement.
       </p>
-      <div className="button-row">
-        {["storyboard", "prompts", "image", "video", "timeline"].map((g) => (
-          <label key={g}>
-            <input
-              type="checkbox"
-              checked={!!values.gates?.[g]}
-              onChange={(e) =>
-                set("gates", { ...values.gates, [g]: e.target.checked })
-              }
-            />{" "}
-            Review {g}
-          </label>
-        ))}
-      </div>
+      {isAutopilot ? (
+        <p className="muted">
+          Manual review gates are inactive in Autopilot mode. Autopilot continues
+          automatically without manual review pauses unless AI Quality Control
+          flags a result.
+        </p>
+      ) : (
+        <div className="button-row">
+          {["storyboard", "prompts", "image", "video", "timeline"].map((g) => (
+            <label key={g}>
+              <input
+                type="checkbox"
+                checked={!!values.gates?.[g]}
+                onChange={(e) =>
+                  set("gates", { ...values.gates, [g]: e.target.checked })
+                }
+              />{" "}
+              Review {g}
+            </label>
+          ))}
+        </div>
+      )}
       <div className="button-row">
         <label>
           <input
@@ -332,6 +385,8 @@ export function ProductionSettings({
           Export automatically when reviews are clear
         </label>
       </div>
+      {resolutionError && <p role="alert">{resolutionError}</p>}
+      {resolutionWarning && <p role="status">{resolutionWarning}</p>}
       {dirty && project.revision > base && (
         <p role="alert">
           The project changed elsewhere. Reload these controls before replacing
@@ -341,7 +396,7 @@ export function ProductionSettings({
       <div className="button-row">
         <button
           className="button primary"
-          disabled={!dirty || draft.conflict}
+          disabled={!dirty || draft.conflict || !!resolutionError}
           onClick={() =>
             act(async () => {
               const p = await request(
@@ -355,17 +410,19 @@ export function ProductionSettings({
         >
           Save production settings
         </button>
-        <button
-          className="button"
-          onClick={() =>
-            act(
-              () => request(`/api/projects/${project.id}/approve-planning`, {}),
-              "Current storyboard and prompts approved.",
-            )
-          }
-        >
-          Approve current storyboard & prompts
-        </button>
+        {!isAutopilot && (
+          <button
+            className="button"
+            onClick={() =>
+              act(
+                () => request(`/api/projects/${project.id}/approve-planning`, {}),
+                "Current storyboard and prompts approved.",
+              )
+            }
+          >
+            Approve current storyboard & prompts
+          </button>
+        )}
       </div>
     </details>
   );

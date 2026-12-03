@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { ArrowRight, Clapperboard, Sparkles } from "lucide-react";
-import { useQuery } from "@tanstack/react-query";
+import { ArrowRight, CircleAlert, Clapperboard, RefreshCw, Sparkles } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
 import { request } from "./api";
 import { STEPS, nextStep, neededScenes } from "./flow";
@@ -50,6 +50,7 @@ export function NextStep({
   busy,
   canPlan,
   addScene,
+  openScene,
 }: {
   project: Project;
   jobs: Job[];
@@ -57,16 +58,19 @@ export function NextStep({
   go: (p: string) => void;
   act: any;
   busy: boolean;
-  canPlan:boolean;
-  addScene:()=>void;
+  canPlan: boolean;
+  addScene: () => void;
+  openScene?: (sceneId: string, targetPage: string, assetId?: string) => void;
 }) {
+  const cache = useQueryClient();
+  const isAutopilot = project.mode === "automatic";
   const proposals = useQuery<any>({
     queryKey: ["director", project.id],
     queryFn: () => request(`/api/projects/${project.id}/director`),
-    enabled: !project.scenes.length,
+    enabled: !project.scenes.length && !isAutopilot,
     refetchInterval: 5000,
   });
-  const pendingProposal = proposals.data?.proposals?.some(
+  const pendingProposal = !isAutopilot && proposals.data?.proposals?.some(
     (p: any) => p.status === "pending" && p.base_revision === project.revision,
   );
   const next = pendingProposal
@@ -90,7 +94,19 @@ export function NextStep({
       j.project_id === project.id &&
       ["queued", "running", "submitted", "reconciling"].includes(j.status),
   );
-  const showCreate = !!kind && needed.length > 0 && !waiting;
+  const readiness = useQuery<{
+    ready: boolean;
+    checks: { id: string; label: string; state: "ready" | "blocked" | "warning"; detail: string; action?: string }[];
+    blockers: { id: string; label: string; state: string; detail: string; action?: string }[];
+    warnings: { id: string; label: string; state: string; detail: string; action?: string }[];
+  }>({
+    queryKey: ["autopilot-readiness", project.id, project.revision, project.scenes.length],
+    queryFn: () => request(`/api/projects/${project.id}/autopilot-readiness`),
+    enabled: isAutopilot && !waiting && next.actionKind === "start_autopilot",
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const showCreate = !isAutopilot && !!kind && needed.length > 0 && !waiting;
   const assetName = kind === "image"
     ? (needed.length === 1 ? "photo" : "photos")
     : (needed.length === 1 ? "clip" : "clips");
@@ -103,6 +119,34 @@ export function NextStep({
         }),
       `Requested ${needed.length} ${kind === "image" ? "starting photos" : "clips"}. Follow progress in Activity.`,
     );
+  const startAutopilot = () =>
+    act(async () => {
+      const res = await request(`/api/projects/${project.id}/autopilot/start`, {});
+      await cache.invalidateQueries({ queryKey: ["performance", project.id] });
+      await cache.invalidateQueries({ queryKey: ["autopilot-readiness", project.id] });
+      return res;
+    }, "Autopilot started. Follow progress in Activity.");
+  const runAll = () =>
+    isAutopilot
+      ? startAutopilot()
+      : act(
+          () =>
+            request(`/api/projects/${project.id}/produce`, {
+              scope: "all",
+            }),
+          "Production requested. Follow progress in Activity.",
+        );
+  const readinessBlocked =
+    isAutopilot &&
+    next.actionKind === "start_autopilot" &&
+    readiness.data?.ready === false;
+  const actionTargetPage: Record<string, string> = {
+    setup: "Setup",
+    models: "Model Library",
+    settings: "Storyboard",
+    director: "AI Director",
+    storyboard: "Storyboard",
+  };
   return (
     <section className="next-step">
       <div>
@@ -125,11 +169,28 @@ export function NextStep({
         >
           Create {needed.length} {assetName}
         </button>
+      ) : isAutopilot && next.actionKind === "start_autopilot" ? (
+        <button
+          className="button primary"
+          disabled={busy || readinessBlocked}
+          onClick={startAutopilot}
+        >
+          {next.label}
+        </button>
       ) : (
-        (next.page !== page || page === "Storyboard") && (
+        (next.page !== page || page === "Storyboard" || !!next.sceneId) && (
           <button
             className="button primary"
-            disabled={busy} onClick={() => next.label==="Add your first scene" ? addScene() : go(next.page === page ? "AI Director" : next.page)}
+            disabled={busy}
+            onClick={() => {
+              if (next.actionKind === "add_scene" || next.label === "Add your first scene") {
+                addScene();
+              } else if (next.sceneId && openScene) {
+                openScene(next.sceneId, next.page, next.assetId);
+              } else {
+                go(next.page === page ? "AI Director" : next.page);
+              }
+            }}
           >
             {next.label}
           </button>
@@ -142,27 +203,64 @@ export function NextStep({
       >
         More actions
       </button>
+      {isAutopilot && next.actionKind === "start_autopilot" && (readiness.data?.blockers?.length || readiness.data?.warnings?.length || readiness.isError) ? (
+        <div className="autopilot-readiness" role={readinessBlocked || readiness.isError ? "alert" : "status"}>
+          {readiness.isError && (
+            <p><CircleAlert size={15} aria-hidden="true" /> Could not verify Autopilot readiness: {(readiness.error as Error).message}</p>
+          )}
+          {readiness.data?.blockers.map((item) => (
+            <div key={item.id} className="autopilot-check blocked">
+              <CircleAlert size={15} aria-hidden="true" />
+              <div>
+                <strong>{item.label}</strong>
+                <p>{item.detail}</p>
+              </div>
+              {item.action && actionTargetPage[item.action] && actionTargetPage[item.action] !== page && (
+                <button type="button" className="button" onClick={() => go(actionTargetPage[item.action!])}>
+                  Open {PAGE_NAMES_SHORT[actionTargetPage[item.action]] || actionTargetPage[item.action]}
+                </button>
+              )}
+            </div>
+          ))}
+          {readiness.data?.warnings.map((item) => (
+            <div key={item.id} className="autopilot-check warning">
+              <CircleAlert size={15} aria-hidden="true" />
+              <div>
+                <strong>{item.label}</strong>
+                <p>{item.detail}</p>
+              </div>
+            </div>
+          ))}
+          <button
+            type="button"
+            className="button"
+            disabled={readiness.isFetching}
+            onClick={() => void readiness.refetch()}
+          >
+            <RefreshCw size={14} /> {readiness.isFetching ? "Checking…" : "Check readiness again"}
+          </button>
+        </div>
+      ) : null}
       {more && (
         <div className="expert-actions">
           <p>
             Project-wide production uses this video's saved settings and mode.
-            It may resume automatic work. Review your scenes first.
+            {isAutopilot
+              ? " Autopilot runs planning, stills, QA (if enabled), clips, timeline, and MP4 export."
+              : " It may resume automatic work. Review your scenes first."}
           </p>
           <button
             className="button"
-            disabled={busy || !project.scenes.length}
-            onClick={() =>
-              act(
-                () =>
-                  request(`/api/projects/${project.id}/produce`, {
-                    scope: "all",
-                  }),
-                "Production requested. Follow progress in Activity.",
-              )
-            }
+            disabled={busy || (!isAutopilot && !project.scenes.length)}
+            onClick={runAll}
           >
-            Continue all unfinished scenes
+            {isAutopilot ? "Start / continue Autopilot" : "Continue all unfinished scenes"}
           </button>
+          {isAutopilot && !!kind && needed.length > 0 && !waiting && (
+            <button className="button" disabled={busy} onClick={create}>
+              Create {needed.length} {assetName} (this stage only)
+            </button>
+          )}
           <button className="button" onClick={() => go("AI Director")}>
             Ask the Director
           </button>
@@ -174,6 +272,12 @@ export function NextStep({
     </section>
   );
 }
+const PAGE_NAMES_SHORT: Record<string, string> = {
+  Setup: "Setup & downloads",
+  "Model Library": "Model library",
+  "AI Director": "AI Director",
+  Storyboard: "Story",
+};
 export function StoryGuide({
   project,
   go,

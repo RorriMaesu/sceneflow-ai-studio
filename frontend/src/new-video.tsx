@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowRight, ChevronDown, Settings2, X } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { ArrowRight, CheckCircle2, ChevronDown, CircleAlert, Settings2, Sparkles, SlidersHorizontal, WandSparkles, X } from "lucide-react";
+import { request } from "./api";
 import { useRecoverableDraft } from "./recoverable-draft";
 import type { Mode } from "./types";
 import "./project-entry.css";
@@ -21,9 +23,15 @@ type Model = { name: string; remote_host?: string; remote_model?: string };
 const formats: Record<string, string> = { landscape: "Wide", portrait: "Vertical", square: "Square" };
 const modes: Record<Mode, string> = { hybrid: "Assisted", automatic: "Autopilot", manual: "Manual" };
 const modeHints: Record<Mode, string> = {
-  hybrid: "Studio pauses at your review points.",
-  automatic: "Once you start production, Studio continues through the stages.",
+  hybrid: "Studio pauses at your review points before moving between stages.",
+  automatic: "Studio plans scenes (if enabled) and continues through stills, video, timeline, and MP4 export automatically.",
   manual: "You start each task yourself.",
+};
+
+const shapeDimensions: Record<string, { width: number; height: number }> = {
+  portrait: { width: 256, height: 448 },
+  square: { width: 384, height: 384 },
+  landscape: { width: 640, height: 352 },
 };
 
 export function NewVideoWizard({ close, create, busy, models, problem }: {
@@ -44,6 +52,27 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
   const short = !form.purpose || form.purpose === "short";
   const model = localModels.find(m => m.name === form.model)?.name || localModels[0]?.name || "";
   const planning = short && form.plan && !!model;
+  const isAutopilot = short && form.mode === "automatic";
+  const dims = shapeDimensions[form.shape] || shapeDimensions.landscape;
+  const readiness = useQuery<{
+    ready: boolean;
+    blockers: { id: string; label: string; detail: string }[];
+    warnings: { id: string; label: string; detail: string }[];
+  }>({
+    queryKey: ["studio-autopilot-readiness", planning, model, dims.width, dims.height],
+    queryFn: () => {
+      const params = new URLSearchParams({
+        require_llm: String(planning),
+        width: String(dims.width),
+        height: String(dims.height),
+      });
+      if (model) params.set("model", model);
+      return request("/api/autopilot/readiness?" + params.toString());
+    },
+    enabled: isAutopilot,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
   const briefLimit = short ? 29000 : 12000;
   const [reference, setReference] = useState<File>();
   const fileField = useRef<HTMLInputElement>(null);
@@ -131,8 +160,27 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
               placeholder="A train arrives at an empty platform just before midnight." />
           </label>
           {short ? <>
+            <div className="entry-modes">
+              <span className="entry-mode-label">Production workflow</span>
+              <div className="entry-mode-group" role="radiogroup" aria-label="Production workflow" aria-describedby="entry-mode-hint">
+                {(["hybrid", "automatic", "manual"] as const).map((modeId) => (
+                  <button
+                    key={modeId}
+                    type="button"
+                    role="radio"
+                    aria-checked={form.mode === modeId}
+                    className={"entry-mode-choice" + (form.mode === modeId ? " selected" : "")}
+                    onClick={() => change("mode", modeId)}
+                  >
+                    {modeId === "automatic" ? <Sparkles size={15} aria-hidden="true" /> : modeId === "hybrid" ? <WandSparkles size={15} aria-hidden="true" /> : <SlidersHorizontal size={15} aria-hidden="true" />}
+                    <strong>{modes[modeId]}</strong>
+                  </button>
+                ))}
+              </div>
+              <small id="entry-mode-hint">{modeHints[form.mode]}</small>
+            </div>
             <details className="entry-options">
-              <summary><Settings2 size={17} aria-hidden="true" /><span>Format and workflow<small>{formats[form.shape]} · {form.length} seconds · {modes[form.mode]}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
+              <summary><Settings2 size={17} aria-hidden="true" /><span>Format and options<small>{formats[form.shape]} · {form.length} seconds{model ? ` · ${model}` : ""}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
               <div className="entry-fields">
                 <label>Planning length
                   <select value={form.length} onChange={e => change("length", Number(e.target.value))}>
@@ -143,14 +191,6 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
                   <select value={form.shape} onChange={e => change("shape", e.target.value)}>
                     {Object.entries(formats).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
                   </select>
-                </label>
-                <label className="entry-wide">How should production run?
-                  <select aria-describedby="entry-mode-hint" value={form.mode} onChange={e => change("mode", e.target.value as Mode)}>
-                    <option value="hybrid">Assisted</option>
-                    <option value="automatic">Autopilot</option>
-                    <option value="manual">Manual</option>
-                  </select>
-                  <small id="entry-mode-hint">{modeHints[form.mode]}</small>
                 </label>
                 <label className="entry-wide">Reference picture <small>(optional)</small>
                   <input ref={fileField} type="file" accept="image/png,image/jpeg,image/webp" onChange={e => setReference(e.target.files?.[0])} />
@@ -165,13 +205,44 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
             </details>
             {model ? <label className="check-label entry-plan">
               <input type="checkbox" checked={planning} onChange={e => change("plan", e.target.checked)} />
-              <span>Plan scenes with the Director<small>You review the proposed scenes before creating footage.</small></span>
-            </label> : <p className="entry-note">You can add scenes by hand. Connect a local story model to have the Director draft them.</p>}
+              <span>
+                Plan scenes with the Director
+                <small>
+                  {isAutopilot
+                    ? "Autopilot applies the plan and runs stills, video, timeline, and MP4 export automatically."
+                    : "You review the proposed scenes before creating footage."}
+                </small>
+              </span>
+            </label> : <p className="entry-note">
+              {isAutopilot
+                ? "No local Ollama story model is connected. You can still create this Autopilot project, add scenes on the Storyboard, and click Start Autopilot."
+                : "You can add scenes by hand. Connect a local story model to have the Director draft them."}
+            </p>}
+            {isAutopilot && readiness.data && (
+              <div className={"entry-readiness " + (readiness.data.ready ? "ready" : "blocked")} role={readiness.data.ready ? "status" : "alert"}>
+                {readiness.data.ready ? (
+                  <><CheckCircle2 size={15} aria-hidden="true" /><span>Autopilot readiness checks passed ({dims.width}×{dims.height}).</span></>
+                ) : (
+                  <><CircleAlert size={15} aria-hidden="true" /><div><strong>Autopilot setup needs attention before starting:</strong><span>{readiness.data.blockers[0]?.detail} You can still create the project and fix this on the Storyboard.</span></div></>
+                )}
+              </div>
+            )}
           </> : <p className="entry-note">{form.purpose === "music_video" ? "You’ll open an edit where you can add your song." : "You’ll start with a production plan and add episodes or chapters as you go."}</p>}
           {(error || failed) && <p className="entry-error" role="alert">{error || problem || "Studio could not create this production. Your draft is still here."}</p>}
           <div className="entry-submit">
             <span data-unprotected={draft.dirty && draft.storageError && !submitting ? "true" : undefined} role={draft.storageError ? "alert" : "status"}>{draft.storageError || (draft.dirty ? "Draft saved in this browser" : "")}</span>
-            <button type="submit" className="button primary" disabled={locked}>{locked ? "Creating…" : planning ? "Create & plan scenes" : short ? "Create video" : "Create production"}<ArrowRight size={16} aria-hidden="true" /></button>
+            <button type="submit" className="button primary" disabled={locked}>
+              {locked
+                ? "Creating…"
+                : isAutopilot && planning
+                  ? "Create & start Autopilot"
+                  : planning
+                    ? "Create & plan scenes"
+                    : short
+                      ? "Create video"
+                      : "Create production"}
+              <ArrowRight size={16} aria-hidden="true" />
+            </button>
           </div>
           </fieldset>
         </form>

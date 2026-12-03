@@ -361,4 +361,29 @@ async def execute_ai(job,snapshot):
             await unload(client,model)
         update_job(job['id'],'completed',progress=1,finished=now())
         if job['kind']=='plan' and snapshot.get('auto_continue') and snapshot.get('auto_apply') and db.project(project['id'])['mode']=='automatic' and db.one('SELECT status FROM proposals WHERE id=?',(proposal,))['status']=='applied':
-            produce(project['id'],'all')
+            from .adapters import registry
+            from .autopilot import clear_run_reason,queue_missing_automatic_qa,set_run_reason
+            from .production import Dispatcher,pause,state
+            if state(project['id'])['paused']:
+                return
+            try:
+                if not registry.list():
+                    await registry.discover()
+                elif not registry.info:
+                    try:
+                        await registry.discover()
+                    except httpx.HTTPError:
+                        pass
+                dispatcher=Dispatcher()
+                clear_run_reason(project['id'])
+                await dispatcher.reuse_completed(project['id'])
+                await queue_missing_automatic_qa(project['id'])
+                produce(project['id'],'all')
+                await dispatcher.maybe_export(project['id'])
+                await dispatcher.maybe_partial(project['id'])
+                await dispatcher.check_autopilot_settled(project['id'])
+            except Exception as error:
+                log.exception('Autopilot handoff after planning failed for %s',project['id'])
+                pause(project['id'],True)
+                set_run_reason(project['id'],'Scenes were planned, but Autopilot could not start rendering: '+str(error)[:400])
+                db.event('production.blocked',{'project_id':project['id'],'reason':str(error)[:400]})

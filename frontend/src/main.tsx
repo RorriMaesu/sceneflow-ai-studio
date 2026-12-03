@@ -657,13 +657,32 @@ function Studio() {
               );
             }
             if (options.plan && options.model && brief.trim()) {
-              await request(`/api/projects/${p.id}/plan`, {
-                model: options.model,
-                scene_count: Math.ceil(options.length / 4),
-                auto_apply: false,
-                auto_continue: false,
-              });
-              go("AI Director");
+              if (options.mode === "automatic") {
+                try {
+                  await request(`/api/projects/${p.id}/autopilot/start`, {
+                    model: options.model,
+                    scene_count: Math.ceil(options.length / 4),
+                  });
+                  go("Storyboard");
+                  notify("Autopilot started. Planning scenes and continuing through MP4 export.");
+                } catch (startErr) {
+                  go("Storyboard");
+                  notify(
+                    "Video created in Autopilot mode. Resolve setup below to start: " +
+                      (startErr as Error).message,
+                  );
+                }
+              } else {
+                await request(`/api/projects/${p.id}/plan`, {
+                  model: options.model,
+                  scene_count: Math.ceil(options.length / 4),
+                  auto_apply: false,
+                  auto_continue: false,
+                });
+                go("AI Director");
+              }
+            } else if (options.mode === "automatic") {
+              go("Storyboard");
             }
           }
         } catch (error) {
@@ -686,19 +705,24 @@ function Studio() {
   async function modeChange(mode: Mode) {
     if (project)
       await act(
-        () =>
-          request(
+        async () => {
+          const updated = await request(
             "/api/projects/" + project.id,
             {
               revision: project.revision,
               mode,
-              settings: mode === "manual" ? { paused: true } : {},
             },
             "PATCH",
-          ),
+          );
+          await cache.invalidateQueries({ queryKey: ["performance", project.id] });
+          await cache.invalidateQueries({ queryKey: ["autopilot-readiness", project.id] });
+          return updated;
+        },
         mode === "manual"
           ? "Manual mode: active work can finish; new automatic jobs will wait."
-          : "Production mode updated. Completed assets are preserved.",
+          : mode === "automatic"
+            ? "Autopilot mode active. Click Start Autopilot if production hasn't started yet."
+            : "Production mode updated. Completed assets are preserved.",
       );
   }
   function addScene(){
@@ -712,6 +736,13 @@ function Studio() {
   async function produce(scope: string) {
     if (!project) return;
     if (scope === "all" && !project.scenes.length) {
+      if (project.mode === "automatic") {
+        await act(
+          () => request(`/api/projects/${project.id}/autopilot/start`, {}),
+          "Autopilot started. Follow progress in Activity.",
+        );
+        return;
+      }
       if (!project.settings.llm || project.mode === "manual") {
         setPage("AI Director");
         notify(
@@ -724,10 +755,10 @@ function Studio() {
           request(`/api/projects/${project.id}/plan`, {
             model: project.settings.llm,
             scene_count: project.settings.scene_count || 4,
-            auto_apply: project.mode === "automatic",
-            auto_continue: project.mode === "automatic",
+            auto_apply: false,
+            auto_continue: false,
           }),
-        "Planning queued. Hybrid mode presents a proposal for review.",
+        "Planning queued. Assisted mode presents a proposal for review.",
       );
       return;
     }
@@ -1159,7 +1190,16 @@ function Studio() {
                   <NextStep
                     project={project}
                     jobs={jobs}
-                    canPlan={!!data?.services.ollama.connected && data.services.ollama.models.some(m=>!m.remote_host)} addScene={addScene}
+                    canPlan={!!data?.services.ollama.connected && data.services.ollama.models.some(m=>!m.remote_host)}
+                    addScene={addScene}
+                    openScene={(sceneId, targetPage, assetId) => {
+                      choose(project.id, targetPage, {
+                        page: targetPage,
+                        label: "Review scene",
+                        sceneId,
+                        assetId,
+                      });
+                    }}
                     page={page}
                     go={go}
                     act={act}
@@ -1374,6 +1414,7 @@ function Studio() {
                     </div>
                   ) : page === "AI Director" ? (
                     <DirectorPage
+                      key={project.id}
                       project={project}
                       selectedScene={selected}
                       models={data?.services.ollama.models || []}
@@ -2088,12 +2129,19 @@ function DirectorPage({
     queryFn: () => request(`/api/projects/${project.id}/director`),
     refetchInterval: 4000,
   });
-  const [autoContinue, setAutoContinue] = useState(false);
+  const [autoContinue, setAutoContinue] = useState(
+    project.mode === "automatic" && !project.scenes.length,
+  );
+  useEffect(() => {
+    setAutoContinue(project.mode === "automatic" && !project.scenes.length);
+  }, [project.mode, project.scenes.length]);
   const [allowOperations, setAllowOperations] = useState(false);
   const [model, setModel] = useState(
     project.settings.llm || models.find((m) => !m.remote_host)?.name || "",
   );
-  const [count, setCount] = useState(4);
+  const [count, setCount] = useState(project.settings.scene_count || 4);
+  const canAutoContinue =
+    autoContinue && project.mode === "automatic" && !project.scenes.length;
   return (
     <div className="director-layout">
       <section className="director-panel">
@@ -2239,20 +2287,29 @@ function DirectorPage({
           onClick={() =>
             act(
               () =>
-                request(`/api/projects/${project.id}/plan`, {
-                  model,
-                  scene_count: count,
-                  auto_apply: autoContinue,
-                  auto_continue: autoContinue,
-                }),
-              "Planning queued for the next safe GPU window.",
+                canAutoContinue
+                  ? request(`/api/projects/${project.id}/autopilot/start`, {
+                      model,
+                      scene_count: count,
+                    })
+                  : request(`/api/projects/${project.id}/plan`, {
+                      model,
+                      scene_count: count,
+                      auto_apply: false,
+                      auto_continue: false,
+                    }),
+              canAutoContinue
+                ? "Autopilot started. Planning scenes and continuing through MP4 export."
+                : "Planning queued for the next safe GPU window.",
             )
           }
         >
           <WandSparkles size={16} />
           {project.scenes.length
             ? "Propose additional scenes"
-            : "Plan my scenes"}
+            : canAutoContinue
+              ? "Plan & start Autopilot"
+              : "Plan my scenes"}
         </Button>
         {project.mode === "automatic" && !project.scenes.length && (
           <label>
@@ -2261,12 +2318,15 @@ function DirectorPage({
               checked={autoContinue}
               onChange={(e) => setAutoContinue(e.target.checked)}
             />{" "}
-            Apply the new plan and continue through production
+            Apply the new plan and continue through Autopilot
           </label>
         )}
         <p className="muted">
-          Review the proposed scenes before applying them. Existing scenes stay
-          in place; this adds new scenes.
+          {project.scenes.length
+            ? "Existing scenes stay in place; additional scenes are proposed for your review before applying."
+            : canAutoContinue
+              ? "Autopilot applies the generated scenes, checks readiness, and continues through stills, video, timeline, and MP4 export."
+              : "Review the proposed scenes before applying them."}
         </p>
       </aside>
     </div>

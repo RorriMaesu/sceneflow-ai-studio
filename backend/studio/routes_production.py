@@ -23,6 +23,47 @@ class ProductionInput(BaseModel):
     scene_ids:list[str]|None=Field(default=None,max_length=200)
 
 
+class AutopilotStartInput(BaseModel):
+    model:str|None=Field(default=None,min_length=1,max_length=200)
+    scene_count:int|None=Field(default=None,ge=1,le=40)
+
+
+@router.get('/autopilot/readiness')
+async def studio_autopilot_readiness(
+    model:str|None=None,
+    require_llm:bool=True,
+    width:int|None=None,
+    height:int|None=None,
+    image_workflow:str|None=None,
+    video_workflow:str|None=None,
+    session=Depends(require_session),
+):
+    from .autopilot import readiness
+    override={}
+    if width is not None:override['width']=width
+    if height is not None:override['height']=height
+    if image_workflow:override['image_workflow']=image_workflow
+    if video_workflow:override['video_workflow']=video_workflow
+    return await readiness(None,require_llm_if_empty=require_llm,model_override=model,settings_override=override)
+
+
+@router.get('/projects/{identifier}/autopilot-readiness')
+async def project_autopilot_readiness(identifier:str,model:str|None=None,session=Depends(require_session)):
+    from .autopilot import readiness
+    project=db.project(identifier)
+    return await readiness(identifier,require_llm_if_empty=not project['scenes'],model_override=model)
+
+
+@router.post('/projects/{identifier}/autopilot/start')
+async def autopilot_start(identifier:str,body:AutopilotStartInput|None=None,session=Depends(require_session)):
+    from .autopilot import start_autopilot
+    return await start_autopilot(
+        identifier,
+        model=body.model if body else None,
+        scene_count=body.scene_count if body else None,
+    )
+
+
 @router.get('/workflows')
 async def workflows(session=Depends(require_session)):
     return registry.list()
@@ -40,11 +81,18 @@ async def discover(session=Depends(require_session)):
 async def production(identifier:str,body:ProductionInput,session=Depends(require_session)):
     if not registry.list():
         await registry.discover()
+    from .autopilot import clear_run_reason,queue_missing_automatic_qa
     from .production import Dispatcher
     dispatcher=Dispatcher()
-    if body.scope=='all':await dispatcher.reuse_completed(identifier)
+    if body.scope=='all':
+        clear_run_reason(identifier)
+        await dispatcher.reuse_completed(identifier)
+        await queue_missing_automatic_qa(identifier)
     result=produce(identifier,body.scope,body.scene_id,body.scene_ids)
-    if body.scope=='all':await dispatcher.maybe_export(identifier)
+    if body.scope=='all':
+        await dispatcher.maybe_export(identifier)
+        await dispatcher.maybe_partial(identifier)
+        await dispatcher.check_autopilot_settled(identifier)
     return result
 
 
@@ -55,7 +103,44 @@ async def pause_project(identifier:str,session=Depends(require_session)):
 
 @router.post('/projects/{identifier}/resume')
 async def resume_project(identifier:str,session=Depends(require_session)):
-    return pause(identifier,False)
+    project=db.project(identifier)
+    if project['mode']!='automatic':
+        return pause(identifier,False)
+    from .autopilot import clear_run_reason,queue_missing_automatic_qa,set_run_reason,start_autopilot
+    from .production import Dispatcher
+    pending=db.one(
+        "SELECT id FROM jobs WHERE project_id=? AND status IN ('queued','running','submitted','reconciling') LIMIT 1",
+        (identifier,),
+    )
+    if not project['scenes']:
+        if pending:
+            clear_run_reason(identifier)
+            resumed=pause(identifier,False)
+            db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?',(identifier,))
+            return resumed
+        return await start_autopilot(identifier)
+    if not registry.list():
+        try:
+            await registry.discover()
+        except Exception as err:
+            set_run_reason(identifier,'Autopilot could not connect to ComfyUI: '+str(err)[:300])
+            raise HTTPException(503,'ComfyUI is unavailable. Start ComfyUI and try resuming Autopilot again.')
+    clear_run_reason(identifier)
+    pause(identifier,False)
+    db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?',(identifier,))
+    dispatcher=Dispatcher()
+    await dispatcher.reuse_completed(identifier)
+    await queue_missing_automatic_qa(identifier)
+    try:
+        produce(identifier,'all')
+    except ValueError as err:
+        pause(identifier,True)
+        set_run_reason(identifier,str(err))
+        raise
+    await dispatcher.maybe_export(identifier)
+    await dispatcher.maybe_partial(identifier)
+    await dispatcher.check_autopilot_settled(identifier)
+    return {'paused':False,'auto_run':True}
 
 
 @router.post('/jobs/{identifier}/retry')
@@ -67,6 +152,8 @@ async def retry(identifier:str,values:dict|None=None,session=Depends(require_ses
         raise HTTPException(409,'The original submission is uncertain. Review backend queue/history and explicitly confirm before retrying.')
     if job['status'] not in ['failed','cancelled','needs_attention']:
         raise HTTPException(409,'Only failed, cancelled, or explicitly reviewed uncertain jobs can be retried.')
+    from .autopilot import clear_run_reason
+    clear_run_reason(job['project_id'])
     frozen=json.loads(job['snapshot']);frozen.update(manual_override=True,manual_requested_at=now())
     return queue_snapshot(job['kind'],frozen,force=True,priority=30)
 
@@ -78,6 +165,9 @@ async def cancel(identifier:str,session=Depends(require_session)):
         raise KeyError('Job not found')
     if job['status'] in ['queued','awaiting_review']:
         update_job(identifier,'cancelled',finished=now())
+        if job['scene_id'] and job['kind'] in ['image','video','qa']:
+            from .production import Dispatcher
+            await Dispatcher().on_stage_terminal(job)
         return {'cancelled':True}
     if job['status']=='running' and job['kind'] in {'speech','music','effects','transcribe','align','export','master_export'}:
         db.execute('UPDATE jobs SET cancel_requested=1 WHERE id=?',(identifier,))
@@ -130,7 +220,10 @@ async def approve(identifier:str,session=Depends(require_session)):
     result=approve_and_continue(identifier)
     from .production import Dispatcher
     asset=db.one('SELECT project_id,kind FROM assets WHERE id=?',(identifier,))
-    if asset['kind']=='video':await Dispatcher().maybe_export(asset['project_id'])
+    if asset['kind']=='video':
+        dispatcher=Dispatcher()
+        await dispatcher.maybe_export(asset['project_id'])
+        await dispatcher.check_autopilot_settled(asset['project_id'])
     return result
 
 

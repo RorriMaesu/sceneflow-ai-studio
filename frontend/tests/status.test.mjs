@@ -11,3 +11,33 @@ test('other projects do not affect this projects status',()=>{
   assert.equal(productionState(project,[{project_id:'p',status:'needs_attention'}],{paused:0}).label,'Needs your attention');
 });
 test('manual control does not suggest that a global resume will produce a video',()=>assert.equal(productionState({...project,mode:'manual'},[],{paused:1}).label,'Manual control'));
+
+test('autopilot status reports run reasons, wait reasons, unresolved failures across scenes, and finished exports',()=>{
+  const auto={...project,mode:'automatic',scenes:[{id:'s1',title:'First',revision_id:'r1',body:{}},{id:'s2',title:'Second',revision_id:'r2',body:{}}],timeline:{revision:2,clips:[{id:'c'}]}};
+  assert.equal(productionState({...auto,scenes:[],timeline:{clips:[]}},[],{paused:1,auto_run:0}).label,'Autopilot ready');
+  assert.equal(productionState(auto,[{project_id:'p',kind:'plan',status:'running',progress:0.5}],{paused:0,auto_run:1}).label,'Planning your scenes');
+
+  // Historical failure resolved by a newer success on the same scene must not stay stuck in failed state.
+  const resolvedJobs=[
+    {id:'j2',project_id:'p',scene_id:'s1',kind:'image',status:'completed',created:20,snapshot:{scene_revision_id:'r1'}},
+    {id:'j1',project_id:'p',scene_id:'s1',kind:'image',status:'failed',created:10,snapshot:{scene_revision_id:'r1'},error:'Transient error'},
+    {id:'j3',project_id:'p',kind:'export',status:'completed',created:30,snapshot:{timeline_revision:2}},
+  ];
+  assert.equal(productionState(auto,resolvedJobs,{paused:0,auto_run:1}).label,'Finished video ready');
+
+  // Unresolved failure on s1 stays visible even after s2 completes later.
+  const unresolvedJobs=[
+    {id:'j2',project_id:'p',scene_id:'s2',kind:'video',status:'completed',created:25,snapshot:{scene_revision_id:'r2'}},
+    {id:'j1',project_id:'p',scene_id:'s1',kind:'image',status:'failed',created:10,snapshot:{scene_revision_id:'r1'},error:'Prompt rejected'},
+  ];
+  const failedState=productionState(auto,unresolvedJobs,{paused:0,auto_run:1},{reason:'1 scene failed'});
+  assert.equal(failedState.label,'A task needs review');
+  assert.equal(failedState.detail,'1 scene failed');
+
+  // Queued wait_reason and run.reason are surfaced directly.
+  const waiting=productionState(auto,[{id:'q1',project_id:'p',status:'queued',wait_reason:'Waiting for VRAM.'}],{paused:0,auto_run:1});
+  assert.equal(waiting.detail,'Waiting for VRAM.');
+  const blocked=productionState(auto,[],{paused:1,auto_run:1},{reason:'AI quality check requested your review on First.'});
+  assert.equal(blocked.label,'Production paused');
+  assert.match(blocked.detail,/AI quality check/);
+});

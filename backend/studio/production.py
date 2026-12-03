@@ -221,6 +221,10 @@ def produce(project_id, scope='all', scene_id=None,scene_ids=None):
     if not scenes:
         raise ValueError('Add or select a scene first.')
     automatic = scope=='all' and project['mode']!='manual'
+    auto_approve_still=(project['mode']=='automatic' and project['settings'].get('auto_approve_images',True)) or (project['mode']=='hybrid' and not project['settings'].get('gates',{}).get('image',True))
+    auto_approve_video=(project['mode']=='automatic' and project['settings'].get('auto_approve_videos',True)) or (project['mode']=='hybrid' and not project['settings'].get('gates',{}).get('video',True))
+    qa_still_active=bool(project['settings'].get('qa_enabled') and project['settings'].get('qa_auto',True) and project['settings'].get('qa_image_mode','every')!='off')
+    qa_video_active=bool(project['settings'].get('qa_enabled') and project['settings'].get('qa_auto',True) and project['settings'].get('qa_video_mode','every')!='off')
     plans = []
     for scene in scenes:
         if scope=='all' and current_video(scene):
@@ -228,15 +232,23 @@ def produce(project_id, scope='all', scene_id=None,scene_ids=None):
         source = current_source(scene) if scope=='all' else selected_source(scene)
         if scope in ['stills','selected_still','missing_stills'] or (scope=='all' and not source):
             snap = snapshot_for(scene,project,'image')
+            if scope=='all':
+                from .autopilot import preflight_scene_video
+                preflight_scene_video(scene,project)
             snap['continue_video'] = automatic
             count=int(project['settings'].get('candidates',1))
             if not 1<=count<=4:
                 raise ValueError('Choose between one and four still candidates.')
+            if automatic and auto_approve_still and not qa_still_active:
+                count=1
             for candidate in range(count):
                 variant=copy.deepcopy(snap);variant['seed']+=candidate;variant['candidate_index']=candidate
                 plans.append(('image',variant))
         elif scope in ['videos','selected_video','missing_videos'] or (scope=='all' and not current_video(scene)):
-            plans.extend(('video',variant) for variant in video_variants(snapshot_for(scene,project,'video',source),project))
+            if scope=='all' and project['mode']=='automatic' and source and not source['approved'] and qa_still_active:
+                snapshot_for(scene,project,'video',source)
+                continue
+            plans.extend(('video',variant) for variant in video_variants(snapshot_for(scene,project,'video',source),project,limit_one=(automatic and auto_approve_video and not qa_video_active)))
     # Validate every requested scene before adding any jobs.
     state(project_id)
     with db.connect(True) as con:
@@ -259,13 +271,24 @@ def produce(project_id, scope='all', scene_id=None,scene_ids=None):
     return {'jobs':[j['id'] for j in jobs],'planned':len(jobs),'reused_scenes':len(scenes)-len(jobs)}
 
 
-def video_variants(snapshot,project):
+def video_variants(snapshot,project,*,limit_one=False):
     count=int(project['settings'].get('video_attempts',1))
     if not 1<=count<=4:raise ValueError('Choose one to four attempts per new video stage.')
+    if limit_one:count=1
     variants=[]
     for index in range(count):
         variant=copy.deepcopy(snapshot);variant['candidate_index']=index;variant['seed']+=index;variants.append(variant)
     return variants
+
+
+def supersede_sibling_candidates(scene_id, kind, scene_revision_id, exclude_job_id=None):
+    if not scene_revision_id:return
+    for job in db.all("SELECT id,snapshot FROM jobs WHERE scene_id=? AND kind=? AND status IN ('queued','awaiting_review')",(scene_id,kind)):
+        if job['id']==exclude_job_id:continue
+        snap=json.loads(job['snapshot'])
+        if snap.get('edit_operation'):continue
+        if snap.get('scene_revision_id')==scene_revision_id:
+            update_job(job['id'],'superseded',finished=now())
 
 
 def supersede_pending(scene_id):
@@ -304,11 +327,15 @@ def approve_and_continue(asset_id):
     asset = db.one('SELECT * FROM assets WHERE id=?',(asset_id,))
     project = db.project(asset['project_id'])
     scene = db.scene(asset['scene_id'])
+    from .autopilot import clear_run_reason
+    clear_run_reason(project['id'])
     for pending in db.all("SELECT id,snapshot FROM jobs WHERE scene_id=? AND status='awaiting_review' AND kind='video'",(scene['id'],)):
         if json.loads(pending['snapshot']).get('source_asset_id')==asset_id:update_job(pending['id'],'queued',error=None)
     if asset['kind']=='image' and state(project['id'])['auto_run'] and project['mode']!='manual':
-        if not current_video(scene):
-            for variant in video_variants(snapshot_for(scene,project,'video',asset),project):queue_snapshot('video',variant,automatic=True)
+        if not current_video(scene) and not db.one("SELECT 1 FROM jobs WHERE scene_id=? AND kind='video' AND json_extract(snapshot,'$.source_asset_id')=? AND status IN ('queued','running','submitted','reconciling') LIMIT 1",(scene['id'],asset_id)):
+            qa_video_active=bool(project['settings'].get('qa_enabled') and project['settings'].get('qa_auto',True) and project['settings'].get('qa_video_mode','every')!='off')
+            auto_approve_video=(project['mode']=='automatic' and project['settings'].get('auto_approve_videos',True)) or (project['mode']=='hybrid' and not project['settings'].get('gates',{}).get('video',True))
+            for variant in video_variants(snapshot_for(scene,project,'video',asset),project,limit_one=(auto_approve_video and not qa_video_active)):queue_snapshot('video',variant,automatic=True)
     return result
 
 
@@ -543,7 +570,42 @@ class Dispatcher:
         if project['settings'].get('failure_policy','continue')=='stop':
             pause(project['id'],True)
             db.execute('UPDATE production_runs SET reason=? WHERE project_id=?',('An automatic job failed. Review it before resuming.',project['id']))
-        elif job['kind'] in ['image','video','qa']:await self.maybe_partial(project['id'])
+        elif job['kind']=='export':
+            from .autopilot import set_run_reason
+            set_run_reason(project['id'],'MP4 export failed: '+(job.get('error') or 'Review the export task in Activity.')[:350])
+        elif job['kind'] in ['image','video','qa']:
+            await self.on_stage_terminal(job)
+            await self.maybe_partial(project['id'])
+            await self.check_autopilot_settled(project['id'])
+
+    async def on_stage_terminal(self,job):
+        if not job.get('scene_id'):return
+        from .quality import settle_stage_after_terminal
+        await settle_stage_after_terminal(job)
+
+    async def check_autopilot_settled(self,project_id):
+        project=db.project(project_id)
+        if project['mode']!='automatic' or not state(project_id)['auto_run']:return
+        if db.one("SELECT id FROM jobs WHERE project_id=? AND (kind IN ('image','video','plan','export') OR (kind='qa' AND json_extract(snapshot,'$.automatic')=1)) AND status IN ('queued','running','submitted','reconciling','awaiting_review')",(project_id,)):
+            return
+        included=[s for s in project['scenes'] if not s['body'].get('disabled')]
+        if not included:return
+        selected=[current_video(s) for s in included]
+        if all(v and v['approved'] for v in selected):
+            return
+        from .autopilot import set_run_reason, unresolved_scene_issues
+        failed,review=unresolved_scene_issues(project_id)
+        parts=[]
+        if review:
+            names=', '.join(item['title'] for item in review[:3])
+            parts.append(f"{len(review)} scene{'s' if len(review)!=1 else ''} need{'s' if len(review)==1 else ''} your review ({names})")
+        if failed:
+            names=', '.join(item['title'] for item in failed[:3])
+            parts.append(f"{len(failed)} scene{'s' if len(failed)!=1 else ''} failed ({names})")
+        if parts:
+            summary='Autopilot stopped before MP4 export: '+'; '.join(parts)+'. Fix or approve the highlighted scenes to continue.'
+            set_run_reason(project_id,summary)
+            db.event('production.blocked',{'project_id':project_id,'reason':summary})
 
     async def maybe_partial(self,project_id):
         from .exports import save_timeline,queue_export
@@ -658,7 +720,11 @@ class Dispatcher:
         mode=project['settings'].get('qa_'+job['kind']+'_mode','every')
         should_review=project['settings'].get('qa_enabled') and project['settings'].get('qa_auto',True) and mode!='off'
         if should_review and mode=='selected' and snap.get('candidate_index',0)>0 and not snap.get('quality_retry'):
-            return
+            prior_qa=db.one("SELECT 1 FROM qa q JOIN assets a ON a.id=q.asset_id WHERE a.scene_id=? AND a.kind=? AND json_extract(q.body,'$.scene_revision_id')=? LIMIT 1",(job['scene_id'],job['kind'],snap.get('scene_revision_id')))
+            pending_qa=db.one("SELECT 1 FROM jobs WHERE scene_id=? AND kind='qa' AND json_extract(snapshot,'$.scene_revision_id')=? AND status IN ('queued','running','submitted','reconciling') LIMIT 1",(job['scene_id'],snap.get('scene_revision_id')))
+            selected_now=current_source(db.scene(job['scene_id'])) if job['kind']=='image' else current_video(db.scene(job['scene_id']))
+            if not prior_qa or pending_qa or (selected_now and selected_now['approved']):
+                return
         if should_review and mode=='suspicious':
             from .quality import samples
             _,technical=await asyncio.to_thread(samples,candidate)
@@ -671,6 +737,13 @@ class Dispatcher:
                 metadata=json.loads(candidate['metadata']);metadata['qa_error']='Visual QA is unavailable: '+str(error)[:400]+'. Manual approval remains available.'
                 db.execute('UPDATE assets SET metadata=? WHERE id=?',(encode(metadata),candidate['id']))
                 db.event('qa.unavailable',{'project_id':project['id'],'asset_id':candidate['id']})
+                if snap.get('automatic'):
+                    if project['settings'].get('failure_policy','continue')=='stop':
+                        from .autopilot import set_run_reason
+                        pause(project['id'],True)
+                        set_run_reason(project['id'],'Visual QA is unavailable: '+str(error)[:300])
+                    await self.on_stage_terminal(job)
+                    await self.check_autopilot_settled(project['id'])
             return
         await self.finalize(job,candidate)
 
@@ -684,19 +757,43 @@ class Dispatcher:
         if already_selected and already_selected['id']==candidate['id'] and not already_selected['approved']:
             already_selected=None
         if quality_accepted and already_selected and already_selected['approval_source']!='user' and already_selected['id']!=candidate['id']:
-            already_selected=None
+            if job['kind']=='image' and db.one("SELECT 1 FROM jobs WHERE scene_id=? AND kind='video' AND json_extract(snapshot,'$.source_asset_id')=? AND status IN ('queued','running','submitted','reconciling','completed') LIMIT 1",(scene['id'],already_selected['id'])):
+                pass
+            else:
+                already_selected=None
         if current and auto_approve and not already_selected:
             select_asset(candidate['id'])
             db.execute('UPDATE assets SET approved=1,approval_source=? WHERE id=?',('ai_reviewed' if quality_accepted else 'automatic_first_technically_valid',candidate['id']))
+            supersede_sibling_candidates(scene['id'],job['kind'],snap.get('scene_revision_id'),exclude_job_id=job['id'])
             if job['kind']=='image':
                 for waiting in db.all("SELECT id,snapshot FROM jobs WHERE scene_id=? AND kind='video' AND status='awaiting_review'",(scene['id'],)):
                     if json.loads(waiting['snapshot']).get('source_asset_id')==candidate['id']:update_job(waiting['id'],'queued',error=None)
         if current and auto_approve and not already_selected and job['kind']=='image' and state(project['id'])['auto_run'] and project['mode']!='manual':
-            new_snap=snapshot_for(db.scene(scene['id']),project,'video',candidate)
-            for variant in video_variants(new_snap,project):queue_snapshot('video',variant,automatic=True,dependencies=[job['id']])
+            try:
+                existing_video=db.one("SELECT 1 FROM jobs WHERE scene_id=? AND kind='video' AND json_extract(snapshot,'$.source_asset_id')=? AND status IN ('queued','running','submitted','reconciling','completed') LIMIT 1",(scene['id'],candidate['id']))
+                if not existing_video:
+                    new_snap=snapshot_for(db.scene(scene['id']),project,'video',candidate)
+                    qa_video_active=bool(project['settings'].get('qa_enabled') and project['settings'].get('qa_auto',True) and project['settings'].get('qa_video_mode','every')!='off')
+                    auto_approve_video=(project['mode']=='automatic' and project['settings'].get('auto_approve_videos',True)) or (project['mode']=='hybrid' and not project['settings'].get('gates',{}).get('video',True))
+                    for variant in video_variants(new_snap,project,limit_one=(auto_approve_video and not qa_video_active)):queue_snapshot('video',variant,automatic=True,dependencies=[job['id']])
+            except Exception as error:
+                log.exception('Failed to queue downstream video for scene %s',scene['id'])
+                from .autopilot import set_run_reason
+                pause(project['id'],True)
+                set_run_reason(project['id'],'Photo finished, but Autopilot could not queue video: '+str(error)[:400])
+                db.event('production.blocked',{'project_id':project['id'],'reason':str(error)[:400]})
+                return
         if job['kind']=='video' and auto_approve:
-            await self.maybe_export(project['id'])
-            await self.maybe_partial(project['id'])
+            try:
+                await self.maybe_export(project['id'])
+                await self.maybe_partial(project['id'])
+                await self.check_autopilot_settled(project['id'])
+            except Exception as error:
+                log.exception('Export preparation failed for project %s',project['id'])
+                from .autopilot import set_run_reason
+                pause(project['id'],True)
+                set_run_reason(project['id'],'Video finished, but export failed: '+str(error)[:400])
+                db.event('production.blocked',{'project_id':project['id'],'reason':str(error)[:400]})
 
     async def maybe_export(self,project_id):
         project=db.project(project_id)
@@ -706,7 +803,9 @@ class Dispatcher:
         included=[s for s in project['scenes'] if not s['body'].get('disabled')]
         selected=[current_video(s) for s in included]
         if can_export and project['settings'].get('auto_export',True) and state(project_id)['auto_run'] and included and all(v and v['approved'] for v in selected):
+            from .autopilot import clear_run_reason
             from .exports import rebuild_timeline, queue_export
+            clear_run_reason(project_id)
             timeline=project['timeline'];expected=[s['selected_video_id'] for s in included]
             manual=timeline['settings'].get('manual_edit',timeline['revision']>2 and not timeline['settings'].get('partial'))
             if not timeline['clips'] or (not manual and ([c['asset_id'] for c in timeline['clips']]!=expected or timeline['settings'].get('partial'))):rebuild_timeline(project_id)
@@ -721,20 +820,25 @@ class Dispatcher:
                 if selected and selected['approved']:continue
                 candidates=sorted((a for a in scene['assets'] if a['kind']==kind),key=lambda a:a['created'])
                 if selected:candidates=sorted(candidates,key=lambda a:a['id']!=selected['id'])
+                qa_active=bool(project['settings'].get('qa_enabled') and project['settings'].get('qa_auto',True) and project['settings'].get('qa_'+kind+'_mode','every')!='off')
+                accepted_list=[]
                 for candidate in candidates:
                     job=db.one("SELECT * FROM jobs WHERE id=? AND status='completed'",(candidate['job_id'],)) if candidate['job_id'] else None
                     if not job or not snapshot_is_current(json.loads(job['snapshot']),scene,project,kind):continue
                     if kind=='video' and (not current_source(scene) or candidate['source_asset_id']!=scene['selected_image_id']):continue
-                    quality=False
-                    if project['settings'].get('qa_enabled') and project['settings'].get('qa_auto',True):
+                    if qa_active:
                         reviewed=db.one('SELECT body FROM qa WHERE asset_id=? ORDER BY created DESC LIMIT 1',(candidate['id'],))
                         if not reviewed:continue
-                        from .quality import threshold
-                        result=json.loads(reviewed['body'])
+                        from .quality import consistent_review,threshold
+                        result=consistent_review(json.loads(reviewed['body']),project['settings'])
                         if result['recommendation']!='accept' or result['overall_score']<threshold(project['settings']):continue
-                        quality=True
-                    await self.finalize(job,db.one('SELECT * FROM assets WHERE id=?',(candidate['id'],)),quality_accepted=quality)
-                    break
+                        accepted_list.append((result['overall_score'],-(candidate['created'] or 0),job,candidate))
+                    else:
+                        accepted_list.append((1.0,-(candidate['created'] or 0),job,candidate))
+                        break
+                if accepted_list:
+                    _,_,win_job,win_cand=max(accepted_list,key=lambda item:(item[0],item[1]))
+                    await self.finalize(win_job,db.one('SELECT * FROM assets WHERE id=?',(win_cand['id'],)),quality_accepted=qa_active)
 
     async def execute_other(self,job,snapshot):
         if job['kind'] in {'transcribe','align'}:

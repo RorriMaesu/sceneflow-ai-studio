@@ -44,6 +44,11 @@ def queue_ai(identifier,body,kind):
         db.execute('INSERT INTO chat VALUES(?,?,?,?,?)',(uid(),identifier,'user',body.message,now()))
     snapshot.update(manual_override=True,manual_requested_at=now())
     job=queue_snapshot(kind,snapshot,force=True,priority=40)
+    if kind=='plan' and body.auto_apply and body.auto_continue and project['mode']=='automatic':
+        from .autopilot import clear_run_reason
+        clear_run_reason(identifier)
+        pause(identifier,False)
+        db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?',(identifier,))
     return {'job_id':job['id']}
 
 

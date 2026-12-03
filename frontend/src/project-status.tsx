@@ -17,7 +17,19 @@ export function ProjectStatus({
     queryFn: () => request(`/api/projects/${project.id}/performance`),
     refetchInterval: 5000,
   });
-  const state = productionState(project, jobs, result.data?.production);
+  const state = productionState(
+    project,
+    jobs,
+    result.data?.production,
+    result.data?.run,
+  );
+  const canResume =
+    state.paused === true &&
+    (state.autoRun || state.hasQueued || !!result.data?.run?.reason);
+  const showButton =
+    project.mode !== "manual" &&
+    state.paused !== null &&
+    (!state.paused || canResume);
   return (
     <section className="project-status" aria-label="Work status">
       <div>
@@ -30,7 +42,7 @@ export function ProjectStatus({
           </p>
         )}
       </div>
-      {project.mode !== "manual" && (project.scenes.length>0 || jobs.some(j=>j.project_id===project.id)) && (
+      {showButton && (
         <button
           className="button"
           disabled={state.paused === null || result.isError}
@@ -46,12 +58,18 @@ export function ProjectStatus({
                 });
               },
               state.paused
-                ? "Production resumed."
+                ? project.mode === "automatic"
+                  ? "Autopilot resumed."
+                  : "Production resumed."
                 : "New automatic work paused. The current task can finish.",
             )
           }
         >
-          {state.paused ? "Resume production" : "Pause after current task"}
+          {state.paused
+            ? project.mode === "automatic"
+              ? "Resume Autopilot"
+              : "Resume production"
+            : "Pause after current task"}
         </button>
       )}
     </section>

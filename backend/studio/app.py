@@ -8,6 +8,7 @@ from typing import Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -208,13 +209,18 @@ async def project(identifier: str, session=Depends(require_session)):
 
 @app.patch('/api/projects/{identifier}')
 async def edit_project(identifier: str, body: ProjectEdit, session=Depends(require_session)):
+    existing = db.project(identifier)
     if body.settings:
         project_settings(body.settings)
         from .continuity import owned_references,visual_inputs
         visual_inputs({'body':{}},{'settings':body.settings},'image')
         owned_references(db,identifier,body.settings.get('reference_asset_ids',[]))
         validate_workflows(body.settings)
-        merged={**db.project(identifier)['settings'],**body.settings}
+        merged={**existing['settings'],**body.settings}
+        if any(k in body.settings for k in ('width','height','image_workflow','video_workflow')):
+            from .adapters import registry
+            from .autopilot import validate_resolution_for_workflows
+            validate_resolution_for_workflows(merged,body.mode or existing['mode'],registry.list())
         if merged.get('qa_enabled'):
             from .director import model_details,llm_models
             model=merged.get('qa_model')
@@ -227,7 +233,30 @@ async def edit_project(identifier: str, body: ProjectEdit, session=Depends(requi
         from .production import pause
         pause(identifier,True)
     elif body.mode=='automatic':
-        db.execute("UPDATE jobs SET status='queued',error=NULL WHERE project_id=? AND status='awaiting_review'",(identifier,))
+        from .adapters import registry
+        from .autopilot import clear_run_reason,queue_missing_automatic_qa,set_run_reason
+        from .production import Dispatcher,pause,produce,state
+        released=db.execute("UPDATE jobs SET status='queued',error=NULL WHERE project_id=? AND status='awaiting_review'",(identifier,))
+        control=state(identifier)
+        has_auto_queued=db.one("SELECT 1 FROM jobs WHERE project_id=? AND status='queued' AND json_extract(snapshot,'$.automatic')=1 LIMIT 1",(identifier,))
+        if control['auto_run'] or released or has_auto_queued:
+            clear_run_reason(identifier)
+            pause(identifier,False)
+            db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?',(identifier,))
+            if result['scenes']:
+                try:
+                    if not registry.list():
+                        await registry.discover()
+                    dispatcher=Dispatcher()
+                    await dispatcher.reuse_completed(identifier)
+                    await queue_missing_automatic_qa(identifier)
+                    produce(identifier,'all')
+                    await dispatcher.maybe_export(identifier)
+                    await dispatcher.maybe_partial(identifier)
+                    await dispatcher.check_autopilot_settled(identifier)
+                except (ValueError,httpx.HTTPError) as err:
+                    pause(identifier,True)
+                    set_run_reason(identifier,'Autopilot paused after mode switch: '+str(err)[:400])
     if body.settings:
         from .production import supersede_pending
         for scene in result['scenes']:supersede_pending(scene['id'])

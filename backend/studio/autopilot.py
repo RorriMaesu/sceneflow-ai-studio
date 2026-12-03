@@ -1,0 +1,558 @@
+"""Autopilot readiness checks, preflight validation, and stage settlement helpers."""
+import asyncio
+import json
+import shutil
+from pathlib import Path
+
+import httpx
+
+from . import comfy_setup, storage
+from .adapters import BUILTINS, registry
+from .config import settings
+from .media import executable
+from .resources import resources, services
+from .store import encode, now
+
+def _db():
+    from . import production
+    return production.db
+
+def _root():
+    return storage.ROOT
+
+GIB = 1024 ** 3
+BUILTIN_CONSTRAINTS = {entry['id']: entry['constraints'] for entry in BUILTINS}
+BUILTIN_NAMES = {entry['id']: entry['name'] for entry in BUILTINS}
+PENDING_STATUSES = ('queued', 'running', 'submitted', 'reconciling', 'awaiting_review')
+ACTIVE_STATUSES = ('queued', 'running', 'submitted', 'reconciling')
+
+
+def workflow_entry(workflow_id, workflows=None):
+    items = workflows if workflows is not None else registry.list()
+    found = next((w for w in items if w['id'] == workflow_id), None)
+    if found:
+        return found
+    if workflow_id in BUILTIN_CONSTRAINTS:
+        return {
+            'id': workflow_id,
+            'name': BUILTIN_NAMES.get(workflow_id, workflow_id),
+            'constraints': BUILTIN_CONSTRAINTS[workflow_id],
+            'status': 'unknown',
+        }
+    return None
+
+
+def validate_resolution_for_workflows(values, project_mode='automatic', workflows=None, require_video=None):
+    width = values.get('width')
+    height = values.get('height')
+    if width is None and height is None:
+        return
+    width = int(width or 640)
+    height = int(height or 352)
+    check_video = (project_mode != 'manual') if require_video is None else bool(require_video)
+    pairs = [('image_workflow', values.get('image_workflow', 'qwen-image-21'))]
+    if check_video:
+        pairs.append(('video_workflow', values.get('video_workflow', 'wan22-i2v')))
+    for field, wid in pairs:
+        if not wid:
+            continue
+        entry = workflow_entry(wid, workflows)
+        if not entry:
+            continue
+        c = entry.get('constraints', {})
+        mult = int(c.get('multiple', 16))
+        max_w = int(c.get('max_width', 2048))
+        max_h = int(c.get('max_height', 2048))
+        label = entry.get('name', wid)
+        if width % mult or height % mult:
+            raise ValueError(
+                f'Resolution {width}×{height} must use multiples of {mult} for {label}.'
+            )
+        if width > max_w or height > max_h:
+            raise ValueError(
+                f'Resolution {width}×{height} exceeds {label} maximum {max_w}×{max_h}. '
+                f'Choose {max_w}×{max_h} or smaller in Production settings.'
+            )
+
+
+def preflight_scene_video(scene, project):
+    from .production import snapshot_for, video_variants
+    preflight_source = {
+        'id': '__preflight__',
+        'kind': 'image',
+        'scene_id': scene['id'],
+        'sha256': '0' * 64,
+    }
+    snap = snapshot_for(scene, project, 'video', preflight_source)
+    video_variants(snap, project)
+    return snap
+
+
+def storage_check():
+    root_dir = _root()
+    folders = storage.status()
+    by_id = {root['id']: root for root in folders['roots']}
+    reserve = float(settings.get('disk_reserve_gb', 5))
+    min_free = reserve * GIB + 256 * 1024 ** 2
+    checked_paths = []
+    for role in ('cache', 'images', 'videos', 'exports'):
+        route_id = folders['routes'].get(role)
+        if route_id:
+            root = by_id.get(route_id)
+            if not root or not root['available']:
+                return None, 'Reconnect the selected storage drive, or choose an available folder under Setup & downloads.'
+            storage.checked_root(route_id)
+            if root['free_bytes'] < min_free:
+                return None, f'Free at least 256 MB above the {reserve:g} GB studio reserve on each selected media drive.'
+            if role == 'exports':
+                checked_paths.append(str(Path(root['path']) / 'sceneflow' / 'exports'))
+        else:
+            free = shutil.disk_usage(root_dir).free
+            if free < min_free:
+                return None, f'Free at least 256 MB above the {reserve:g} GB studio reserve on the studio drive.'
+            if role == 'exports':
+                checked_paths.append(str(root_dir / 'projects'))
+    return checked_paths[0] if checked_paths else str(root_dir / 'projects'), None
+
+
+def set_run_reason(project_id, reason):
+    db = _db()
+    existing = db.one('SELECT started, paused_at FROM production_runs WHERE project_id=?', (project_id,))
+    started = existing['started'] if existing else now()
+    paused_at = existing['paused_at'] if existing else 0
+    db.execute(
+        'INSERT INTO production_runs VALUES(?,?,?,?) '
+        'ON CONFLICT(project_id) DO UPDATE SET reason=excluded.reason',
+        (project_id, started, reason, paused_at),
+    )
+
+
+def clear_run_reason(project_id):
+    _db().execute('UPDATE production_runs SET reason=NULL WHERE project_id=?', (project_id,))
+
+
+def unresolved_scene_issues(project_id):
+    """Return scenes whose automatic progression stopped due to failure or QA review."""
+    db = _db()
+    project = db.project(project_id)
+    from .production import current_source, current_video
+    failed = []
+    review = []
+    for scene in project['scenes']:
+        if scene['body'].get('disabled'):
+            continue
+        if current_video(scene):
+            continue
+        pending = db.one(
+            "SELECT 1 FROM jobs WHERE scene_id=? AND kind IN ('image','video','qa') "
+            "AND status IN ('queued','running','submitted','reconciling')",
+            (scene['id'],),
+        )
+        if pending:
+            continue
+        # Check whether the latest terminal attempt on the current stage failed or needs QA review.
+        stage_kind = 'video' if current_source(scene) and current_source(scene)['approved'] else 'image'
+        latest_stage = db.one(
+            'SELECT status, error, snapshot FROM jobs WHERE scene_id=? AND kind=? ORDER BY created DESC LIMIT 1',
+            (scene['id'], stage_kind),
+        )
+        if latest_stage and latest_stage['status'] == 'failed' and json.loads(latest_stage['snapshot']).get('scene_revision_id') == scene['revision_id']:
+            failed.append({'scene_id': scene['id'], 'title': scene['title'], 'error': latest_stage['error']})
+            continue
+        latest_qa_job = db.one(
+            "SELECT status, error, snapshot FROM jobs WHERE scene_id=? AND kind='qa' ORDER BY created DESC LIMIT 1",
+            (scene['id'],),
+        )
+        if latest_qa_job and latest_qa_job['status'] == 'failed' and json.loads(latest_qa_job['snapshot']).get('scene_revision_id') == scene['revision_id']:
+            failed.append({'scene_id': scene['id'], 'title': scene['title'], 'error': latest_qa_job['error']})
+            continue
+        for asset in scene['assets']:
+            if asset['approved']:
+                continue
+            meta = asset['metadata']
+            if meta.get('scene_revision_id') and meta.get('scene_revision_id') != scene['revision_id']:
+                continue
+            if meta.get('qa_needs_review') or meta.get('qa_error'):
+                review.append({
+                    'scene_id': scene['id'],
+                    'title': scene['title'],
+                    'asset_id': asset['id'],
+                    'reason': meta.get('qa_review_reason') or meta.get('qa_error') or 'AI quality check requested human review.',
+                })
+                break
+    return failed, review
+
+
+async def readiness(project_id=None, *, require_llm_if_empty=True, model_override=None, settings_override=None):
+    from .director import llm_models, model_details
+    from .production import current_source, current_video
+    from .resource_broker import required as broker_required
+
+    db = _db()
+    project = db.project(project_id) if project_id else None
+    config = {**(project['settings'] if project else {}), **(settings_override or {})}
+    scenes = [s for s in project['scenes'] if not s['body'].get('disabled')] if project else []
+
+    if project and scenes:
+        need_image_scenes = [s for s in scenes if not current_video(s) and not current_source(s)]
+        need_video_scenes = [s for s in scenes if not current_video(s)]
+        needs_generation = bool(need_image_scenes or need_video_scenes)
+        needs_planning = False
+    else:
+        need_image_scenes = []
+        need_video_scenes = []
+        needs_generation = True
+        needs_planning = bool(require_llm_if_empty)
+
+    async def probe_engine():
+        try:
+            address = comfy_setup.local_address(settings['comfy_url'])
+        except ValueError:
+            return None
+        return await comfy_setup.probe(address)
+
+    stats, hardware, svc = await asyncio.gather(
+        probe_engine(),
+        asyncio.to_thread(resources),
+        services(True),
+    )
+    comfy_connected = stats is not None
+    ollama_connected = bool(svc and svc.get('ollama', {}).get('connected'))
+
+    discovered = registry.list()
+    discovery_error = None
+    if comfy_connected and needs_generation:
+        try:
+            discovered = await registry.discover()
+        except (httpx.HTTPError, OSError, ValueError, ImportError) as exc:
+            discovery_error = str(exc)
+
+    engine = (
+        await comfy_setup.engine_status(info=registry.info if discovered else {}, connected=comfy_connected, stats=stats)
+        if needs_generation else {'models': [], 'download_bytes': 0}
+    )
+
+    checks = []
+
+    def add(identifier, label, state, detail, action=None):
+        entry = {'id': identifier, 'label': label, 'state': state, 'detail': detail}
+        if action:
+            entry['action'] = action
+        checks.append(entry)
+
+    # 1. ComfyUI engine
+    if not needs_generation:
+        add('engine', 'Local image and motion engine', 'ready', 'All enabled scenes already have current video clips.')
+    else:
+        add(
+            'engine',
+            'Local image and motion engine',
+            'ready' if comfy_connected else 'blocked',
+            'ComfyUI is connected on this PC.' if comfy_connected else 'Start or connect ComfyUI before Autopilot can render stills and video.',
+            None if comfy_connected else 'setup',
+        )
+
+    # 2. Hardware GPU + RAM
+    devices = (stats or {}).get('devices') or []
+    device = devices[0] if devices and isinstance(devices[0], dict) else {}
+    monitor = hardware.get('gpu') or {}
+    gpu_name = device.get('name') if comfy_connected else monitor.get('name')
+    gpu_total = monitor.get('total') or device.get('vram_total')
+    gpu_free = monitor.get('free')
+    reserve = max(2 * GIB, int(settings.get('vram_reserve_mb', 1800)) * 1024 ** 2)
+    width = int(config.get('width', 640))
+    height = int(config.get('height', 352))
+    frames = int(config.get('frames', 49))
+    heavy_profile = broker_required({'kind': 'video' if needs_generation else 'plan', 'snapshot': {'width': width, 'height': height, 'frames': frames}})
+    needed_vram = heavy_profile['gpu_free'] + reserve
+
+    if not isinstance(gpu_free, (int, float)):
+        add(
+            'gpu',
+            'Graphics card memory',
+            'blocked',
+            'Studio cannot measure free GPU memory from the NVIDIA driver. The queue requires readable VRAM telemetry.',
+            'settings',
+        )
+    elif gpu_total and gpu_total < needed_vram:
+        add(
+            'gpu',
+            'Graphics card memory',
+            'blocked',
+            f"{gpu_name or 'GPU'} has {gpu_total / GIB:.1f} GiB total VRAM, below the {needed_vram / GIB:.1f} GiB admission floor for {width}×{height}.",
+            'settings',
+        )
+    elif gpu_free < needed_vram:
+        add(
+            'gpu',
+            'Graphics card memory',
+            'warning',
+            f"{gpu_free / GIB:.1f} GiB VRAM free now ({needed_vram / GIB:.1f} GiB needed). Autopilot will wait until active GPU tasks unload.",
+        )
+    else:
+        add(
+            'gpu',
+            'Graphics card memory',
+            'ready',
+            f"{gpu_name or 'NVIDIA GPU'} · {gpu_free / GIB:.1f} GiB free / {(gpu_total or gpu_free) / GIB:.1f} GiB total.",
+        )
+
+    ram_avail = hardware.get('ram_available')
+    ram_total = hardware.get('ram_total', 0)
+    ram_need = heavy_profile['ram_free'] + GIB
+    if ram_total and ram_total < ram_need:
+        add('memory', 'System memory', 'blocked', f"{ram_total / GIB:.1f} GiB RAM installed; at least {ram_need / GIB:.1f} GiB is needed.")
+    elif ram_avail is not None and ram_avail < ram_need:
+        add('memory', 'System memory', 'warning', f"{ram_avail / GIB:.1f} GiB RAM available now ({ram_need / GIB:.1f} GiB needed). Autopilot will wait for memory headroom.")
+    else:
+        add('memory', 'System memory', 'ready', f"{(ram_avail or ram_total) / GIB:.1f} GiB system memory available.")
+
+    # 3. Workflows & model weights
+    if not needs_generation:
+        add('models', 'Image and video workflows', 'ready', 'Existing scene video clips will be reused.')
+    else:
+        required_wfs = set()
+        if not project or not scenes:
+            img_wf = config.get('image_workflow', 'qwen-image-21')
+            if config.get('reference_asset_ids') and img_wf == 'qwen-image-21':
+                img_wf = 'qwen-image-21-reference'
+            required_wfs.add(img_wf)
+            required_wfs.add(config.get('video_workflow', 'wan22-i2v'))
+        else:
+            from .continuity import visual_inputs
+            for s in need_image_scenes:
+                _, w_id, _ = visual_inputs(s, project, 'image')
+                required_wfs.add(w_id)
+            for s in need_video_scenes:
+                _, w_id, _ = visual_inputs(s, project, 'video')
+                required_wfs.add(w_id)
+        by_id = {w['id']: w for w in discovered}
+        incomplete = [m['name'] for m in engine.get('models', []) if m.get('incomplete')]
+        missing_wfs = [wid for wid in sorted(required_wfs) if by_id.get(wid, {}).get('status') != 'ready']
+        reasons = [r for wid in missing_wfs for r in by_id.get(wid, {}).get('reasons', [])]
+        if not comfy_connected:
+            add('models', 'Image and video workflows', 'blocked', 'Connect ComfyUI to verify image and video workflows.', 'setup')
+        elif discovery_error:
+            add('models', 'Image and video workflows', 'blocked', 'Could not inspect ComfyUI nodes: ' + discovery_error[:200], 'models')
+        elif incomplete:
+            add('models', 'Image and video workflows', 'blocked', f'Model file {incomplete[0]} is incomplete. Finish or replace it, then refresh ComfyUI.', 'setup')
+        elif missing_wfs:
+            detail = f"Unavailable workflow(s): {', '.join(missing_wfs)}." + (' ' + reasons[0][:200] if reasons else '')
+            add('models', 'Image and video workflows', 'blocked', detail, 'models')
+        else:
+            add('models', 'Image and video workflows', 'ready', f"Verified {', '.join(sorted(required_wfs))}.")
+
+    # 4. Story planning (when empty)
+    if needs_planning:
+        chosen_llm = model_override or config.get('llm') or ''
+        if project and not project['brief'].strip():
+            add('planning', 'Story brief & planner', 'blocked', 'Add a story description (or add scenes manually) before starting Autopilot.', 'storyboard')
+        elif not ollama_connected:
+            add('planning', 'Story brief & planner', 'blocked', 'Start Ollama with a local story model so Autopilot can plan your scenes.', 'director')
+        else:
+            try:
+                installed = [m for m in await llm_models() if 'completion' in m.get('capabilities', [])]
+            except Exception:
+                installed = []
+            if not installed:
+                add('planning', 'Story brief & planner', 'blocked', 'No local text-generation Ollama model is installed.', 'models')
+            elif chosen_llm:
+                try:
+                    info = await model_details(chosen_llm)
+                    if 'completion' not in info.get('capabilities', []):
+                        add('planning', 'Story brief & planner', 'blocked', f'Model {chosen_llm} does not support text generation.', 'settings')
+                    elif gpu_total and info['size'] + int(settings.get('vram_reserve_mb', 1800)) * 1024 ** 2 > gpu_total:
+                        add('planning', 'Story brief & planner', 'blocked', f'Selected planning model {chosen_llm} ({info["size"] / GIB:.1f} GiB) exceeds total GPU memory.', 'settings')
+                    else:
+                        add('planning', 'Story brief & planner', 'ready', f'Planning model {chosen_llm} is ready.')
+                except ValueError as err:
+                    add('planning', 'Story brief & planner', 'blocked', str(err), 'settings')
+            else:
+                add('planning', 'Story brief & planner', 'ready', f"Local planning model {installed[0]['name']} is available.")
+
+    # 5. Resolution, scenes, and downstream video preflight
+    try:
+        validate_resolution_for_workflows(config, 'automatic', discovered)
+        if project:
+            if scenes:
+                for s in scenes:
+                    if current_video(s):
+                        continue
+                    if not current_source(s):
+                        if not s['body'].get('image_prompt', '').strip():
+                            raise ValueError(f"Write a starting still prompt for {s['title']} first.")
+                        if not s['body'].get('video_prompt', '').strip():
+                            raise ValueError(f"Write a motion prompt for {s['title']} first.")
+                        if discovered:
+                            from .production import snapshot_for
+                            snapshot_for(s, project, 'image')
+                            preflight_scene_video(s, project)
+                    else:
+                        if not s['body'].get('video_prompt', '').strip():
+                            raise ValueError(f"Write a motion prompt for {s['title']} first.")
+                        if discovered:
+                            preflight_scene_video(s, project)
+            elif project['scenes'] and not scenes:
+                raise ValueError('All scenes are excluded. Enable at least one scene before starting Autopilot.')
+        add('scenes', 'Resolution & scene prompts', 'ready', f'{width}×{height} fits image and video workflows.')
+    except ValueError as err:
+        add('scenes', 'Resolution & scene prompts', 'blocked', str(err), 'storyboard' if scenes else 'settings')
+
+    # 6. AI QA (if enabled)
+    if config.get('qa_enabled'):
+        qa_model = config.get('qa_model') or ''
+        if not ollama_connected:
+            add('qa', 'AI Quality Control', 'blocked', 'AI Quality Control is enabled, but Ollama is not connected.', 'settings')
+        elif not qa_model:
+            add('qa', 'AI Quality Control', 'blocked', 'Select a local vision model (or Auto) for AI Quality Control, or turn AI QA off.', 'settings')
+        else:
+            try:
+                if qa_model == 'auto':
+                    vision = [m for m in await llm_models() if 'vision' in m.get('capabilities', []) and not m.get('remote_host')]
+                    if not vision:
+                        add('qa', 'AI Quality Control', 'blocked', 'No installed local vision model was found for AI Quality Control.', 'models')
+                    else:
+                        add('qa', 'AI Quality Control', 'ready', f"Auto vision QA will use {min(vision, key=lambda m: m['size'])['name']}.")
+                else:
+                    info = await model_details(qa_model)
+                    if 'vision' not in info.get('capabilities', []):
+                        add('qa', 'AI Quality Control', 'blocked', f'Model {qa_model} does not advertise vision support.', 'settings')
+                    else:
+                        add('qa', 'AI Quality Control', 'ready', f'Vision QA model {qa_model} is ready.')
+            except ValueError as err:
+                add('qa', 'AI Quality Control', 'blocked', str(err), 'settings')
+
+    # 7. Storage & MP4 exporter
+    try:
+        export_path, folder_error = await asyncio.to_thread(storage_check)
+    except (ValueError, OSError) as err:
+        export_path, folder_error = None, str(err)
+    add('storage', 'Project storage', 'blocked' if folder_error else 'ready', folder_error or f'Saving to {export_path}.', 'setup' if folder_error else None)
+
+    if config.get('auto_export', True):
+        try:
+            executable('ffmpeg')
+            executable('ffprobe')
+            add('exporter', 'MP4 exporter', 'ready', 'Local FFmpeg and FFprobe tools are available.')
+        except (ValueError, OSError):
+            add('exporter', 'MP4 exporter', 'blocked', 'FFmpeg/FFprobe tools are missing. Restore them in Setup or Settings before auto-exporting.', 'setup')
+
+    blockers = [c for c in checks if c['state'] == 'blocked']
+    warnings = [c for c in checks if c['state'] == 'warning']
+    return {
+        'ready': not blockers,
+        'checks': checks,
+        'blockers': blockers,
+        'warnings': warnings,
+        'needs_generation': needs_generation,
+        'needs_planning': needs_planning,
+    }
+
+
+async def start_autopilot(project_id, *, model=None, scene_count=None):
+    from .production import Dispatcher, pause, produce, update_job
+    from .routes_director import RequestAI, queue_ai
+
+    db = _db()
+    project = db.project(project_id)
+    if project['mode'] != 'automatic':
+        raise ValueError('Switch this project to Autopilot mode before starting Autopilot.')
+
+    active_job = db.one(
+        "SELECT id, kind, status, snapshot FROM jobs WHERE project_id=? AND status IN ('running','submitted','reconciling') LIMIT 1",
+        (project_id,),
+    )
+    if active_job:
+        snap = json.loads(active_job['snapshot'])
+        if active_job['kind'] == 'plan' and not (snap.get('auto_apply') and snap.get('auto_continue')):
+            raise ValueError('A manual scene-planning request is currently running. Apply or finish it before starting Autopilot.')
+        pause(project_id, False)
+        db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?', (project_id,))
+        clear_run_reason(project_id)
+        return {'started': True, 'already_running': True, 'job_id': active_job['id']}
+
+    report = await readiness(project_id, require_llm_if_empty=not project['scenes'], model_override=model)
+    if not report['ready']:
+        raise ValueError(report['blockers'][0]['detail'])
+
+    # Clear paused state and old run blockers before queuing work.
+    clear_run_reason(project_id)
+
+    if not project['scenes']:
+        pending_plan = db.one(
+            "SELECT id, status, snapshot FROM jobs WHERE project_id=? AND kind='plan' AND status IN ('queued','running','submitted','reconciling') LIMIT 1",
+            (project_id,),
+        )
+        if pending_plan:
+            snap = json.loads(pending_plan['snapshot'])
+            if snap.get('auto_apply') and snap.get('auto_continue'):
+                pause(project_id, False)
+                db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?', (project_id,))
+                return {'started': True, 'planning': True, 'job_id': pending_plan['id']}
+            if pending_plan['status'] == 'queued':
+                update_job(pending_plan['id'], 'superseded', finished=now())
+            else:
+                raise ValueError('A manual scene-planning request is already running. Apply or finish it before starting Autopilot.')
+
+        # Use an explicit model, project llm setting, or the first installed local completion model.
+        chosen_model = model or project['settings'].get('llm')
+        if not chosen_model:
+            from .director import llm_models
+            candidates = [m for m in await llm_models() if 'completion' in m.get('capabilities', [])]
+            if not candidates:
+                raise ValueError('Select an installed local planning model before starting Autopilot.')
+            chosen_model = candidates[0]['name']
+        count = int(scene_count or project['settings'].get('scene_count') or 4)
+        count = max(1, min(40, count))
+        queued = queue_ai(
+            project_id,
+            RequestAI(model=chosen_model, scene_count=count, auto_apply=True, auto_continue=True),
+            'plan',
+        )
+        return {'started': True, 'planning': True, **queued}
+
+    dispatcher = Dispatcher()
+    pause(project_id, False)
+    db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?', (project_id,))
+    await dispatcher.reuse_completed(project_id)
+    await queue_missing_automatic_qa(project_id)
+    result = produce(project_id, 'all')
+    await dispatcher.maybe_export(project_id)
+    await dispatcher.maybe_partial(project_id)
+    await dispatcher.check_autopilot_settled(project_id)
+    return {'started': True, 'planning': False, **result}
+
+
+async def queue_missing_automatic_qa(project_id):
+    """Queue automatic QA for an unapproved current still/video that lacks a QA decision."""
+    from .production import current_source, current_video
+    from .quality import queue_review
+
+    db = _db()
+    project = db.project(project_id)
+    config = project['settings']
+    if project['mode'] == 'manual' or not config.get('qa_enabled') or not config.get('qa_auto', True):
+        return
+    for scene in project['scenes']:
+        if scene['body'].get('disabled'):
+            continue
+        for kind, getter in (('image', current_source), ('video', current_video)):
+            mode = config.get(f'qa_{kind}_mode', 'every')
+            if mode == 'off':
+                continue
+            asset = getter(scene)
+            if not asset or asset['approved']:
+                continue
+            reviewed = db.one('SELECT 1 FROM qa WHERE asset_id=? LIMIT 1', (asset['id'],))
+            pending = db.one(
+                "SELECT 1 FROM jobs WHERE scene_id=? AND kind='qa' AND json_extract(snapshot,'$.asset_id')=? "
+                "AND status IN ('queued','running','submitted','reconciling') LIMIT 1",
+                (scene['id'], asset['id']),
+            )
+            if not reviewed and not pending:
+                try:
+                    await queue_review(asset['id'], automatic=True)
+                except Exception as err:
+                    meta = dict(asset['metadata'])
+                    meta['qa_error'] = 'Visual QA is unavailable: ' + str(err)[:400] + '. Manual approval remains available.'
+                    db.execute('UPDATE assets SET metadata=? WHERE id=?', (encode(meta), asset['id']))

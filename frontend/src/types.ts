@@ -78,6 +78,14 @@ export interface Workflow {
   status: string;
   reasons: string[];
   capabilities: Record<string, any>;
+  constraints?: {
+    multiple?: number;
+    max_width?: number;
+    max_height?: number;
+    max_frames?: number;
+    frames_multiple?: number;
+    frames_offset?: number;
+  };
   tested?: boolean;
   graph?: any;
   mappings?: any;

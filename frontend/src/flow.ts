@@ -1,4 +1,5 @@
-import type { Project, Scene, Job } from "./types";
+import { hasCurrentExport, productionState } from "./production-state.ts";
+import type { Project, Job, Scene } from "./types";
 export const STEPS = [
   ["Storyboard", "Story"],
   ["Image Studio", "Look & photos"],
@@ -29,7 +30,17 @@ export const currentPhoto = (s: Scene) =>
 export const currentClip = (s: Scene) => !!clip(s) && s.video_current !== false;
 const hasImportedFootage = (s: Scene) =>
   currentClip(s) && clip(s)?.metadata?.provenance === "user_import";
-export function nextStep(project: Project, jobs: Job[], canPlan=true) {
+
+export interface NextStepGuidance {
+  page: string;
+  label: string;
+  detail: string;
+  actionKind?: "navigate" | "start_autopilot" | "add_scene" | "director";
+  sceneId?: string;
+  assetId?: string;
+}
+
+export function nextStep(project: Project, jobs: Job[], canPlan = true): NextStepGuidance {
   const scenes = project.scenes.filter((s) => !s.body.disabled);
   const pending = jobs.some(
     (j) =>
@@ -39,10 +50,101 @@ export function nextStep(project: Project, jobs: Job[], canPlan=true) {
   if (pending)
     return {
       page: "Generation Queue",
-      label: "See progress",
+      label: project.mode === "automatic" ? "Autopilot is running" : "See progress",
       detail:
-        "Your requested work is in Activity. You can keep editing other scenes.",
+        project.mode === "automatic"
+          ? "Autopilot is moving through the stages locally. Follow live progress in Activity."
+          : "Your requested work is in Activity. You can keep editing other scenes.",
+      actionKind: "navigate",
     };
+  if (project.mode === "automatic") {
+    const status = productionState(project, jobs, { paused: 0, auto_run: 1 });
+    if (status.failedJob || jobs.some((j) => j.project_id === project.id && j.status === "needs_attention")) {
+      return {
+        page: "Generation Queue",
+        label: "Review stopped task",
+        detail: status.detail,
+        actionKind: "navigate",
+      };
+    }
+    if (status.qaIssue) {
+      const targetPage = status.qaIssue.asset.kind === "video" ? "Video Studio" : "Image Studio";
+      return {
+        page: targetPage,
+        label: "Review flagged scene",
+        detail: `${status.qaIssue.scene.title}: ${status.qaIssue.reason}`,
+        actionKind: "navigate",
+        sceneId: status.qaIssue.scene.id,
+        assetId: status.qaIssue.asset.id,
+      };
+    }
+    const awaiting = jobs.find((j) => j.project_id === project.id && j.status === "awaiting_review");
+    if (awaiting) {
+      return {
+        page: awaiting.kind === "video" && awaiting.snapshot?.source_asset_id ? "Image Studio" : "Generation Queue",
+        label: "Review waiting task",
+        detail: awaiting.error || "Review the waiting task to continue Autopilot.",
+        actionKind: "navigate",
+        sceneId: awaiting.scene_id || undefined,
+      };
+    }
+    if (!scenes.length) {
+      if (project.brief?.trim() && canPlan) {
+        return {
+          page: "Storyboard",
+          label: "Start Autopilot",
+          detail: "Autopilot will plan your scenes, render stills and motion clips, arrange the timeline, and export an MP4.",
+          actionKind: "start_autopilot",
+        };
+      }
+      if (!canPlan) {
+        return {
+          page: "Storyboard",
+          label: "Add your first scene",
+          detail: "Add scenes manually (or connect a local story model in Ollama), then start Autopilot.",
+          actionKind: "add_scene",
+        };
+      }
+      return {
+        page: "AI Director",
+        label: "Describe your story",
+        detail: "Write what happens in your video or add a scene, then start Autopilot.",
+        actionKind: "director",
+      };
+    }
+    const allFinished = scenes.every((s) => currentClip(s) && clip(s)?.approved);
+    if (allFinished) {
+      if (hasCurrentExport(project, jobs)) {
+        return {
+          page: "Exports",
+          label: "Download finished video",
+          detail: "Autopilot finished your MP4 export. Watch or download it in Save video.",
+          actionKind: "navigate",
+        };
+      }
+      if (project.settings?.auto_export === false) {
+        return {
+          page: project.timeline?.clips?.length ? "Exports" : "Timeline",
+          label: project.timeline?.clips?.length ? "Save my video" : "Arrange my video",
+          detail: "All clips are approved. Auto-export is off; arrange and save your MP4 when ready.",
+          actionKind: "navigate",
+        };
+      }
+      return {
+        page: "Exports",
+        label: "Continue Autopilot to MP4",
+        detail: "All clips are ready. Start Autopilot to build the timeline and export your finished MP4.",
+        actionKind: "start_autopilot",
+      };
+    }
+    const hasProgress = scenes.some((s) => currentPhoto(s) || currentClip(s));
+    return {
+      page: "Storyboard",
+      label: hasProgress ? "Continue Autopilot" : "Start Autopilot",
+      detail: "Runs all remaining stages automatically through finished MP4 export.",
+      actionKind: "start_autopilot",
+    };
+  }
   if (!scenes.length)
     return {
       page: "Storyboard",
