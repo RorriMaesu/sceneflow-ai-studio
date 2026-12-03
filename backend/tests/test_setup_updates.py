@@ -8,6 +8,17 @@ from update_package import digest,validate,extract,allowed
 from apply_update import apply,main as recover
 
 
+def test_windows_release_carries_only_the_curated_tutorial_media_directories():
+    for folder in ('frontend/public', 'frontend/dist'):
+        assert allowed(folder + '/tutorial/after-hours-wide-2.mp4')
+        assert allowed(folder + '/tutorial/clock.jpg')
+        assert allowed(folder + '/fonts/Manrope.ttf')
+        assert not allowed(folder + '/exports/after-hours-wide-2.mp4')
+        assert not allowed(folder + '/tutorial/private/clips.mp4')
+        assert not allowed(folder + '/tutorial/../projects/movie.mp4')
+        assert not allowed(folder + '/fonts/external.ttf')
+
+
 def test_complete_tool_setup_review_is_bound_to_its_browser(connected,monkeypatch):
     _,_,store=connected;tool_setup.migrate()
     value={'pack_id':'music','runtime_id':'music','runtime_hash':'recipe','models':[]}
@@ -97,6 +108,60 @@ def test_changed_dependencies_or_staged_files_do_not_replace_the_app(tmp_path):
     (stage/'backend/run.py').write_text('tampered')
     with pytest.raises(ValueError,match='checksum'):validate(stage)
 
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_inventory_and_obsolete_assets_follow_update_and_rollback(tmp_path, legacy):
+    from apply_update import check_rollback, finish_legacy_update, rollback
+    import shutil
+    root, stage, plan = installed(tmp_path)
+    older = release(root, '1.0.0')
+    dist = root / 'frontend/dist'
+    for name in ('retired.js', 'edited.css'):
+        path = dist / name
+        path.write_text('original')
+        older['files'].append({'path': path.relative_to(root).as_posix(), 'bytes': 8, 'sha256': digest(path)})
+    manifest = root / 'release-manifest.json'
+    manifest.write_text(json.dumps(older))
+    original_manifest = manifest.read_bytes()
+    (dist / 'edited.css').write_text('custom')
+    (dist / 'my-file.js').write_text('unmanaged')
+    if legacy:
+        # A 0.24 updater copied the new config, then launched the new code with its old manifest.
+        path = 'backend/studio/config.py'
+        backup = Path(plan['backup']) / 'files' / path
+        backup.parent.mkdir(parents=True)
+        shutil.copy2(root / path, backup)
+        shutil.copy2(stage / path, root / path)
+        plan.update(state='applied',journal=[{'path':path,'existed':True,'old_sha256':digest(backup)}])
+        finish_legacy_update(root,plan)
+    else:
+        apply(root, plan, probe=lambda *_: None)
+    assert manifest.read_bytes() == (stage / manifest.name).read_bytes()
+    assert not (dist / 'retired.js').exists() and (dist / 'edited.css').read_text() == 'custom'
+    assert (dist / 'my-file.js').read_text() == 'unmanaged'
+    (dist / 'retired.js').write_text('new user content')
+    with pytest.raises(ValueError, match='source changed'):
+        check_rollback(root, plan)
+    (dist / 'retired.js').unlink()
+    check_rollback(root, plan)
+    rollback(root, plan)
+    assert manifest.read_bytes() == original_manifest and (dist / 'retired.js').read_text() == 'original'
+    assert (dist / 'edited.css').read_text() == 'custom' and (dist / 'my-file.js').read_text() == 'unmanaged'
+
+def test_offline_runtime_must_match_the_staged_update(tmp_path):
+    from update_package import check_runtime_locks
+    root,stage,_=installed(tmp_path)
+    runtime=root/'tools/sceneflow-base/python.exe'
+    runtime.parent.mkdir(parents=True)
+    runtime.touch()
+    for folder in [root,stage]:
+        pins=folder/'backend/runtime-locks/windows-studio-cp313.txt'
+        pins.parent.mkdir()
+        pins.write_text('fastapi==0.162.0')
+    check_runtime_locks(root,stage)
+    pins.write_text('fastapi==1.0.0')
+    with pytest.raises(ValueError,match='dependencies'):
+        check_runtime_locks(root,stage)
 
 @pytest.mark.parametrize('name',['../projects/story.txt','config/settings.json','models/model.bin','frontend/dist/../../config/token.json','C:/Windows/test','backend/studio/__pycache__/code.pyc'])
 def test_update_archive_cannot_touch_private_or_external_paths(tmp_path,name):

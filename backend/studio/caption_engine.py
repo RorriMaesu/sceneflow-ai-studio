@@ -45,7 +45,7 @@ def installed(pack_id):
 
 def queue(project_id,body):
     from .production import queue_snapshot
-    migrate();db.project(project_id)
+    migrate();project=db.project(project_id)
     asset=db.one("SELECT * FROM assets WHERE id=? AND project_id=? AND kind IN ('audio','video','export')",(body['asset_id'],project_id))
     if not asset:raise ValueError('Choose a recording from this sequence.')
     metadata=json.loads(asset['metadata']);is_music=metadata.get('role')=='music'
@@ -59,11 +59,21 @@ def queue(project_id,body):
         timing=True
         if body.get('language','English') not in ALIGN_LANGUAGES:raise ValueError('Choose a supported spoken-word timing language.')
     track=None
-    if body.get('track_id'):
-        track=next((t for t in db.project(project_id)['timeline'].get('audio',[]) if t['id']==body['track_id'] and t['asset_id']==asset['id']),None)
+    timeline=project['timeline']
+    tracks=timeline.get('audio',[])
+    index=body.get('track_index')
+    if (index is not None or body.get('timeline_revision') is not None) and body.get('timeline_revision')!=timeline['revision']:
+        raise Conflict('The saved edit changed. Review the placement and its times before starting captions.')
+    if index is not None:
+        if 0<=index<len(tracks):
+            track=tracks[index]
+        if not track or track.get('asset_id')!=asset['id'] or track.get('id')!=body.get('track_id'):
+            raise ValueError('Choose the matching audio placement in the saved edit.')
+    elif body.get('track_id'):
+        track=next((t for t in tracks if t.get('id')==body['track_id'] and t.get('asset_id')==asset['id']),None)
         if not track:raise ValueError('Choose an audio track in the saved edit.')
     start=float(track.get('trim_in',0)) if track else 0.
-    end=float(track['trim_out']) if track else metadata['duration'];seconds=end-start
+    end=float(track.get('trim_out',metadata['duration'])) if track else metadata['duration'];seconds=end-start
     offset=float(track.get('start',0)) if track else 0.
     if not .1<seconds<=1800 or mode=='align' and seconds>60:raise ValueError('Use recognition recordings up to 30 minutes, or known-speech alignment clips up to one minute. Trim a track or split longer audio.')
     if body.get('test') and seconds>30:
@@ -124,7 +134,7 @@ async def execute(job,snapshot):
     if snapshot.get('expected_text'):
         norm=lambda text:re.findall(r'\w+',text.casefold())
         similarity=difflib.SequenceMatcher(None,norm(snapshot['expected_text']),norm(' '.join(i['text'] for i in items))).ratio()
-    source_info={'kind':'native_qwen_captions','source_asset_id':asset['id'],'source_sha256':asset['sha256'],'offset':snapshot['offset'],'word_timing':bool(words),'words':words,'note':draft['timing_note'],'expected_text_similarity':similarity}
+    source_info={'kind':'native_qwen_captions','source_asset_id':asset['id'],'source_sha256':asset['sha256'],'offset':snapshot['offset'],'range_end':snapshot['offset']+snapshot['seconds'],'word_timing':bool(words),'words':words,'note':draft['timing_note'],'expected_text_similarity':similarity}
     proposal=uid()
     db.execute('INSERT INTO caption_proposals VALUES(?,?,?,?,?,?,?,?)',(proposal,job['project_id'],job['id'],snapshot['caption_revision'],encode(items),encode(source_info),'pending',now()))
     if snapshot['test'] and (similarity is None or similarity>=.85):
@@ -137,6 +147,8 @@ class Request(BaseModel):
     model_config=ConfigDict(extra='forbid')
     asset_id:str
     track_id:str|None=None
+    track_index:int|None=Field(default=None,ge=0)
+    timeline_revision:int|None=Field(default=None,ge=0)
     mode:str=Field(default='transcribe',pattern='^(transcribe|align)$')
     word_timing:bool=True
     text:str=Field(default='',max_length=6000)
@@ -148,11 +160,48 @@ async def tools(session=Depends(require_session)):
     return {'runtime_ready':bool(runtime()),'captions_ready':bool(qualification('captions')),'alignment_ready':bool(qualification('alignment')),'alignment_languages':ALIGN_LANGUAGES,'lip_sync_ready':False,'lip_sync_note':'Face lip-sync and singing mouth animation are not set up on this PC. Voice-over, song timing and captions remain available.'}
 @router.post('/projects/{identifier}/captions/recognize')
 async def recognize(identifier:str,body:Request,session=Depends(require_session)):return await asyncio.to_thread(queue,identifier,body.model_dump())
+class ApplyProposal(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    whole_track: bool = False
+
+
+def outside_caption_range(items, start, end):
+    kept = []
+    for cue in items:
+        if cue['end'] <= start or cue['start'] >= end:
+            kept.append(cue)
+            continue
+        # A partly replaced script line should no longer follow a whole-line retime.
+        fragment = {key: val for key, val in cue.items() if key != 'script_line_id'}
+        if cue['start'] < start:
+            kept.append({**fragment, 'end': start})
+        if cue['end'] > end:
+            kept.append({**fragment, 'start': end})
+    return kept
+
+
 @router.post('/projects/{identifier}/captions/proposals/{proposal_id}/apply')
-async def apply(identifier:str,proposal_id:str,session=Depends(require_session)):
-    migrate();proposal=db.one("SELECT * FROM caption_proposals WHERE id=? AND project_id=? AND status='pending'",(proposal_id,identifier))
-    if not proposal:raise KeyError('Caption draft not found')
-    value=music_planning.save_captions(identifier,proposal['base_revision'],json.loads(proposal['body']),json.loads(proposal['source']))
-    db.execute("UPDATE caption_proposals SET status='applied' WHERE id=?",(proposal_id,))
-    db.execute("UPDATE caption_proposals SET status='superseded' WHERE project_id=? AND status='pending' AND base_revision<?",(identifier,value['revision']))
-    return value
+async def apply(identifier:str,proposal_id:str,session=Depends(require_session),body:ApplyProposal|None=None):
+    migrate()
+    with db.transaction():
+        proposal=db.one("SELECT * FROM caption_proposals WHERE id=? AND project_id=? AND status='pending'",(proposal_id,identifier))
+        if not proposal:
+            raise KeyError('Caption draft not found')
+        items = json.loads(proposal['body'])
+        source = json.loads(proposal['source'])
+        old = music_planning.captions(identifier)
+        if not items:
+            raise ValueError('This draft contains no captions.')
+        if not body or not body.whole_track:
+            start = source.get('offset', min(c['start'] for c in items))
+            end = max(source.get('range_end', 0), max(c['end'] for c in items))
+            kept = outside_caption_range(old['items'], start, end)
+            items = kept + items
+            previous = old['source']
+            if kept:
+                source['sync_line_updates'] = bool(previous.get('sync_line_updates') or previous.get('kind') == 'recorded_script')
+                source['words'] = sorted(outside_caption_range(previous.get('words', []), start, end) + source.get('words', []), key=lambda w:w['start'])
+        value=music_planning.save_captions(identifier,proposal['base_revision'],items,source)
+        db.execute("UPDATE caption_proposals SET status='applied' WHERE id=?",(proposal_id,))
+        db.execute("UPDATE caption_proposals SET status='superseded' WHERE project_id=? AND status='pending' AND base_revision<?",(identifier,value['revision']))
+        return value

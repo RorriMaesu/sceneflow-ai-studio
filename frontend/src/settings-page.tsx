@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { request, useConnection } from "./api";
 import { NotificationSettings } from "./studio-care";
 import { MaintenancePanel } from "./maintenance-panel";
@@ -21,8 +21,19 @@ export function FriendlySettings({
     [ollama, setOllama] = useState(
       data?.settings.ollama_url || "http://127.0.0.1:11434",
     ),
-    [code, setCode] = useState(""),
+    [invite, setInvite] = useState<{link: string; expires: number} | null>(null),
+    [copyMessage, setCopyMessage] = useState(""),
     [diagnostics, setDiagnostics] = useState<any>();
+  const session = useConnection(s => s.token);
+  useEffect(() => { setInvite(null); setCopyMessage(""); }, [session]);
+  useEffect(() => {
+    if (!invite) return;
+    const timer = window.setTimeout(() => {
+      setInvite(null);
+      setCopyMessage("The link expired. Create a new one when you need it.");
+    }, Math.max(0, invite.expires - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [invite]);
   return (
     <section className="friendly-settings">
       <h1>Settings</h1>
@@ -63,37 +74,33 @@ export function FriendlySettings({
         <h2>Your local connection</h2>
         <p>
           {data
-            ? "Connected to your studio on this computer."
-            : "Start START_STUDIO.bat on your PC, then connect this browser."}
+            ? "Connected. To use another browser on this PC, create a private, one-use link."
+            : "Open your SceneFlow shortcut on this PC. The browser it opens connects automatically."}
         </p>
         <div className="button-row">
-          <button className="button" onClick={onPair}>
-            {data ? "Pair a browser" : "Connect this browser"}
-          </button>
-          {data && (
-            <button
-              className="button"
-              onClick={() =>
-                act(
-                  async () =>
-                    setCode((await request("/api/session/pair-code", {})).code),
-                  "A one-use code is ready below.",
-                )
-              }
-            >
-              Create a code for another browser
-            </button>
-          )}
+          {!data && <button className="button" onClick={onPair}>Connect this browser</button>}
+          {data && <button className="button" onClick={() => act(async () => {
+            const { code, expires_in } = await request("/api/session/pair-code", {});
+            const link = new URL("/", useConnection.getState().url);
+            link.hash = new URLSearchParams({ pair: code }).toString();
+            setInvite({link: link.href, expires: Date.now() + (expires_in || 600) * 1000});
+            setCopyMessage("");
+          }, "Your one-use link is ready below.")}>Create a connection link</button>}
           <button className="button" onClick={() => go("Help")}>
             Help me connect
           </button>
         </div>
-        {code && (
-          <p className="pair-code">
-            One-use code: <strong>{code}</strong> · expires in 10 minutes. Keep
-            it private.
-          </p>
-        )}
+        {invite && data && <div className="pair-invitation">
+          <label>Private connection link<input readOnly value={invite.link} onFocus={e => e.currentTarget.select()} /></label>
+          <p>Paste this link into the address bar of another browser on this PC. It works once and expires in 10 minutes.</p>
+          <button className="button" onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(invite.link);
+              setCopyMessage("Link copied. Open the other browser and paste it in its address bar.");
+            } catch { setCopyMessage("Select the link above and press Ctrl+C to copy it."); }
+          }}>Copy link</button>
+        </div>}
+        {data && copyMessage && <p role="status">{copyMessage}</p>}
         <details>
           <summary>Advanced connection addresses</summary>
           <label>

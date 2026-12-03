@@ -1,5 +1,6 @@
 """Shows and films contain bounded sequence projects; legacy projects retain their IDs."""
 import json
+from uuid import UUID
 import httpx
 from fastapi import APIRouter,Depends
 from pydantic import BaseModel,ConfigDict,Field
@@ -59,6 +60,7 @@ def _episode(con,production,season,number,title,summary,start_state='',end_state
 class Strict(BaseModel):
     model_config=ConfigDict(extra='forbid')
 class NewProduction(Strict):
+    request_id: UUID | None = None
     title:str=Field(min_length=1,max_length=160)
     purpose:str=Field(pattern='^(series|movie|music_video)$')
     brief:str=Field(default='',max_length=12000)
@@ -104,12 +106,14 @@ async def current(identifier:str,session=Depends(require_session)):
 @router.post('/productions')
 async def create(body:NewProduction,session=Depends(require_session)):
     migrate()
-    root=db.create_project(body.title,body.brief,'manual',{'production_root':True,'production_purpose':body.purpose,'auto_export':False})
-    identifier=uid()
-    with db.connect(True) as con:
+    def create_with_root(con):
+        root=db.create_project(body.title,body.brief,'manual',{'production_root':True,'production_purpose':body.purpose,'auto_export':False})
+        identifier=uid()
         con.execute('UPDATE projects SET archived=1 WHERE id=?',(root['id'],))
         con.execute('INSERT INTO productions VALUES(?,?,?,?,?,?,?,?,?)',(identifier,body.title,body.purpose,body.brief,'',1,root['id'],now(),now()))
         if body.purpose=='music_video':_episode(con,{'id':identifier,'title':body.title,'root_project_id':root['id']},1,1,'Main video',body.brief)
+        return identifier
+    identifier = db.create_once(body.request_id, 'production', body.model_dump(exclude={'request_id'}), create_with_root)
     return get(identifier)
 @router.patch('/productions/{identifier}/canon')
 async def canon(identifier:str,body:Canon,session=Depends(require_session)):
@@ -174,7 +178,7 @@ async def execute_outline(job,snapshot):
     from .production import update_job
     production=get(snapshot['production_id'])
     if job['project_id']!=production['root_project_id']:raise ValueError('The outline belongs to a different production.')
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
         if reason:=await prepare_gpu(client,snapshot['model']):
             update_job(job['id'],'queued',error=reason);return
         update_job(job['id'],'running',started=now(),error=None)

@@ -15,6 +15,10 @@ def allowed(value):
     if p.parts[0]=='docs':return len(p.parts)==2 and p.suffix=='.md'
     if p.parts[0]=='frontend':
         if len(p.parts)==2:return p.name in {'package.json','package-lock.json','vite.config.ts','tsconfig.json','.env.production','index.html'}
+        if len(p.parts)==4 and p.parts[1] in {'public','dist'}:
+            if p.parts[2]=='tutorial' and p.suffix in {'.jpg','.mp4'}:
+                return bool(re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*\.(?:jpg|mp4)',p.name))
+            if p.parts[2]=='fonts' and p.name=='Manrope.ttf':return True
         return p.parts[1] in {'dist','src','public'} and p.suffix.lower() in {'.html','.js','.css','.json','.tsx','.ts','.woff2','.txt','.svg','.png','.ico'}
     return False
 
@@ -32,6 +36,15 @@ def safe(root,value):
 
 def digest(path):
     with Path(path).open('rb') as source:return hashlib.file_digest(source,'sha256').hexdigest()
+
+def check_runtime_locks(installed, staged):
+    locks = ['backend/bootstrap-lock.txt']
+    if (Path(installed) / 'tools/sceneflow-base/python.exe').is_file():
+        locks.append('backend/runtime-locks/windows-studio-cp313.txt')
+    for name in locks:
+        before, after = Path(installed) / name, Path(staged) / name
+        if not before.is_file() or not after.is_file() or digest(before) != digest(after):
+            raise ValueError('This release changes Studio program dependencies. Use the Windows installer for this release.')
 
 def version(value):
     if not re.fullmatch(r'\d+\.\d+\.\d+',value):raise ValueError('Choose a stable numbered Studio release.')

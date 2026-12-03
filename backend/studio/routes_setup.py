@@ -21,6 +21,10 @@ class Routes(Strict):
     routes: dict[str, str]
 
 
+class FinishSetup(Strict):
+    use_recommended: bool = False
+
+
 class Quote(Strict):
     root_id: str | None = None
 
@@ -28,6 +32,55 @@ class Quote(Strict):
 class Install(Strict):
     quote_id: str
     confirm: bool = False
+
+
+class ComfyAddress(Strict):
+    address: str = Field(min_length=1, max_length=260)
+
+
+@router.get('/comfy')
+async def comfy_status(session=Depends(require_session)):
+    from .comfy_setup import engine_status
+    return await engine_status()
+
+
+@router.post('/comfy/connect')
+async def comfy_connect(body: ComfyAddress, session=Depends(require_session)):
+    from .comfy_setup import connect
+    return await connect(body.address)
+
+
+@router.post('/comfy/choose-folder')
+async def comfy_folder(session=Depends(require_session)):
+    from .comfy_setup import choose_installation, engine_status
+    selected = await asyncio.to_thread(choose_installation)
+    return {'selected': selected, 'engine': await engine_status()}
+
+
+@router.post('/comfy/start')
+async def comfy_start(session=Depends(require_session)):
+    from .comfy_setup import start_engine
+    return await start_engine()
+
+
+@router.post('/comfy/models/review')
+async def comfy_review(session=Depends(require_session)):
+    from .comfy_downloads import review
+    return await review(session)
+
+
+@router.post('/comfy/models/download')
+async def comfy_download(body: Install, session=Depends(require_session)):
+    from .comfy_downloads import start
+    if not body.confirm:
+        raise ValueError('Review the files, size and destination before downloading.')
+    return await asyncio.to_thread(start, body.quote_id, session)
+
+
+@router.get('/comfy/models/download')
+async def comfy_download_status(session=Depends(require_session)):
+    from .comfy_downloads import latest
+    return {'job': latest()}
 
 
 @router.get('')
@@ -62,8 +115,10 @@ async def routes(body: Routes, session=Depends(require_session)):
 
 
 @router.post('/finish')
-async def finish(session=Depends(require_session)):
+async def finish(body: FinishSetup | None = None, session=Depends(require_session)):
     current = storage.status()
+    if body and body.use_recommended and len(current['routes']) < len(storage.ROLES):
+        current = await asyncio.to_thread(storage.recommended, fill_missing=True)
     if not current['routes'] or any(not r['available'] for r in current['roots'] if r['id'] in current['routes'].values()):
         raise ValueError('Choose available storage folders before finishing setup.')
     save_settings({'setup_complete': True})
@@ -95,15 +150,19 @@ async def pause_download(identifier: str, session=Depends(require_session)):
 
 @router.post('/downloads/{identifier}/resume')
 async def resume_download(identifier: str, session=Depends(require_session)):
+    from . import comfy_downloads
     row = db.one('SELECT * FROM model_downloads WHERE id=?', (identifier,))
     if not row or row['status'] not in ('paused', 'failed'):
         raise ValueError('Choose a paused or failed download.')
     body = json.loads(row['body'])
-    value = model_library.pack(row['pack_id'])
-    if model_library.manifest_hash(value) != body['manifest_hash']:
-        raise ValueError('This pack changed. Review a new download first.')
+    if row['pack_id'] == comfy_downloads.PACK:
+        await asyncio.to_thread(comfy_downloads.check_resume, row, body)
+    else:
+        value = model_library.pack(row['pack_id'])
+        if model_library.manifest_hash(value) != body['manifest_hash']:
+            raise ValueError('This pack changed. Review a new download first.')
+        storage.require_space(model_library.install_path(value, row['root_id']), max(0, row['bytes_total'] - row['bytes_done']))
     body['session'] = session['hash']
-    storage.require_space(model_library.install_path(value, row['root_id']), max(0, row['bytes_total'] - row['bytes_done']))
     db.execute("UPDATE model_downloads SET status='queued',cancel_requested=0,error=NULL,body=?,updated=? WHERE id=?", (json.dumps(body), now(), identifier))
     return {'resumed': True}
 

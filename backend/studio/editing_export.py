@@ -11,6 +11,51 @@ from .media import add_asset,asset_path,executable,probe,run_tool
 from .store import db
 
 
+def disable_mp4_subtitle_by_default(path):
+    """The MOV muxer enables a lone subtitle track even with -disposition:s:0 0."""
+    def children(file, start, end):
+        while start < end:
+            file.seek(start)
+            header = file.read(8)
+            if len(header) != 8:
+                raise ValueError('Incomplete MP4 box header.')
+            size = int.from_bytes(header[:4], 'big')
+            payload = start + 8
+            if size == 1:
+                size = int.from_bytes(file.read(8), 'big')
+                payload += 8
+            stop = start + size if size else end
+            if not payload <= stop <= end:
+                raise ValueError('Invalid MP4 box size.')
+            yield header[4:], payload, stop
+            start = stop
+
+    def child(file, parent, name):
+        return next(((a, b) for k, a, b in children(file, *parent) if k == name), None)
+
+    with path.open('r+b') as file:
+        movie = child(file, (0, path.stat().st_size), b'moov')
+        for kind, start, end in children(file, *(movie or (0, 0))):
+            if kind != b'trak':
+                continue
+            media = child(file, (start, end), b'mdia')
+            handler = child(file, media or (0, 0), b'hdlr')
+            if not handler or handler[1] - handler[0] < 12:
+                continue
+            file.seek(handler[0] + 8)
+            if file.read(4) not in (b'sbtl', b'subt', b'text'):
+                continue
+            header = child(file, (start, end), b'tkhd')
+            if not header or header[1] - header[0] < 4:
+                raise ValueError('Incomplete MP4 subtitle track header.')
+            file.seek(header[0] + 3)
+            flags = file.read(1)[0]
+            file.seek(header[0] + 3)
+            file.write(bytes([flags & ~1]))
+            return
+    raise ValueError('The requested optional subtitle track was missing from the MP4.')
+
+
 def verified_source(item):
     path=asset_path(item['asset_id'])
     with path.open('rb') as file:
@@ -171,7 +216,8 @@ def render(job,snapshot):
                 fade_in=min(float(track.get('fade_in',0)),span);fade_out=min(float(track.get('fade_out',0)),span)
                 if fade_in:chain+=f',afade=t=in:d={fade_in}'
                 if fade_out:chain+=f',afade=t=out:st={span-fade_out}:d={fade_out}'
-                chain+=f',adelay={round(start*1000)}:all=1'
+                # The mix runs at 48 kHz. A 24 fps cut is 2,000 samples, rarely an integer millisecond.
+                chain+=f',adelay={round(start*48000)}S:all=1'
                 if track.get('duck') and track.get('role')=='music' and voice_intervals:
                     condition='+'.join(f'between(t\\,{a}\\,{b})' for a,b in voice_intervals)
                     chain+=f",volume='if({condition}\\,0.3\\,1)':eval=frame"
@@ -179,6 +225,8 @@ def render(job,snapshot):
                 has_audio=has_audio or not track.get('mute')
             final=offset+len(batch)==len(tracks)
             tail=',alimiter=limit=0.95' if final else ''
+            if final and settings.get('preserve_mix_timing'):
+                tail+=':level=0:latency=1'
             filters.append(''.join(labels)+f'amix=inputs={len(labels)}:duration=first:normalize=0'+tail+'[mix]')
             output=root/f'mix-{offset:04d}.wav';script=root/'audio.filters';script.write_text(';'.join(filters),encoding='utf-8')
             ffmpeg(args+[filter_file_option(executable('ffmpeg')),str(script),'-map','[mix]','-t',str(expected),'-c:a','pcm_f32le','-ar','48000','-ac','2',str(output)],timeout=7200)
@@ -195,13 +243,24 @@ def render(job,snapshot):
     if silent:
         output=root/'silent.mp4';ffmpeg(['-i',str(movie),'-map','0:v:0','-an','-c:v','copy','-movflags','+faststart',str(output)]);movie=output
     subtitle_items=snapshot.get('captions',[])
+    inputs=['-i',str(movie)]
+    streams=['-map','0:v:0','-map','0:a?','-c','copy']
+    tags=['-metadata','title='+(settings.get('export_title') or snapshot['title'])]
+    if not silent:
+        tags+=['-metadata:s:a:0','language='+settings.get('audio_language','und')]
     if subtitle_items:
         from .music_planning import subtitle_text
         if any(item['end']>expected+.25 for item in subtitle_items):raise ValueError('Captions extend past the video. Trim their times or lengthen your saved edit before exporting.')
         subtitle=root/'captions.srt';subtitle.write_text(subtitle_text(subtitle_items),encoding='utf-8')
-        output=root/'captioned.mp4'
-        ffmpeg(['-i',str(movie),'-f','srt','-i',str(subtitle),'-map','0:v:0','-map','0:a?','-map','1:0','-c:v','copy','-c:a','copy','-c:s','mov_text','-metadata:s:s:0','language=und','-movflags','+faststart',str(output)])
-        movie=output
+        inputs+=['-f','srt','-i',str(subtitle)]
+        streams+=['-map','1:0','-c:s','mov_text']
+        tags+=['-metadata:s:s:0','language='+settings.get('subtitle_language','und'),
+               '-disposition:s:0','default' if settings.get('subtitle_default',True) else '0']
+    output=root/'tagged-delivery.mp4'
+    ffmpeg([*inputs,*streams,*tags,'-movflags','+faststart',str(output)])
+    if subtitle_items and not settings.get('subtitle_default',True):
+        disable_mp4_subtitle_by_default(output)
+    movie=output
     validation=probe(movie)
     if validation.get('av_duration_difference',0)>max(.05,1/fps):raise ValueError('The finished audio and video lengths differ. Completed sections are kept; inspect the source timing before retrying.')
     if validation.get('subtitle_streams',0)!=(1 if subtitle_items else 0):raise ValueError('The finished video did not contain the expected caption track.')

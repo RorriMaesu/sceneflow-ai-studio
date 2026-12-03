@@ -130,7 +130,7 @@ class Registry:
         self.info = {}
 
     async def discover(self):
-        async with httpx.AsyncClient(timeout=20) as client:
+        async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
             response = await client.get(settings['comfy_url']+'/object_info')
             response.raise_for_status()
             self.info = response.json()
@@ -138,12 +138,16 @@ class Registry:
             previous = db.one('SELECT body FROM workflow_registry WHERE id=?', (entry['id'],))
             preview=wan_first_last_graph(DUMMY,'sceneflow/preview','example.png','ending.png') if entry['id']=='wan22-first-last' else qwen_reference_graph(DUMMY,'sceneflow/preview',['reference.png']) if entry['id']=='qwen-image-21-reference' else qwen_graph(DUMMY,'sceneflow/preview') if entry['task']=='text_to_image' else wan_graph(DUMMY,'sceneflow/preview','example.png')
             data = {**entry, 'graph': preview}
+            data['workflow_hash'] = graph_hash(preview)
+            data['reasons'] = validate_graph(preview, self.info, data['output_nodes'])
+            data['status'] = 'ready' if not data['reasons'] else 'unavailable'
             if previous:
                 old = json.loads(previous['body'])
-                data['tested'] = old.get('tested', False) and old.get('workflow_hash') == graph_hash(data['graph'])
-            data['reasons'] = validate_graph(data['graph'], self.info, data['output_nodes'])
-            data['status'] = 'ready' if not data['reasons'] else 'unavailable'
-            data['workflow_hash'] = graph_hash(data['graph'])
+                data['tested'] = bool(old.get('tested') and old.get('workflow_hash') == data['workflow_hash'])
+                if data['tested']:
+                    for field in ('last_generation', 'verified_at'):
+                        if field in old:
+                            data[field] = old[field]
             db.execute('INSERT OR REPLACE INTO workflow_registry VALUES(?,?,?)', (data['id'], encode(data), now()))
         for entry in self.list():
             if entry.get('imported'):

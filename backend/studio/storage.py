@@ -14,11 +14,10 @@ ROLES = ('models', 'cache', 'images', 'videos', 'music', 'speech', 'effects', 'e
 
 def migrate():
     with db.connect(True) as con:
-        con.executescript('''
-        CREATE TABLE IF NOT EXISTS storage_roots(id TEXT PRIMARY KEY,path TEXT NOT NULL,identity TEXT NOT NULL,created REAL);
-        CREATE TABLE IF NOT EXISTS storage_routes(role TEXT PRIMARY KEY,root_id TEXT NOT NULL REFERENCES storage_roots(id));
-        CREATE TABLE IF NOT EXISTS scratch_locations(name TEXT PRIMARY KEY,reference TEXT NOT NULL);
-        ''')
+        # executescript implicitly commits a caller's transaction during a media import.
+        con.execute('CREATE TABLE IF NOT EXISTS storage_roots(id TEXT PRIMARY KEY,path TEXT NOT NULL,identity TEXT NOT NULL,created REAL)')
+        con.execute('CREATE TABLE IF NOT EXISTS storage_routes(role TEXT PRIMARY KEY,root_id TEXT NOT NULL REFERENCES storage_roots(id))')
+        con.execute('CREATE TABLE IF NOT EXISTS scratch_locations(name TEXT PRIMARY KEY,reference TEXT NOT NULL)')
 
 
 def reject_links(path):
@@ -105,12 +104,16 @@ def use_routes(routes):
     return status()
 
 
-def recommended():
+def recommended(*, fill_missing=False):
     path = ROOT / 'library'
     path.mkdir(parents=True, exist_ok=True)
     root = grant(path)
-    use_routes({role: root['id'] for role in ROLES})
-    return status()
+    if fill_missing:
+        # Another browser may already have selected a drive for one of these roles.
+        with db.connect(True) as con:
+            con.executemany('INSERT OR IGNORE INTO storage_routes VALUES(?,?)', [(role, root['id']) for role in ROLES])
+        return status()
+    return use_routes({role: root['id'] for role in ROLES})
 
 
 def route(role):
@@ -131,7 +134,7 @@ def role_folder(role):
     return folder
 
 
-def media_location(project_id, scene_id, kind, identifier, suffix, metadata=None):
+def media_location(project_id, scene_id, kind, identifier, suffix, metadata=None, *, create=True):
     from uuid import UUID
     project_id = str(UUID(project_id))
     if scene_id:
@@ -144,7 +147,7 @@ def media_location(project_id, scene_id, kind, identifier, suffix, metadata=None
     if not selected:
         return None
     relative = f'sceneflow/{role}/{project_id}/{scene_id or "production"}/{identifier}{suffix}'
-    return '@' + selected + '/' + relative, child(selected, relative, True)
+    return '@' + selected + '/' + relative, child(selected, relative, create)
 
 
 def resolve_media(value):
@@ -167,6 +170,7 @@ def status():
         except (ValueError, OSError):
             roots.append({**row, 'available': False, 'free_bytes': None})
     return {'roots': roots, 'routes': {row['role']: row['root_id'] for row in db.all('SELECT * FROM storage_routes')}, 'roles': ROLES,
+            'recommended_path': str(ROOT / 'library'),
             'existing_media_note': 'Folder choices apply to new files. Existing media stays registered in its original folder.'}
 
 

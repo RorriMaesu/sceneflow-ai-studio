@@ -1,52 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { Bootstrap, Job } from "./types";
+import { readPreference, writePreference } from "./browser-preferences";
+import type { Job } from "./types";
 
-export function ReadinessCoach({
-  data,
-  onSettings,
-  onModels,
-}: {
-  data?: Bootstrap;
+export function ReadinessCoach({ children, onSettings, onModels }: {
+  children: React.ReactNode;
   onSettings: () => void;
   onModels: () => void;
 }) {
-  const connected = !!data;
-  const comfy = !!data?.services.comfy.connected;
-  const count = data?.projects.length || 0;
   return (
-    <details className="panel readiness-coach" open={!connected || !comfy}>
-      <summary>
-        {connected && comfy
-          ? "Studio ready · startup guidance"
-          : "Finish connecting your studio"}
-      </summary>
-      <p>
-        {!connected
-          ? "Start the local agent and pair this browser."
-          : !comfy
-            ? "Start ComfyUI, then refresh the workflow library."
-            : !count
-              ? "Your local services are connected. Create a project, choose a visual reference and add your first scene."
-              : "Open a video, then follow its five steps. Review your photos and clips as you go."}
-      </p>
-      <div className="readiness-steps">
-        <span className={connected ? "ready" : ""}>
-          1 · Agent {connected ? "connected" : "needed"}
-        </span>
-        <span className={comfy ? "ready" : ""}>
-          2 · ComfyUI {comfy ? "connected" : "needed"}
-        </span>
-        <span className={count ? "ready" : ""}>
-          3 · {count} saved production{count === 1 ? "" : "s"}
-        </span>
-      </div>
+    <details className="panel readiness-coach">
+      <summary>AI tools and computer status (optional)</summary>
+      <p>ComfyUI can generate pictures and clips. Ollama can help draft a story. You can edit existing footage and export the tutorial film without either tool.</p>
+      {children}
       <div className="button-row">
-        <button className="button" onClick={onSettings}>
-          Connection & readiness
-        </button>
-        <button className="button" onClick={onModels}>
-          Check installed workflows
-        </button>
+        <button className="button" onClick={onSettings}>Connection settings</button>
+        <button className="button" onClick={onModels}>Check installed workflows</button>
       </div>
     </details>
   );
@@ -58,7 +26,7 @@ export function NotificationSettings() {
     supported ? Notification.permission : "unsupported",
   );
   const [enabled, setEnabled] = useState(
-    localStorage.getItem("sceneflow.notifications") === "on",
+    readPreference("sceneflow.notifications") === "on",
   );
   return (
     <details className="panel">
@@ -76,14 +44,14 @@ export function NotificationSettings() {
         disabled={!supported}
         onClick={async () => {
           if (enabled) {
-            localStorage.setItem("sceneflow.notifications", "off");
+            writePreference("sceneflow.notifications", "off");
             setEnabled(false);
             return;
           }
           const result = await Notification.requestPermission();
           setPermission(result);
           if (result === "granted") {
-            localStorage.setItem("sceneflow.notifications", "on");
+            writePreference("sceneflow.notifications", "on");
             setEnabled(true);
           }
         }}
@@ -119,7 +87,7 @@ export function useCompletionNotifications(
         if (
           typeof Notification !== "undefined" &&
           Notification.permission === "granted" &&
-          localStorage.getItem("sceneflow.notifications") === "on" &&
+          readPreference("sceneflow.notifications") === "on" &&
           document.hidden
         )
           new Notification("SceneFlow", { body: message, tag: job.id });

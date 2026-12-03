@@ -38,6 +38,29 @@ def test_setup_requires_pairing_and_no_browser_path_grants(connected):
     assert client.post('/api/setup/folders/routes', json={'routes': {}, 'path': 'C:/'}, headers=headers).status_code == 422
 
 
+def test_first_run_can_finish_once_and_keeps_custom_folder(connected, tmp_path, monkeypatch):
+    from studio import routes_setup
+    client, headers, database = connected
+    monkeypatch.setattr(storage, 'ROOT', tmp_path)
+    saved = {}
+    monkeypatch.setattr(routes_setup, 'save_settings', saved.update)
+    assert client.post('/api/setup/finish', json={}, headers=headers).status_code == 422
+    assert client.post('/api/setup/finish', json={'use_recommended': True}, headers=headers).json()['complete']
+    folders = storage.status()
+    assert Path(folders['recommended_path']) == tmp_path / 'library'
+    assert set(folders['routes']) == set(storage.ROLES) and len(folders['roots']) == 1
+    assert saved['setup_complete'] and not database.jobs()
+    # A stale first-run tab can be retried after another editor moves its exports.
+    custom = tmp_path / 'finished-films'
+    custom.mkdir()
+    root = storage.grant(custom)
+    storage.use_routes({'exports': root['id']})
+    database.execute("DELETE FROM storage_routes WHERE role='cache'")
+    result = client.post('/api/setup/finish', json={'use_recommended': True}, headers=headers)
+    assert result.json()['complete'] and storage.route('exports') == root['id']
+    assert storage.route('cache') == folders['routes']['cache']
+
+
 def test_routes_reject_unknown_category_and_missing_drive(library, monkeypatch):
     _, _, _, root, _, _ = library
     with pytest.raises(ValueError): storage.use_routes({'other': root['id']})

@@ -1,9 +1,11 @@
 {
   "name": "sceneflow-ai-studio",
-  "version": "0.20.0",
+  "version": "0.26.0",
   "private": true,
   "type": "module",
   "scripts": {
+    "predev": "node ../scripts/prepare_tutorial_poster.mjs",
+    "prebuild": "node ../scripts/prepare_tutorial_poster.mjs",
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1",

@@ -11,14 +11,17 @@ router=APIRouter(prefix='/api')
 
 def migrate(store=None):
     with (store or db).connect(True) as con:
-        con.executescript('''
+        schema = '''
         CREATE TABLE IF NOT EXISTS song_masters(scope_id TEXT PRIMARY KEY,asset_id TEXT,sha256 TEXT,revision INTEGER,body TEXT,updated REAL);
         CREATE TABLE IF NOT EXISTS song_sections(scope_id TEXT PRIMARY KEY,revision INTEGER,body TEXT,updated REAL);
         CREATE TABLE IF NOT EXISTS song_assignments(project_id TEXT PRIMARY KEY,master_hash TEXT,body TEXT,updated REAL);
         CREATE TABLE IF NOT EXISTS project_captions(project_id TEXT PRIMARY KEY,revision INTEGER,body TEXT,source TEXT,updated REAL);
         CREATE TABLE IF NOT EXISTS caption_revisions(project_id TEXT,revision INTEGER,body TEXT,source TEXT,created REAL,PRIMARY KEY(project_id,revision));
         CREATE TABLE IF NOT EXISTS caption_proposals(id TEXT PRIMARY KEY,project_id TEXT,job_id TEXT,base_revision INTEGER,body TEXT,source TEXT,status TEXT,created REAL);
-        ''')
+        '''
+        for statement in schema.split(';'):
+            if statement.strip():
+                con.execute(statement)
 
 def scope(project_id):
     from .productions import membership
@@ -150,8 +153,13 @@ def save_captions(project_id,revision,items,source=None):
     with db.connect(True) as con:
         old=con.execute('SELECT * FROM project_captions WHERE project_id=?',(project_id,)).fetchone()
         if (old['revision'] if old else 0)!=revision:raise Conflict('Captions changed in another view. Refresh before saving.')
-        if old:con.execute('INSERT OR IGNORE INTO caption_revisions VALUES(?,?,?,?,?)',(project_id,revision,old['body'],old['source'],now()))
-        con.execute('INSERT OR REPLACE INTO project_captions VALUES(?,?,?,?,?)',(project_id,revision+1,encode(items),encode(source or {'kind':'manual'}),now()))
+        source=dict(source or {'kind':'manual'})
+        if old:
+            previous=json.loads(old['source'])
+            if 'include_mp4' in previous:
+                source.setdefault('include_mp4',previous['include_mp4'])
+            con.execute('INSERT OR IGNORE INTO caption_revisions VALUES(?,?,?,?,?)',(project_id,revision,old['body'],old['source'],now()))
+        con.execute('INSERT OR REPLACE INTO project_captions VALUES(?,?,?,?,?)',(project_id,revision+1,encode(items),encode(source),now()))
     return captions(project_id)
 
 def script_captions(project_id,revision):
@@ -160,7 +168,8 @@ def script_captions(project_id,revision):
     for line in rows:
         asset=db.one("SELECT metadata,sha256 FROM assets WHERE id=? AND project_id=? AND kind='audio'",(line['selected_asset_id'],project_id)) if line['selected_asset_id'] else None
         if not asset:raise ValueError('Record each current script line before using its timing for captions.')
-        items.append({'start':line['start'],'end':line['start']+json.loads(asset['metadata'])['duration'],'text':line['text']})
+        items.append({'start':line['start'],'end':line['start']+json.loads(asset['metadata'])['duration'],
+                      'text':line['text'],'script_line_id':line['id']})
     if not items:raise ValueError('Add and record some script lines first.')
     return save_captions(project_id,revision,items,{'kind':'recorded_script','note':'Line timing uses real recording lengths. Word-level timing has not been inferred.'})
 
@@ -215,6 +224,7 @@ class Caption(Strict):
     start:float=Field(ge=0,allow_inf_nan=False)
     end:float=Field(gt=0,allow_inf_nan=False)
     text:str=Field(min_length=1,max_length=1000)
+    script_line_id:str|None=Field(default=None,max_length=128)
 class Captions(Strict):
     revision:int
     items:list[Caption]=Field(max_length=10000)
@@ -238,14 +248,34 @@ async def assign(identifier:str,body:Assignment,session=Depends(require_session)
 @router.get('/projects/{identifier}/captions')
 async def get_captions(identifier:str,session=Depends(require_session)):
     current=captions(identifier)
+    current['can_undo'] = current['revision'] == 1 or bool(db.one('SELECT 1 FROM caption_revisions WHERE project_id=? AND revision=?',(identifier,current['revision']-1)))
     current['proposals']=[{**r,'body':json.loads(r['body']),'source':json.loads(r['source'])} for r in db.all("SELECT * FROM caption_proposals WHERE project_id=? AND status='pending' ORDER BY created DESC",(identifier,))]
     return current
 @router.post('/projects/{identifier}/captions')
 async def set_captions(identifier:str,body:Captions,session=Depends(require_session)):
-    old=captions(identifier);items=[x.model_dump() for x in body.items]
+    old=captions(identifier);items=[x.model_dump(exclude_none=True) for x in body.items]
+    keys={item['script_line_id'] for item in items if item.get('script_line_id')}
+    if keys:
+        from .script_audio import migrate as migrate_script
+        migrate_script(db)
+        owned={line['id'] for line in db.all('SELECT id FROM script_lines WHERE project_id=?',(identifier,))}
+        if not keys.issubset(owned):raise ValueError('A linked caption must use a script line in this project.')
     source={**old['source'],'include_mp4':body.include_mp4}
+    if old['source'].get('kind')=='recorded_script':
+        source['sync_line_updates']=True
     if old['items']!=items:source.update(kind='manual',word_timing=False,words=[])
     return save_captions(identifier,body.revision,items,source)
+@router.post('/projects/{identifier}/captions/undo')
+async def undo_captions(identifier:str,body:Revision,session=Depends(require_session)):
+    with db.transaction():
+        row = db.one('SELECT body,source FROM caption_revisions WHERE project_id=? AND revision=?',(identifier,body.revision-1))
+        if not row and body.revision != 1:
+            raise ValueError('There is no earlier caption edit to restore.')
+        items = json.loads(row['body']) if row else []
+        source = json.loads(row['source']) if row else {}
+        source.setdefault('include_mp4',False)
+        return save_captions(identifier,body.revision,items,source)
+
 @router.post('/projects/{identifier}/captions/from-script')
 async def from_script(identifier:str,body:Revision,session=Depends(require_session)):return script_captions(identifier,body.revision)
 @router.post('/projects/{identifier}/captions/import')

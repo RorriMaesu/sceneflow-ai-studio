@@ -64,7 +64,7 @@ async def execute(job,snapshot):
     from .director import structured,prepare_gpu,unload
     from .production import update_job
     migrate()
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
         if reason:=await prepare_gpu(client,snapshot['model']):
             update_job(job['id'],'queued',error=reason);return
         update_job(job['id'],'running',started=now(),error=None)

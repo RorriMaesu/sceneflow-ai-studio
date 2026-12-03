@@ -85,7 +85,7 @@ async def cancel(identifier:str,session=Depends(require_session)):
     if job['status'] not in ACTIVE or job['kind'] not in ['image','video'] or not job['comfy_prompt_id']:
         raise HTTPException(409,'This job cannot be cancelled from its current state.')
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
             response=await client.get(settings['comfy_url']+'/queue');response.raise_for_status();queue=response.json()
             owned=any(item[1]==job['comfy_prompt_id'] and len(item)>3 and item[3].get('sceneflow',{}).get('job_id')==identifier for item in queue.get('queue_running',[])+queue.get('queue_pending',[]))
             if not owned:raise HTTPException(409,'No matching active Studio-owned prompt was found. Refresh its state before cancelling.')
@@ -208,7 +208,7 @@ async def import_still(identifier:str,file:UploadFile,session=Depends(require_se
 
 @router.post('/projects/{identifier}/timeline/rebuild')
 async def rebuild(identifier:str,values:dict|None=None,session=Depends(require_session)):
-    return rebuild_timeline(identifier,partial=bool((values or {}).get('partial',False)))
+    return rebuild_timeline(identifier,partial=bool((values or {}).get('partial',False)),preview=(values or {}).get('preview') is True)
 
 
 @router.patch('/projects/{identifier}/timeline')

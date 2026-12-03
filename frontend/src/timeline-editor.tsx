@@ -4,27 +4,45 @@ import { request, upload } from "./api";
 import { TimelinePreview, AudioWaveform } from "./timeline-preview";
 import type { Asset, Project } from "./types";
 import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
+import { requestSavedExport, useExportDraft } from "./export-drafts";
+import { takeReplacement } from "./timeline-take";
 
 export function TimelineEditor({
   project,
   act,
   renderMedia,
+  previewSeek,
 }: {
   project: Project;
   act: any;
+  previewSeek: React.RefObject<((time:number)=>void)|null>;
   renderMedia: (a?: Asset) => React.ReactNode;
 }) {
+  // A poll can see a successful write before the PATCH response reaches this editor.
+  const [savingBaseline, setSavingBaseline] = useState<Project["timeline"] | null>(null);
+  const savedTimeline = savingBaseline ?? project.timeline;
   const draft = useRecoverableDraft(
     "timeline." + project.id,
-    project.timeline,
-    project.timeline.revision,
+    savedTimeline,
+    savedTimeline.revision,
     (v) => Array.isArray(v?.clips) && Array.isArray(v?.audio) && !!v?.settings,
   );
   const { value, setValue, dirty } = draft;
+  const exportDraft = useExportDraft(project.id);
   const revision = draft.revision;
   const [clipPage,setClipPage]=useState(0),[audioPage,setAudioPage]=useState(0);
   useEffect(()=>setClipPage(p=>Math.min(p,Math.max(0,Math.ceil(value.clips.length/25)-1))),[value.clips.length]);
   useEffect(()=>setAudioPage(p=>Math.min(p,Math.max(0,Math.ceil(value.audio.length/25)-1))),[value.audio.length]);
+  const [rebuild,setRebuild]=useState<Project['timeline']|null>(null);
+  const captions=useQuery({queryKey:['captions',project.id],queryFn:()=>request(`/api/projects/${project.id}/captions`)});
+  const strip=useRef<HTMLDivElement>(null);
+  const showClip=(index:number)=>{
+    setClipPage(Math.floor(index/25));
+    requestAnimationFrame(()=>{
+      const card=strip.current?.querySelector<HTMLElement>(`[data-clip-index="${index}"]`);
+      if(card && strip.current) strip.current.scrollLeft+=card.getBoundingClientRect().left-strip.current.getBoundingClientRect().left;
+    });
+  };
   const [zoom, setZoom] = useState(1);
   const [past, setPast] = useState<any[]>([]);
   const [future, setFuture] = useState<any[]>([]);
@@ -66,16 +84,36 @@ export function TimelineEditor({
         i === index ? { ...t, ...changes } : t,
       ),
     });
-  const adopt = (v: any) => {
-    draft.adopt(v, v.revision);
-    setPast([]);
-    setFuture([]);
+  const adopt = (v: any, submitted?: any) => {
+    const stillEditing=draft.adopt(v,v.revision,submitted);
+    if (submitted===undefined && !stillEditing) {
+      setPast([]);
+      setFuture([]);
+    }
     history.refetch();
   };
-  const total = value.clips.reduce(
+  const save = async () => {
+    setSavingBaseline(project.timeline);
+    try {
+      const saved = await request(`/api/projects/${project.id}/timeline`, { ...value, revision }, "PATCH");
+      adopt(saved, value);
+    } finally {
+      setSavingBaseline(null);
+    }
+  };
+  const clipSeconds = (clips:any[]) => clips.reduce(
     (n: number, c: any) => n + (c.trim_out - (c.trim_in || 0)) / (c.speed || 1),
     0,
   );
+  const total = clipSeconds(value.clips);
+  async function reviewBuild(){
+    const existing=!!value.clips.length;
+    const result=await request(`/api/projects/${project.id}/timeline/rebuild`,{
+      partial:project.scenes.some(s=>!s.selected_video_id),preview:existing
+    });
+    if(existing) setRebuild(result);
+    else adopt(result);
+  }
   return (
     <section className="panel timeline-editor">
       <DraftNotice draft={draft} />
@@ -83,33 +121,17 @@ export function TimelineEditor({
         <div>
           <h2>Your final cut</h2>
           <p>
-            Drag clips into playback order. Native preview controls provide
-            scrubbing and fullscreen. {total.toFixed(2)} s before transition
+            Drag clips to reorder. Use the arrow keys on the playhead to move one frame. {total.toFixed(2)} s before transition
             overlaps.
           </p>
         </div>
         <div className="button-row">
           <button
-            className="button"
-            disabled={dirty}
-            onClick={() =>
-              act(
-                async () =>
-                  adopt(
-                    await request(
-                      `/api/projects/${project.id}/timeline/rebuild`,
-                      {
-                        partial: project.scenes.some(
-                          (s) => !s.selected_video_id,
-                        ),
-                      },
-                    ),
-                  ),
-                "Timeline built from selected takes.",
-              )
-            }
+            className="button primary"
+            disabled={!!savingBaseline || !dirty || draft.conflict || !value.clips.length}
+            onClick={() => act(save, "Timeline saved as a new version.")}
           >
-            Build from chosen clips
+            {savingBaseline ? "Saving edits…" : "Save edits"}
           </button>
           <button
             className="button"
@@ -134,33 +156,27 @@ export function TimelineEditor({
             Redo
           </button>
           <button
-            className="button primary"
-            disabled={!dirty || draft.conflict || !value.clips.length}
-            onClick={() =>
-              act(
-                async () =>
-                  adopt(
-                    await request(
-                      `/api/projects/${project.id}/timeline`,
-                      { ...value, revision },
-                      "PATCH",
-                    ),
-                  ),
-                "Timeline saved as a new version.",
-              )
-            }
+            className={"button rebuild-cut" + (value.clips.length ? "" : " primary")}
+            disabled={dirty||draft.conflict||!!rebuild}
+            onClick={()=>act(reviewBuild, value.clips.length ? "" : "Timeline built from selected takes.")}
           >
-            Save edits
+            {value.clips.length ? "Rebuild current cut…" : "Build from chosen clips"}
           </button>
         </div>
       </div>
+      {rebuild && <section className="draft-warning" aria-label="Review rebuilt cut"><h3>Replace the clips in this cut?</h3>
+        <p>Your current {value.clips.length}-clip cut is {total.toFixed(2)} s. The rebuilt cut has {rebuild.clips.length} clips and runs {clipSeconds(rebuild.clips).toFixed(2)} s before transitions. Rebuilding resets clip order, trims, speed, volume and transitions.</p>
+        <p>You can undo the change before saving. Your sound tracks and export settings are kept.</p>
+        {rebuild.revision!==revision && <p role="alert">The saved cut changed. Cancel and review the new version.</p>}
+        <button className="button" onClick={()=>setRebuild(null)}>Cancel</button> <button className="button" disabled={dirty||rebuild.revision!==revision} onClick={()=>{change(rebuild);setRebuild(null);}}>Use rebuilt cut in draft</button>
+      </section>}
       {dirty && project.timeline.revision > revision && (
         <p role="alert">
           A newer timeline was saved elsewhere. Your draft is retained. Reload
           the saved version before replacing it.
         </p>
       )}
-      <TimelinePreview value={value} />
+      <TimelinePreview value={value} scenes={project.scenes} previewSeek={previewSeek} onSelectClip={showClip} captions={captions.data?.source.include_mp4 ? captions.data.items : []} />
       <label>
         Timeline zoom
         <input
@@ -172,7 +188,7 @@ export function TimelineEditor({
           onChange={(e) => setZoom(Number(e.target.value))}
         />
       </label>
-      <div className="edit-strip">
+      <div className="edit-strip" ref={strip}>
         {value.clips.length>25&&<div className="button-row"><button className="button" disabled={clipPage===0} onClick={()=>setClipPage(p=>p-1)}>Previous clips</button><span>Clips {clipPage*25+1}–{Math.min((clipPage+1)*25,value.clips.length)} of {value.clips.length}</span><button className="button" disabled={(clipPage+1)*25>=value.clips.length} onClick={()=>setClipPage(p=>p+1)}>Next clips</button></div>}
         {value.clips.slice(clipPage*25,clipPage*25+25).map((c: any, localIndex: number) => {
           const index=clipPage*25+localIndex;
@@ -180,7 +196,7 @@ export function TimelineEditor({
           const asset = scene?.assets.find((a) => a.id === c.asset_id);
           return (
             <article
-              className="edit-clip"
+              className="edit-clip" data-clip-index={index}
               style={{ minWidth: 280 * zoom }}
               key={c.id}
               draggable
@@ -324,11 +340,7 @@ export function TimelineEditor({
                         const a = scene?.assets.find(
                           (a) => a.id === e.target.value,
                         );
-                        clip(index, {
-                          asset_id: e.target.value,
-                          trim_in: 0,
-                          trim_out: a?.metadata.duration || 5,
-                        });
+                        if (scene && a) clip(index, takeReplacement(a, scene.assets));
                       }}
                     >
                       {scene?.assets
@@ -451,7 +463,11 @@ export function TimelineEditor({
               <button
                 className="button"
                 key={a.id}
-                onClick={() =>
+                disabled={Boolean(a.metadata.script_line_id) && dirty}
+                title={a.metadata.script_line_id && dirty ? "Save the timeline before replacing a script voice." : undefined}
+                onClick={() => a.metadata.script_line_id
+                  ? act(async () => adopt(await request(`/api/projects/${project.id}/sound/place`, {asset_id:a.id})), "Script voice placed.")
+                  :
                   change({
                     ...value,
                     audio: [
@@ -531,6 +547,8 @@ export function TimelineEditor({
                 />{" "}
                 Lower music during voiceover
               </label>
+              {!t.script_line_id&&<label><input type="checkbox" checked={!!t.contains_dialogue_mix}
+                onChange={e=>audio(i,{contains_dialogue_mix:e.target.checked})}/>Full mix containing dialogue</label>}
             </div>
             <button
               className="button"
@@ -549,6 +567,16 @@ export function TimelineEditor({
       <details>
         <summary>Export picture, transitions & loop</summary>
         <div className="settings-grid">
+          <label>Movie title<input maxLength={256} placeholder={project.title} value={value.settings.export_title??""}
+            onChange={e=>config("export_title",e.target.value)}/></label>
+          {([["audio_language","Audio language"],["subtitle_language","Subtitle language"]] as const).map(([name,label])=>(
+            <label key={name}>{label} (3-letter code)<input maxLength={3} pattern="[a-z]{3}" placeholder="und"
+              value={value.settings[name]??"und"} onChange={e=>config(name,e.target.value.toLowerCase())}/></label>
+          ))}
+          <label><input type="checkbox" checked={value.settings.subtitle_default??true}
+            onChange={e=>config("subtitle_default",e.target.checked)}/>Start playback with subtitles enabled</label>
+          <label><input type="checkbox" checked={value.settings.preserve_mix_timing??false}
+            onChange={e=>config("preserve_mix_timing",e.target.checked)}/>Preserve stem levels and timing through the limiter</label>
           <label>
             Picture size
             <select
@@ -561,7 +589,7 @@ export function TimelineEditor({
                 });
               }}
             >
-              {["640x352", "1280x720", "1920x1080", "3840x2160"].map((v) => (
+              {Array.from(new Set([`${value.settings.width}x${value.settings.height}`, "640x352", "1280x720", "1920x1080", "3840x2160", "720x1280", "1080x1920", "720x720", "1080x1080"])).map((v) => (
                 <option key={v}>{v}</option>
               ))}
             </select>
@@ -614,13 +642,14 @@ export function TimelineEditor({
           inspect the final-to-first transition.
         </p>
       </details>
+      {exportDraft === "captions" && <p role="status">Save or discard your changes in Timing &amp; captions before exporting.</p>}
       <div className="button-row">
         <button
           className="button"
-          disabled={dirty || !value.clips.length}
+          disabled={dirty || !!exportDraft || !value.clips.length}
           onClick={() =>
             act(
-              () => request(`/api/projects/${project.id}/preview`, {}),
+              () => requestSavedExport(project.id, true),
               "Editing preview queued with exact transitions and sound. Find it in Exports.",
             )
           }
@@ -629,10 +658,10 @@ export function TimelineEditor({
         </button>
         <button
           className="button primary"
-          disabled={dirty || !value.clips.length}
+          disabled={dirty || !!exportDraft || !value.clips.length}
           onClick={() =>
             act(
-              () => request(`/api/projects/${project.id}/export`, {}),
+              () => requestSavedExport(project.id),
               "Frozen movie export queued.",
             )
           }

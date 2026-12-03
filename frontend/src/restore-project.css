@@ -1,0 +1,12 @@
+.restore-project { min-width: 0; max-width: 100%; text-align: left; }
+.restore-project-options { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem 1rem; }
+.restore-project-options details { min-width: 0; }
+.restore-project-options details[open] { flex-basis: 100%; }
+.restore-project-options summary { cursor: pointer; font-size: .9rem; }
+.restore-project-options p, .restore-project [role="status"], .restore-project [role="alert"] { max-width: 68ch; margin: .45rem 0; overflow-wrap: anywhere; }
+.restore-project progress { display: block; margin: .4rem 0; width: min(20rem, 100%); }
+.restore-project [role="alert"] { color: var(--text, currentColor); font-weight: 600; }
+.restore-review { margin: .8rem 0; padding: 1rem; border: 1px solid var(--line); border-radius: 10px; }
+.restore-review h4 { margin: 0 0 .4rem; }
+.restore-review .restore-volume { margin: .6rem 0; padding-left: .75rem; border-left: 2px solid var(--violet); overflow-wrap: anywhere; }
+.restore-review .button-row { margin-top: .8rem; flex-wrap: wrap; }

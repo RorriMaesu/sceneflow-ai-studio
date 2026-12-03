@@ -175,6 +175,25 @@ class DownloadPaused(Exception):
     pass
 
 
+def partial_descriptor(value, item):
+    return {'revision': value['revision'], 'path': item['path'], 'bytes': item['bytes'],
+            'sha256': item.get('sha256'), 'git_blob_sha1': item.get('git_blob_sha1')}
+
+
+def resumable_bytes(temporary, value, item):
+    sidecar = temporary.with_name(temporary.name + '.json')
+    storage.reject_links(temporary)
+    storage.reject_links(sidecar)
+    try:
+        if temporary.is_file() and json.loads(sidecar.read_text(encoding='utf-8')) == partial_descriptor(value, item):
+            size = temporary.stat().st_size
+            if 0 <= size <= item['bytes']:
+                return size
+    except (ValueError, OSError):
+        pass
+    return 0
+
+
 class DownloadManager:
     def __init__(self):
         self.task = None
@@ -208,8 +227,10 @@ class DownloadManager:
             await asyncio.sleep(1)
 
     async def execute(self, row):
-        value = pack(row['pack_id'])
+        from . import comfy_downloads
         body = json.loads(row['body'])
+        first_shot = row['pack_id'] == comfy_downloads.PACK
+        value = comfy_downloads.selected_pack(body) if first_shot else pack(row['pack_id'])
         if manifest_hash(value) != body['manifest_hash']:
             raise ValueError('The model pack changed. Review a fresh download quote.')
         done = 0
@@ -218,31 +239,33 @@ class DownloadManager:
             for item in value['files']:
                 if cancelled(row['id'], body['session']):
                     raise DownloadPaused()
-                target = file_path(value, row['root_id'], item)
+                target = storage.child(row['root_id'], item['path'], True) if first_shot else file_path(value, row['root_id'], item)
                 if await asyncio.to_thread(matches, target, item):
                     done += item['bytes']
                     update(row['id'], 'downloading', bytes_done=done)
                     continue
-                temporary = target.with_name(target.name + '.part')
+                if first_shot and target.exists():
+                    raise ValueError('An existing model differs from the publisher file. Move it to a separate folder yourself, then retry: ' + str(target))
+                temporary = comfy_downloads.partial_path(target) if first_shot else target.with_name(target.name + '.part')
+                if first_shot:
+                    comfy_downloads.check_partial(temporary,value,item)
                 sidecar = temporary.with_name(temporary.name + '.json')
                 storage.reject_links(temporary)
                 storage.reject_links(sidecar)
-                descriptor = {'revision': value['revision'], 'path': item['path'], 'bytes': item['bytes'], 'sha256': item.get('sha256'), 'git_blob_sha1': item.get('git_blob_sha1')}
-                try:
-                    resume = temporary.stat().st_size if temporary.exists() and sidecar.exists() and json.loads(sidecar.read_text()) == descriptor else 0
-                except (ValueError, OSError):
-                    resume = 0
+                descriptor = partial_descriptor(value,item)
+                resume = resumable_bytes(temporary,value,item)
+                publish = comfy_downloads.publish if first_shot else os.replace
                 if resume == item['bytes'] and await asyncio.to_thread(matches, temporary, item):
-                    os.replace(temporary, target)
+                    publish(temporary, target)
                     sidecar.unlink(missing_ok=True)
                     done += item['bytes']
                     update(row['id'], 'downloading', bytes_done=done)
                     continue
-                if resume > item['bytes']:
+                if resume == item['bytes']:
                     resume = 0
                 storage.require_space(target.parent, item['bytes'] - resume)
                 sidecar.write_text(encode(descriptor), encoding='utf-8')
-                url = 'https://huggingface.co/' + value['repo'] + '/resolve/' + value['revision'] + '/' + quote(item['path'], safe='/')
+                url = item['url'] if first_shot else 'https://huggingface.co/' + value['repo'] + '/resolve/' + value['revision'] + '/' + quote(item['path'], safe='/')
                 async with client.stream('GET', url, headers={'Range': f'bytes={resume}-'} if resume else {}) as response:
                     response.raise_for_status()
                     if resume and (response.status_code != 206 or not response.headers.get('content-range', '').startswith(f'bytes {resume}-')):
@@ -269,13 +292,15 @@ class DownloadManager:
                     # A failed hash must never be resumed as a valid prefix.
                     temporary.rename(temporary.with_name(temporary.name + '.invalid-' + uid()))
                     raise ValueError('A file did not pass verification. The incomplete tool was not installed; retry downloads a fresh copy.')
-                os.replace(temporary, target)
+                storage.reject_links(target)
+                publish(temporary, target)
                 sidecar.unlink(missing_ok=True)
                 done += item['bytes']
         if cancelled(row['id'], body['session']):
             raise DownloadPaused()
-        stamps={item['path']:[file_path(value,row['root_id'],item).stat().st_size,file_path(value,row['root_id'],item).stat().st_mtime_ns] for item in value['files']}
-        db.execute('INSERT OR REPLACE INTO model_installs VALUES(?,?,?,?,?)', (value['id'], value['revision'], row['root_id'], encode({'manifest_hash': manifest_hash(value),'fingerprints':stamps}), now()))
+        if not first_shot:
+            stamps={item['path']:[file_path(value,row['root_id'],item).stat().st_size,file_path(value,row['root_id'],item).stat().st_mtime_ns] for item in value['files']}
+            db.execute('INSERT OR REPLACE INTO model_installs VALUES(?,?,?,?,?)', (value['id'], value['revision'], row['root_id'], encode({'manifest_hash': manifest_hash(value),'fingerprints':stamps}), now()))
         update(row['id'], 'completed', bytes_done=done, error=None)
         db.event('model.downloaded', {'pack_id': value['id'], 'download_id': row['id']})
 

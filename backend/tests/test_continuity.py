@@ -86,6 +86,31 @@ def test_zero_quality_retry_budget_means_zero(visual):
     assert not m['quality'].retry_allowed(store,job,{'qa_policy':{'qa_regenerate':True,'max_retries':0}},.2)
 
 
+def test_export_history_matches_timeline_and_included_captions(visual,monkeypatch):
+    from studio import music_planning
+    store,modules,project,*_=visual
+    monkeypatch.setattr(music_planning,'db',store)
+    pid=project['id']
+    revision=project['timeline']['revision']
+    exports=[('legacy',{'timeline_revision':revision}),
+             ('original',{'timeline_revision':revision,'caption_revision':1}),
+             ('corrected',{'timeline_revision':revision,'caption_revision':2}),
+             ('old-cut',{'timeline_revision':revision-1,'caption_revision':2})]
+    for identifier,metadata in exports:
+        store.execute('INSERT INTO assets(id,project_id,kind,metadata,created) VALUES(?,?,?,?,?)',
+                      (identifier,pid,'export',encode(metadata),now()))
+    def current():
+        result=asyncio.run(modules['continuity'].project_exports(pid))
+        return {row['id'] for row in result['items'] if row['current_edit']}
+    assert current()=={'legacy'}
+    for base,text,expected in [(0,'Yesterday','original'),(1,'Today','corrected')]:
+        items=[{'start':0,'end':1,'text':text}]
+        music_planning.save_captions(pid,base,items,{'include_mp4':True})
+        assert current()=={expected}
+    music_planning.save_captions(pid,2,items,{'include_mp4':False})
+    assert current()=={'legacy'}
+
+
 def test_ending_frame_is_frozen_and_changes_only_video_inputs(visual):
     store,m,p,s,a,path=visual
     m['media'].select_asset(a['id'],True);s=store.scene(s['id'])

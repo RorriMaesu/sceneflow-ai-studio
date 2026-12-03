@@ -9,7 +9,7 @@ from pathlib import Path
 
 import psutil
 
-from .config import ROOT
+from .config import APP_ROOT,ROOT
 from . import storage
 from .store import db, encode, now
 
@@ -56,7 +56,8 @@ def owned_process(row):
         return None
     try:
         arguments = process.cmdline()
-        if str(Path(process.exe()).resolve()).casefold() != str(Path(row['executable']).resolve()).casefold():
+        from .media import matches_registered_image
+        if not matches_registered_image(process,row['executable']):
             return None
         if row['request_path'] not in arguments:
             return None
@@ -121,7 +122,7 @@ async def run(job, runtime_id, inputs, timeout=1800):
     if broker.job_id != job['id']:
         raise ValueError('This task must enter the shared graphics queue before a model can start.')
     python = runtime_python(runtime_id)
-    script = ROOT / 'backend' / ('caption_worker.py' if runtime_id=='captions' else 'provider_worker.py')
+    script = APP_ROOT / 'backend' / ('caption_worker.py' if runtime_id=='captions' else 'provider_worker.py')
     if not script.is_file():
         raise ValueError('This creation provider is not included in the installed release yet.')
     folder = storage.cache_file('worker-' + job['id'])
@@ -142,7 +143,8 @@ async def run(job, runtime_id, inputs, timeout=1800):
                                    cwd=folder, env=environment, creationflags=0x08000000 if os.name == 'nt' else 0)
         try:
             owner = psutil.Process(process.pid)
-            row = {'job_id': job['id'], 'pid': process.pid, 'created': owner.create_time(), 'executable': owner.exe(),
+            from .media import process_image
+            row = {'job_id': job['id'], 'pid': process.pid, 'created': owner.create_time(), 'executable': str(process_image(owner)),
                    'request_path': str(request), 'nonce': nonce, 'status': 'running', 'updated': now()}
             db.execute('INSERT OR REPLACE INTO provider_workers VALUES(?,?,?,?,?,?,?,?)', tuple(row.values()))
             started = now()

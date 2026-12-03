@@ -8,11 +8,13 @@ export function ProductionSettings({
   project,
   workflows,
   models,
+  storyServiceConnected,
   act,
 }: {
   project: Project;
   workflows: Workflow[];
   models: any[];
+  storyServiceConnected: boolean;
   act: any;
 }) {
   const draft = useRecoverableDraft(
@@ -31,16 +33,18 @@ export function ProductionSettings({
       settings: typeof next === "function" ? next(v.settings) : next,
     }));
   const setBrief = (brief: string) => draft.setValue((v) => ({ ...v, brief }));
+  const [expanded, setExpanded] = useState(false);
   const available = useQuery<any[]>({
     queryKey: ["vision-models"],
     queryFn: () => request("/api/language-models"),
+    enabled: expanded && storyServiceConnected,
     staleTime: 60000,
   });
   const set = (key: string, value: any) => {
     setValues((v) => ({ ...v, [key]: value }));
   };
   return (
-    <details className="panel production-settings">
+    <details className="panel production-settings" onToggle={e => setExpanded(e.currentTarget.open)}>
       <summary>
         Production settings · models, approvals & creative brief
       </summary>
@@ -237,8 +241,8 @@ export function ProductionSettings({
         <p className="muted">
           Optional local visual review uses extra memory and time. Manual
           approval always wins.{" "}
-          {available.isError
-            ? "Ollama discovery is unavailable; manual review remains available."
+          {available.isError || !storyServiceConnected
+            ? "Start Ollama to choose a local visual review model."
             : ""}
         </p>
         <div className="settings-grid">

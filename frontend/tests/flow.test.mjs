@@ -1,5 +1,6 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {nextStep,neededScenes} from '../src/flow.ts';
+import {takeReplacement} from '../src/timeline-take.ts';
 const scene=(id)=>({id,body:{},revision_id:'r',assets:[],selected_image_id:null,selected_video_id:null});
 const project={id:'p',scenes:[scene('one'),scene('two')],timeline:{clips:[]}};
 test('guided next actions respect dependencies and never require choosing a model filename',()=>{
@@ -16,3 +17,33 @@ test('photo review is offered before regenerating an available current candidate
   assert.equal(neededScenes({...project,scenes:[candidate]},'video').length,0);
 });
 test('planning already in progress does not invite a duplicate plan for an empty project',()=>assert.equal(nextStep({...project,scenes:[]},[{project_id:'p',kind:'plan',status:'queued'}]).page,'Generation Queue'));
+
+test('finished imported footage can go directly to the edit and export',()=>{
+  const imported={...scene('one'),selected_video_id:'take',video_current:true,
+    assets:[{id:'take',kind:'video',approved:1,metadata:{provenance:'user_import'}}]};
+  const p={...project,scenes:[imported]};
+  assert.equal(nextStep(p,[]).page,'Timeline');
+  assert.equal(nextStep({...p,timeline:{clips:[{}]}},[]).page,'Exports');
+  assert.deepEqual(neededScenes(p,'image'),[]);
+  const mixed={...p,scenes:[imported,scene('to-generate')]};
+  assert.equal(nextStep(mixed,[]).detail,'1 scene needs a current starting photo.');
+  assert.deepEqual(neededScenes(mixed,'image').map(s=>s.id),['to-generate']);
+  assert.equal(nextStep({...p,scenes:[{...imported,video_current:false}]},[]).page,'Image Studio');
+});
+
+test('replacing a take drops old sidecars and uses the earliest audio output of the new take',()=>{
+  const video={id:'take',kind:'video',job_id:'new-job',scene_id:'s',project_id:'p',metadata:{audio_streams:0,duration:3}};
+  const sound={...video,kind:'audio',id:'first',created:1};
+  const outputs=[{...sound,id:'later',created:2},{...sound,id:'other-scene',scene_id:'elsewhere',created:0},
+    {...sound,id:'old',job_id:'old-job',created:0},sound];
+  assert.equal(takeReplacement(video,outputs).audio_asset_id,'first');
+  for (const take of [{...video,job_id:null},{...video,metadata:{audio_streams:1,duration:3}}]) {
+    const replaced={audio_asset_id:'old',...takeReplacement(take,outputs)};
+    assert.equal(replaced.audio_asset_id,undefined);
+    assert.equal(replaced.trim_out,3);
+  }
+});
+
+test('an empty project can start manually without a story model',()=>{
+  assert.equal(nextStep({...project,scenes:[]},[],false).label,'Add your first scene');
+});

@@ -1,8 +1,11 @@
 import { useState } from "react";
+import { ArrowRight, Clapperboard, Sparkles } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
 import { request } from "./api";
-import { PAGE_NAMES, STEPS, nextStep, neededScenes } from "./flow";
+import { STEPS, nextStep, neededScenes } from "./flow";
+import { TUTORIAL_PAGE } from "./tutorial-route";
+import "./project-entry.css";
 import type { Project, Job } from "./types";
 export function ProjectSteps({
   project,
@@ -45,6 +48,8 @@ export function NextStep({
   go,
   act,
   busy,
+  canPlan,
+  addScene,
 }: {
   project: Project;
   jobs: Job[];
@@ -52,6 +57,8 @@ export function NextStep({
   go: (p: string) => void;
   act: any;
   busy: boolean;
+  canPlan:boolean;
+  addScene:()=>void;
 }) {
   const proposals = useQuery<any>({
     queryKey: ["director", project.id],
@@ -69,7 +76,7 @@ export function NextStep({
         detail:
           "Your Director prepared a proposal. Review and apply it before creating photos.",
       }
-    : nextStep(project, jobs);
+    : nextStep(project, jobs, canPlan);
   const [more, setMore] = useState(false);
   const kind =
     page === "Image Studio"
@@ -83,6 +90,10 @@ export function NextStep({
       j.project_id === project.id &&
       ["queued", "running", "submitted", "reconciling"].includes(j.status),
   );
+  const showCreate = !!kind && needed.length > 0 && !waiting;
+  const assetName = kind === "image"
+    ? (needed.length === 1 ? "photo" : "photos")
+    : (needed.length === 1 ? "clip" : "clips");
   const create = () =>
     act(
       () =>
@@ -96,29 +107,29 @@ export function NextStep({
     <section className="next-step">
       <div>
         <strong>
-          {kind && needed.length
-            ? `${needed.length} ${kind === "image" ? "starting photos" : "clips"} to create`
+          {showCreate
+            ? `${needed.length} ${kind === "image" ? "starting " : ""}${assetName} to create`
             : next.label}
         </strong>
         <p>
-          {kind && needed.length
-            ? "Only the listed missing scenes will be created. Earlier versions stay available."
+          {showCreate
+            ? "Create the missing media for these scenes."
             : next.detail}
         </p>
       </div>
-      {kind && needed.length ? (
+      {showCreate ? (
         <button
           className="button primary"
-          disabled={busy || waiting}
+          disabled={busy}
           onClick={create}
         >
-          Create {needed.length} {kind === "image" ? "photos" : "clips"}
+          Create {needed.length} {assetName}
         </button>
       ) : (
         (next.page !== page || page === "Storyboard") && (
           <button
             className="button primary"
-            onClick={() => go(next.page === page ? "AI Director" : next.page)}
+            disabled={busy} onClick={() => next.label==="Add your first scene" ? addScene() : go(next.page === page ? "AI Director" : next.page)}
           >
             {next.label}
           </button>
@@ -221,86 +232,48 @@ export function StoryGuide({
     </div>
   );
 }
-export function HelpPage({ go }: { go: (p: string) => void }) {
+export function HelpPage({ go, openShot }: { go: (page: string) => void; openShot: () => void }) {
   return (
-    <section className="help-page">
-      <h1>A clear path to your video</h1>
-      <p>
-        Start with an idea. Choose the pictures. Add motion. Arrange the clips.
-        Save your video.
-      </p>
-      <ol>
-        {STEPS.map(([id, label]) => (
-          <li key={id}>
-            <strong>{label}</strong>
-            <p>
-              {
-                {
-                  Storyboard:
-                    "Describe your idea and review the scenes. Nothing is generated until you request it.",
-                  "Image Studio":
-                    "Choose reference images, create starting photos and pick the ones you want.",
-                  "Video Studio":
-                    "Animate the chosen photos. Review each clip before using it.",
-                  Timeline:
-                    "Put the clips in order, trim them and add optional music or voice.",
-                  Exports:
-                    "Create a finished MP4, then download it or find it on your computer.",
-                }[id]
-              }
-            </p>
-          </li>
-        ))}
-      </ol>
-      <details>
-        <summary>What do the three modes mean?</summary>
-        <p>
-          Assisted waits at your chosen review points. Autopilot continues
-          automatically after you start production. Manual starts only tasks you
-          request. You can switch modes while keeping your saved work.
-        </p>
-      </details>
-      <details>
-        <summary>Where are my files and drafts?</summary>
-        <p>
-          Saved projects and media live on this computer. Protected drafts are
-          kept in this browser until you save or discard them. A draft in one
-          browser is not available in another browser.
-        </p>
-      </details>
-      <details>
-        <summary>Why is the app waiting?</summary>
-        <p>
-          Open Activity to see whether work is paused, awaiting your review, or
-          waiting for the computer's resources. Pausing lets the current task
-          finish. If a connection is uncertain, the app checks for the original
-          result before retrying.
-        </p>
-      </details>
-      <details>
-        <summary>My studio is disconnected</summary>
-        <p>
-          Open START_STUDIO.bat on your PC. It starts the local tools and opens
-          the studio. Pair another browser with the one-use code. If your
-          browser cannot connect, use the local interface.
-        </p>
-        <a
-          className="button"
-          href="http://127.0.0.1:8770/"
-          target="_blank"
-          rel="noreferrer"
-        >
-          Open local studio
-        </a>
-      </details>
-      <div className="button-row">
-        <button className="button" onClick={() => go("Overview")}>
-          My videos
+    <section className="help-page studio-help">
+      <header><h1>Help & tutorials</h1><p>Pick a lesson or find the next step for a project you already started.</p></header>
+      <div className="help-lessons">
+        <button type="button" className="help-lesson" onClick={() => go(TUTORIAL_PAGE)}>
+          <Clapperboard className="lesson-icon" size={23} aria-hidden="true" />
+          <strong>Edit a practice film</strong><span>Compare two takes, trim the ending and save your cut. Footage is included.</span>
+          <b>Open interactive tutorial <ArrowRight size={15} aria-hidden="true" /></b>
         </button>
-        <button className="button" onClick={() => go("Settings")}>
-          Connection & settings
+        <button type="button" className="help-lesson" onClick={openShot}>
+          <Sparkles className="lesson-icon" size={23} aria-hidden="true" />
+          <strong>Make your first AI shot</strong><span>Describe a subject, choose a camera angle and see what your PC needs to turn it into motion.</span>
+          <b>Open shot guide <ArrowRight size={15} aria-hidden="true" /></b>
         </button>
       </div>
+      <h2>Working in Studio</h2>
+      <details><summary>How do I get from a story to a finished video?</summary>
+        <ol>{[
+          ["Story", "Write the idea and arrange your scenes."],
+          ["Look & photos", "Choose a starting image for each scene."],
+          ["Motion", "Animate a starting image and pick a take."],
+          ["Edit", "Order the takes, trim them and add any sound."],
+          ["Save video", "Create the finished MP4, then download it."],
+        ].map(([name, detail]) => <li key={name}><strong>{name}</strong> <span>{detail}</span></li>)}</ol>
+      </details>
+      <details><summary>Why is my render waiting?</summary>
+        <p>Open Activity and select the waiting task. It shows whether the next step needs your review, more computer memory or a running image engine. If production is paused, you can resume it from the project.</p>
+        <button type="button" className="button" onClick={() => go("Generation Queue")}>Open Activity <ArrowRight size={15} /></button>
+      </details>
+      <details><summary>How do I reconnect this browser?</summary>
+        <p>Open the SceneFlow shortcut on this PC, or double-click Open SceneFlow.cmd in the installation folder. The browser it opens connects to that Studio.</p>
+        <p>For another browser on the same PC, choose Create a connection link in the connected browser’s Settings and paste the link into the other browser’s address bar.</p>
+        <button type="button" className="button" onClick={() => go("Settings")}>Open connection settings <ArrowRight size={15} /></button>
+      </details>
+      <details><summary>Where are my files and drafts?</summary>
+        <p>Open Setup & downloads to see each media folder. Studio stores projects on this computer. Edits marked as browser drafts stay in the browser where you made them until you save or discard them.</p>
+        <button type="button" className="button" onClick={() => go("Setup")}>View folders <ArrowRight size={15} /></button>
+      </details>
+      <details><summary>Which production mode should I use?</summary>
+        <p>Choose Assisted to review at checkpoints. Choose Manual to start each task yourself. Autopilot continues through the stages after you start production.</p>
+      </details>
     </section>
   );
 }

@@ -1,0 +1,15 @@
+.comfy-setup { display: grid; gap: .8rem; min-width: 0; }
+.comfy-setup h3, .comfy-setup h4, .comfy-setup p { margin: 0; }
+.comfy-setup p, .comfy-setup strong, .comfy-files { overflow-wrap: anywhere; }
+.comfy-setup .button { justify-self: start; }
+.comfy-setup details { min-width: 0; padding: .65rem 0; border-top: 1px solid var(--line); }
+.comfy-setup details > * + * { margin-top: .65rem; }
+.comfy-setup form { display: flex; gap: .65rem; align-items: flex-end; flex-wrap: wrap; }
+.comfy-setup form label { min-width: 0; display: grid; gap: .35rem; }
+.comfy-setup input { max-width: 100%; }
+.comfy-files { padding: 0; list-style: none; margin: .35rem 0 .75rem; }
+.comfy-files li { display: grid; gap: .2rem; padding: .55rem 0; }
+.comfy-files li + li { border-top: 1px solid var(--line); }
+.comfy-files small { color: var(--muted); }
+.comfy-files a { justify-self: start; }
+.comfy-review { display:grid; gap:.65rem; min-width:0; padding:.85rem; border:1px solid var(--line); border-radius:.5rem; overflow-wrap:anywhere; } .comfy-review progress { max-width:100%; }

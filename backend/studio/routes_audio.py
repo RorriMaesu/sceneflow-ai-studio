@@ -1,5 +1,6 @@
 import asyncio
-from fastapi import APIRouter,Depends
+from pathlib import Path
+from fastapi import APIRouter,Depends,UploadFile
 from pydantic import BaseModel,ConfigDict,Field
 from .security import require_session
 from .store import db
@@ -18,6 +19,9 @@ class Line(Strict):
     cast_id:str|None=None
     start:float|None=Field(default=None,ge=0,le=36000,allow_inf_nan=False)
 class EditLine(Line):
+    revision:int
+class SelectRecording(Strict):
+    asset_id:str
     revision:int
 class Place(Strict):
     asset_id:str
@@ -47,6 +51,36 @@ async def edit_line(project_id:str,identifier:str,body:EditLine,session=Depends(
 @router.post('/projects/{project_id}/lines/{identifier}/speak')
 async def speak(project_id:str,identifier:str,session=Depends(require_session)):
     return await asyncio.to_thread(script_audio.queue_line,project_id,identifier)
+@router.post('/projects/{project_id}/lines/{identifier}/place')
+async def place_line(project_id:str,identifier:str,session=Depends(require_session)):
+    return await asyncio.to_thread(script_audio.place_line,project_id,identifier)
+
+@router.post('/projects/{project_id}/lines/{identifier}/select-recording')
+async def select_recording(project_id:str,identifier:str,body:SelectRecording,session=Depends(require_session)):
+    return await asyncio.to_thread(script_audio.select_recording,project_id,identifier,body.revision,body.asset_id)
+
+@router.post('/projects/{project_id}/lines/{identifier}/review-picture')
+async def review_picture(project_id:str,identifier:str,body:SelectRecording,session=Depends(require_session)):
+    return await asyncio.to_thread(script_audio.review_picture,project_id,identifier,body.revision,body.asset_id)
+
+@router.post('/projects/{project_id}/lines/{identifier}/import-recording')
+async def import_recording(project_id:str,identifier:str,revision:int,file:UploadFile,session=Depends(require_session)):
+    from .media import add_asset
+    from .routes_editing import receive
+    from .store import Conflict
+    line=db.one('SELECT * FROM script_lines WHERE id=? AND project_id=?',(identifier,project_id))
+    if not line:raise KeyError('Choose a script line in this project.')
+    if line['revision']!=revision:raise Conflict('Refresh this line before importing its pickup.')
+    name=Path(file.filename or '').name
+    suffix=Path(name).suffix.lower()
+    if suffix not in ('.wav','.flac','.mp3','.ogg','.m4a'):raise ValueError('Choose a supported audio recording.')
+    path=await receive(file,suffix,2*1024**3)
+    try:
+        imported=await asyncio.to_thread(add_asset,project_id,line['scene_id'],None,'audio',path,None,
+                                          {'original_name':name,'provenance':'script_recording','role':'voiceover',
+                                           'script_line_id':identifier,'script_revision':revision})
+        return await asyncio.to_thread(script_audio.select_recording,project_id,identifier,revision,imported['id'])
+    finally:path.unlink(missing_ok=True)
 @router.post('/projects/{project_id}/sound/place')
 async def place(project_id:str,body:Place,session=Depends(require_session)):
     return script_audio.place(project_id,body.asset_id,body.start)

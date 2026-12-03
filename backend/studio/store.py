@@ -1,8 +1,10 @@
+import hashlib
 import json
 import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from .config import ROOT
 
@@ -26,10 +28,15 @@ class Conflict(Exception):
 class Store:
     def __init__(self, path=None):
         self.path = path or ROOT / 'database' / 'studio.sqlite3'
+        self._transaction = ContextVar('active_studio_transaction', default=None)
         self.migrate()
 
     @contextmanager
     def connect(self, write=False):
+        active = self._transaction.get()
+        if active is not None:
+            yield active
+            return
         con = sqlite3.connect(str(self.path), timeout=15)
         con.row_factory = sqlite3.Row
         con.execute('PRAGMA foreign_keys=ON')
@@ -45,11 +52,24 @@ class Store:
         finally:
             con.close()
 
+    @contextmanager
+    def transaction(self):
+        """Commit several synchronous store operations together, including their events."""
+        if self._transaction.get() is not None:
+            raise RuntimeError('A studio transaction is already open.')
+        with self.connect(True) as con:
+            token = self._transaction.set(con)
+            try:
+                yield con
+            finally:
+                self._transaction.reset(token)
+
     def migrate(self):
         with self.connect() as con:
             con.execute('PRAGMA journal_mode=WAL')
             con.executescript('''
             CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY, applied REAL);
+            CREATE TABLE IF NOT EXISTS creation_requests(request_id TEXT PRIMARY KEY,signature TEXT NOT NULL,resource_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,brief TEXT NOT NULL,mode TEXT NOT NULL DEFAULT 'hybrid',revision INTEGER NOT NULL DEFAULT 1,settings TEXT NOT NULL,archived INTEGER DEFAULT 0,created REAL,updated REAL);
             CREATE TABLE IF NOT EXISTS scenes(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,position INTEGER,revision INTEGER NOT NULL,revision_id TEXT NOT NULL,body TEXT NOT NULL,selected_image_id TEXT,selected_video_id TEXT,created REAL,updated REAL);
             CREATE TABLE IF NOT EXISTS scene_revisions(id TEXT PRIMARY KEY,scene_id TEXT REFERENCES scenes(id),number INTEGER,body TEXT,created REAL,UNIQUE(scene_id,number));
@@ -77,6 +97,22 @@ class Store:
         with self.connect() as con:
             return [dict(row) for row in con.execute(sql, args).fetchall()]
 
+    def create_once(self, request_id, kind, payload, create):
+        """Commit the resource and its retry receipt together, including legacy unkeyed creates."""
+        with self.transaction() as con:
+            if request_id is None:
+                return create(con)
+            signature = hashlib.sha256(json.dumps([kind, payload], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            key = str(request_id)
+            previous = con.execute('SELECT signature,resource_id FROM creation_requests WHERE request_id=?', (key,)).fetchone()
+            if previous:
+                if previous['signature'] != signature:
+                    raise Conflict('This draft already created a project with different details. Open the saved project to edit it, or clear this draft to create another.')
+                return previous['resource_id']
+            identifier = create(con)
+            con.execute('INSERT INTO creation_requests VALUES(?,?,?)', (key, signature, identifier))
+            return identifier
+
     def one(self, sql, args=()):
         rows = self.all(sql, args)
         return rows[0] if rows else None
@@ -95,8 +131,12 @@ class Store:
         members={}
         if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='production_sequences'"):
             members={r['project_id']:r['production_id'] for r in self.all('SELECT s.project_id,e.production_id FROM production_sequences s JOIN production_episodes e ON e.id=s.episode_id')}
+        guided = set()
+        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='first_shot_requests'"):
+            guided = {r['project_id'] for r in self.all('SELECT project_id FROM first_shot_requests')}
         for row in rows:
             row['production_id']=members.get(row['id'])
+            row['guided_shot'] = row['id'] in guided
             row['settings'] = json.loads(row['settings'])
             row['scene_count'] = self.one('SELECT COUNT(*) n FROM scenes WHERE project_id=?', (row['id'],))['n']
         return rows

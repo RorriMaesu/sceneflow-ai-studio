@@ -4,6 +4,16 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $studioRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $pythonPath = Join-Path $studioRoot '.venv\Scripts\python.exe'
+$setupState = Join-Path $studioRoot 'local\windows-setup.json'
+if (Test-Path -LiteralPath $setupState) {
+    $runtime = Get-Content -LiteralPath $setupState -Raw | ConvertFrom-Json
+    $pythonPath = $runtime.python
+    $env:STUDIO_PORT = [string]$runtime.port
+}
+$env:STUDIO_ROOT = $studioRoot
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$env:TEMP = Join-Path $studioRoot 'temp'
+$env:TMP = $env:TEMP
 $launchPath = Join-Path $studioRoot 'backend\launch.py'
 if (!(Test-Path -LiteralPath $pythonPath) -or !(Test-Path -LiteralPath $launchPath)) { throw 'Run SETUP_STUDIO.bat before starting the tray.' }
 if ($CheckOnly) { Write-Output 'Tray assemblies and installation paths verified.'; exit 0 }

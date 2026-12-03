@@ -27,7 +27,9 @@ export const clip = (s: Scene) =>
 export const currentPhoto = (s: Scene) =>
   !!photo(s) && s.image_current !== false;
 export const currentClip = (s: Scene) => !!clip(s) && s.video_current !== false;
-export function nextStep(project: Project, jobs: Job[]) {
+const hasImportedFootage = (s: Scene) =>
+  currentClip(s) && clip(s)?.metadata?.provenance === "user_import";
+export function nextStep(project: Project, jobs: Job[], canPlan=true) {
   const scenes = project.scenes.filter((s) => !s.body.disabled);
   const pending = jobs.some(
     (j) =>
@@ -44,17 +46,18 @@ export function nextStep(project: Project, jobs: Job[]) {
   if (!scenes.length)
     return {
       page: "Storyboard",
-      label: "Plan my scenes",
-      detail: "Describe your idea, then review the suggested scenes.",
+      label: canPlan ? "Plan my scenes" : "Add your first scene",
+      detail: canPlan ? "Describe your idea, then review the suggested scenes." : "Give the opening scene a name, then add footage or describe a shot.",
     };
-  const needPhoto = scenes.filter((s) => !currentPhoto(s));
+  const generated = scenes.filter((s) => !hasImportedFootage(s));
+  const needPhoto = generated.filter((s) => !currentPhoto(s));
   if (needPhoto.length)
     return {
       page: "Image Studio",
       label: "Choose starting photos",
       detail: `${needPhoto.length} scene${needPhoto.length === 1 ? " needs" : "s need"} a current starting photo.`,
     };
-  if (scenes.some((s) => !photo(s)?.approved))
+  if (generated.some((s) => !photo(s)?.approved))
     return {
       page: "Image Studio",
       label: "Review starting photos",
@@ -84,7 +87,7 @@ export function neededScenes(project: Project, kind: "image" | "video") {
     (s) =>
       !s.body.disabled &&
       (kind === "image"
-        ? !currentPhoto(s) &&
+        ? !hasImportedFootage(s) && !currentPhoto(s) &&
           !s.assets.some(
             (a) =>
               a.kind === "image" &&

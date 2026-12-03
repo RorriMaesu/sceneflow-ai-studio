@@ -1,8 +1,12 @@
-import { useState } from "react";
-import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ArrowRight, ChevronDown, Settings2, X } from "lucide-react";
+import { useRecoverableDraft } from "./recoverable-draft";
 import type { Mode } from "./types";
+import "./project-entry.css";
+
 export interface NewVideoOptions {
-  purpose?: 'short'|'series'|'movie'|'music_video';
+  request_id?: string;
+  purpose?: "short" | "series" | "movie" | "music_video";
   title: string;
   brief: string;
   length: number;
@@ -12,210 +16,178 @@ export interface NewVideoOptions {
   plan: boolean;
   reference?: File;
 }
-export function NewVideoWizard({
-  close,
-  create,
-  busy,
-  models,
-}: {
-  close: () => void;
-  create: (v: NewVideoOptions) => Promise<any>;
-  busy: boolean;
-  models: any[];
-}) {
-  const model = models.find((m) => !m.remote_host)?.name || "";
-  const empty = {
-    purpose:'short' as const,
-    title: "",
-    brief: "",
-    length: 15,
-    shape: "landscape",
-    mode: "hybrid" as Mode,
-    model,
-    plan: true,
-  };
-  const draft = useRecoverableDraft(
-    "new-video",
-    empty,
-    0,
-    (v) =>
-      typeof v?.title === "string" &&
-      typeof v?.brief === "string" &&
-      ["manual", "hybrid", "automatic"].includes(v?.mode),
-  );
-  const form = draft.value;
-  const [reference, setReference] = useState<File>();
-  const [error, setError] = useState("");
-  const change = (key: string, value: any) =>
-    draft.setValue((v) => ({ ...v, [key]: value }));
 
+type Model = { name: string; remote_host?: string; remote_model?: string };
+const formats: Record<string, string> = { landscape: "Wide", portrait: "Vertical", square: "Square" };
+const modes: Record<Mode, string> = { hybrid: "Assisted", automatic: "Autopilot", manual: "Manual" };
+const modeHints: Record<Mode, string> = {
+  hybrid: "Studio pauses at your review points.",
+  automatic: "Once you start production, Studio continues through the stages.",
+  manual: "You start each task yourself.",
+};
+
+export function NewVideoWizard({ close, create, busy, models, problem }: {
+  close: () => void;
+  create: (options: NewVideoOptions) => Promise<unknown>;
+  busy: boolean;
+  models: Model[];
+  problem: string;
+}) {
+  const localModels = models.filter(m => !m.remote_host && !m.remote_model && !m.name.endsWith("-cloud") && !m.name.includes(":cloud"));
+  const empty: NewVideoOptions = {
+    purpose: "short", title: "", brief: "", length: 15, shape: "landscape",
+    mode: "hybrid", model: localModels[0]?.name || "", plan: true,
+  };
+  const draft = useRecoverableDraft("new-video", empty, 0, v =>
+    typeof v?.title === "string" && typeof v?.brief === "string" && Object.hasOwn(modes, v.mode));
+  const form = draft.value;
+  const short = !form.purpose || form.purpose === "short";
+  const model = localModels.find(m => m.name === form.model)?.name || localModels[0]?.name || "";
+  const planning = short && form.plan && !!model;
+  const briefLimit = short ? 29000 : 12000;
+  const [reference, setReference] = useState<File>();
+  const fileField = useRef<HTMLInputElement>(null);
+  const [error, setError] = useState("");
+  const [failed, setFailed] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const locked = busy || submitting;
+  const dialog = useRef<HTMLElement>(null);
+
+  function requestClose() {
+    if (locked || submittingRef.current) return;
+    if (draft.dirty && draft.storageError) setConfirmClose(true);
+    else close();
+  }
+  useEffect(() => {
+    function onEscape(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      const dialogs = document.querySelectorAll('[role="dialog"]');
+      if (dialogs[dialogs.length - 1] !== dialog.current) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      requestClose();
+    }
+    window.addEventListener("keydown", onEscape, true);
+    return () => window.removeEventListener("keydown", onEscape, true);
+  });
+
+  function change<K extends keyof NewVideoOptions>(key: K, value: NewVideoOptions[K]) {
+    setError("");
+    setFailed(false);
+    if (key === "purpose") setReference(undefined);
+    draft.setValue(previous => ({ ...previous, request_id: previous.request_id || crypto.randomUUID(), [key]: value }));
+  }
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (locked || submittingRef.current) return;
+    if (!form.title.trim()) return setError("Give your production a name.");
+    if (planning && !form.brief.trim()) return setError("Describe one thing that happens so the Director can plan your scenes.");
+    if (form.brief.length > briefLimit) return setError("Shorten the description to " + briefLimit.toLocaleString() + " characters for this format.");
+    setError("");
+    setFailed(false);
+    const requestId = form.request_id || crypto.randomUUID();
+    setConfirmClose(false);
+    if (!form.request_id) draft.setValue(previous => ({ ...previous, request_id: requestId }));
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      const result = await create({
+        ...form, request_id: requestId, title: form.title.trim(), brief: form.brief.trim(),
+        model, plan: planning, reference: short ? reference : undefined,
+      });
+      if (!result) {
+        setFailed(true);
+        return;
+      }
+      draft.adopt(empty, 0);
+      close();
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  }
   return (
     <div className="modal-backdrop">
-      <section
-        className="modal wide new-video-wizard"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="new-title"
-      >
-        <button
-          className="modal-close"
-          aria-label="Close new project"
-          onClick={close}
-        >
-          ×
-        </button>
-        <h2 id="new-title">What will you make?</h2>
-        <p>
-          Describe what you have in mind. You can change everything as you go.
-        </p>
-        <DraftNotice draft={draft} savedLabel="Nothing has been created yet." />
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (!form.title.trim()) {
-              setError("Give your video a name.");
-              return;
-            }
-            const result = await create({
-              ...form,
-              model: form.model || model,
-              title: form.title.trim(),
-              reference,
-            });
-            if (!result) {
-              setError(
-                "Your video could not be created. Your draft is kept. Close this form to view the problem details, or try again.",
-              );
-              return;
-            }
-            if (result) {
-              draft.adopt(empty, 0);
-              try {
-                localStorage.removeItem("sceneflow.safe-draft.new-video");
-              } catch {}
-              close();
-            }
-          }}
-        >
-          <label>What are you making?<select value={form.purpose||'short'} onChange={e=>change('purpose',e.target.value)}><option value="short">Short video</option><option value="series">Show or series</option><option value="movie">Movie</option><option value="music_video">Music video</option></select></label>
-          <label>
-            Name
-            <input
-              autoFocus
-              required
-              maxLength={160}
-              value={form.title}
-              onChange={(e) => change("title", e.target.value)}
-              placeholder="For example: A magical forest at night"
-            />
-          </label>
-          <label>
-            What is it about?
-            <textarea
-              required={(form.purpose||'short')==='short' && form.plan && !!model}
-              maxLength={(form.purpose||'short')==='short'?29000:12000}
-              rows={3}
-              value={form.brief}
-              onChange={(e) => change("brief", e.target.value)}
-              placeholder="Describe the characters, setting and action in everyday words."
-            />
-          </label>
-          {(form.purpose||'short')==='short' && <><div className="settings-grid">
-            <label>
-              Approximate length
-              <select
-                value={form.length}
-                onChange={(e) => change("length", Number(e.target.value))}
-              >
-                <option value={15}>15 seconds · short idea</option>
-                <option value={30}>30 seconds · a small story</option>
-                <option value={60}>1 minute · more scenes</option>
-              </select>
+      <section ref={dialog} className="modal wide new-video-wizard project-entry" role="dialog" aria-modal="true" aria-labelledby="new-title">
+        <button type="button" className="modal-close" aria-label="Close new project" disabled={locked} onClick={requestClose}><X size={18} /></button>
+        <h2 id="new-title">New production</h2>
+        <form onSubmit={submit}>
+          <fieldset className="entry-controls" disabled={locked}>
+          <div className="entry-identity">
+            <label>Name
+              <input data-dialog-start required maxLength={160} value={form.title} onChange={e => change("title", e.target.value)} placeholder="Untitled production" />
             </label>
-            <label>
-              Video shape
-              <select
-                value={form.shape}
-                onChange={(e) => change("shape", e.target.value)}
-              >
-                <option value="landscape">Wide · screens and YouTube</option>
-                <option value="portrait">Tall · phone videos</option>
-                <option value="square">Square</option>
+            <label>Production type
+              <select value={form.purpose || "short"} onChange={e => change("purpose", e.target.value as NewVideoOptions["purpose"])}>
+                <option value="short">Short video</option><option value="series">Show or series</option>
+                <option value="movie">Movie</option><option value="music_video">Music video</option>
               </select>
             </label>
           </div>
-          <label>
-            How would you like to work?
-            <select
-              value={form.mode}
-              onChange={(e) => change("mode", e.target.value)}
-            >
-              <option value="hybrid">
-                Assisted · review as you go (recommended)
-              </option>
-              <option value="automatic">
-                Autopilot · continue automatically after I start
-              </option>
-              <option value="manual">Manual · I request each task</option>
-            </select>
+          <label>What happens? {!planning && <small>(optional)</small>}
+            <textarea rows={3} required={planning} maxLength={briefLimit} value={form.brief} onChange={e => change("brief", e.target.value)}
+              placeholder="A train arrives at an empty platform just before midnight." />
           </label>
-          <details>
-            <summary>Add a reference picture · optional</summary>
-            <label>
-              Picture to guide the look
-              <input
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                onChange={(e) => setReference(e.target.files?.[0])}
-              />
-            </label>
-            <p className="muted">
-              Your picture stays local. Re-select it if you close or reload this
-              form.
-            </p>
-          </details>
-          <label className="check-label">
-            <input
-              type="checkbox"
-              checked={form.plan && !!model}
-              disabled={!model}
-              onChange={(e) => change("plan", e.target.checked)}
-            />
-            Plan my scenes with the local Director
-          </label>
-          {!model && (
-            <p>
-              Your story helper is not available yet. You can create the video
-              and add scenes yourself.
-            </p>
-          )}
-          <details>
-            <summary>Advanced · story helper</summary>
-            <label>
-              Installed planning model
-              <select
-                value={form.model}
-                onChange={(e) => change("model", e.target.value)}
-              >
-                {models.map((m) => (
-                  <option key={m.name} value={m.name}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </details>
-          </>}
-          <p>{(form.purpose||'short')==='short' ? "The length is a planning target. Review the story before creating photos or clips. Add voices and music in Story or Edit." : "Plan your whole production first. Episodes and chapters use the same simple workflow, one manageable sequence at a time. Creating this plan starts no footage or sound."}</p>
-          {error && <p role="alert">{error}</p>}
-          <button type="submit" className="button primary" disabled={busy}>
-            {busy
-              ? "Creating your production…"
-              : (form.purpose||'short')!=='short' ? "Create production" : form.plan && model
-                ? "Create & plan scenes"
-                : "Create video"}
-          </button>
+          {short ? <>
+            <details className="entry-options">
+              <summary><Settings2 size={17} aria-hidden="true" /><span>Format and workflow<small>{formats[form.shape]} · {form.length} seconds · {modes[form.mode]}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
+              <div className="entry-fields">
+                <label>Planning length
+                  <select value={form.length} onChange={e => change("length", Number(e.target.value))}>
+                    <option value={15}>15 seconds</option><option value={30}>30 seconds</option><option value={60}>1 minute</option>
+                  </select>
+                </label>
+                <label>Video shape
+                  <select value={form.shape} onChange={e => change("shape", e.target.value)}>
+                    {Object.entries(formats).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+                  </select>
+                </label>
+                <label className="entry-wide">How should production run?
+                  <select aria-describedby="entry-mode-hint" value={form.mode} onChange={e => change("mode", e.target.value as Mode)}>
+                    <option value="hybrid">Assisted</option>
+                    <option value="automatic">Autopilot</option>
+                    <option value="manual">Manual</option>
+                  </select>
+                  <small id="entry-mode-hint">{modeHints[form.mode]}</small>
+                </label>
+                <label className="entry-wide">Reference picture <small>(optional)</small>
+                  <input ref={fileField} type="file" accept="image/png,image/jpeg,image/webp" onChange={e => setReference(e.target.files?.[0])} />
+                  <small>Choose the file again if you close this form.</small>
+                </label>
+                {localModels.length > 1 && <label className="entry-wide">Story planning model
+                  <select value={model} onChange={e => change("model", e.target.value)}>
+                    {localModels.map(m => <option key={m.name}>{m.name}</option>)}
+                  </select>
+                </label>}
+              </div>
+            </details>
+            {model ? <label className="check-label entry-plan">
+              <input type="checkbox" checked={planning} onChange={e => change("plan", e.target.checked)} />
+              <span>Plan scenes with the Director<small>You review the proposed scenes before creating footage.</small></span>
+            </label> : <p className="entry-note">You can add scenes by hand. Connect a local story model to have the Director draft them.</p>}
+          </> : <p className="entry-note">{form.purpose === "music_video" ? "You’ll open an edit where you can add your song." : "You’ll start with a production plan and add episodes or chapters as you go."}</p>}
+          {(error || failed) && <p className="entry-error" role="alert">{error || problem || "Studio could not create this production. Your draft is still here."}</p>}
+          <div className="entry-submit">
+            <span data-unprotected={draft.dirty && draft.storageError && !submitting ? "true" : undefined} role={draft.storageError ? "alert" : "status"}>{draft.storageError || (draft.dirty ? "Draft saved in this browser" : "")}</span>
+            <button type="submit" className="button primary" disabled={locked}>{locked ? "Creating…" : planning ? "Create & plan scenes" : short ? "Create video" : "Create production"}<ArrowRight size={16} aria-hidden="true" /></button>
+          </div>
+          </fieldset>
         </form>
+        {confirmClose && !locked && <div className="entry-close-confirm" role="group" aria-label="Discard unsaved draft">
+          <p>This browser couldn’t save your draft. Discard it and close?</p>
+          <button type="button" autoFocus className="button" onClick={() => setConfirmClose(false)}>Keep editing</button>
+          <button type="button" className="button" onClick={() => { draft.discard(); close(); }}>Discard and close</button>
+        </div>}
+        {draft.dirty && <button type="button" className="entry-reset" disabled={locked} onClick={() => {
+          draft.discard();
+          setReference(undefined);
+          if (fileField.current) fileField.current.value = "";
+          setConfirmClose(false);
+          setError("");
+          setFailed(false);
+        }}>Clear draft</button>}
       </section>
     </div>
   );

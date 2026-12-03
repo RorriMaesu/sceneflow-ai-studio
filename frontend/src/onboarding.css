@@ -1,0 +1,40 @@
+.welcome-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.07fr) minmax(0, 1fr);
+  height: auto;
+  min-height: 240px;
+  padding: 0;
+  margin-bottom: 24px;
+}
+.welcome-hero .hero-copy { padding: clamp(20px, 3vw, 44px); }
+.welcome-hero h1 { font-size: clamp(29px, 3vw, 44px); line-height: 1.1; }
+.welcome-hero p { max-width: 38em; font-size: 15px; line-height: 1.5; color: #c8c6d4; }
+.welcome-hero .hero-actions, .readiness-coach .button-row { flex-wrap: wrap; }
+.welcome-hero .hero-actions { align-items: center; }
+.welcome-still { position: relative; align-self: stretch; min-height: 220px; margin: 0; background: #14223b; }
+.welcome-still img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.welcome-still figcaption {
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 26px 15px 12px;
+  background: linear-gradient(transparent, #0a0d1be6);
+  font-size: 12px;
+  font-weight: 600;
+  color: #fff;
+}
+.help-page > .button { margin: 10px 0; }
+.primary-edit { scroll-margin-top: 72px; }
+main :is(h1, h2, h3)[tabindex="-1"]:focus { outline: none; }
+@media (max-width: 900px) {
+  .welcome-hero { grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr); }
+}
+@media (max-width: 620px) {
+  .welcome-hero { display: flex; flex-direction: column-reverse; align-items: stretch; }
+  .welcome-still { min-height: 0; aspect-ratio: 2.8; }
+  .welcome-hero .hero-copy { width: auto; padding: 20px; }
+  .welcome-hero .hero-actions, .readiness-coach .button-row { align-items: stretch; }
+  .welcome-hero .button, .readiness-coach .button { white-space: normal; }
+}

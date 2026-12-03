@@ -57,6 +57,8 @@ export function productionState(
       paused,
       active,
     };
+  if(!scoped.length && !project.scenes.length && !project.timeline?.clips?.length)
+    return {label:"Ready for your first scene",detail:"Start your storyboard below.",paused,active};
   if (project.mode === "manual")
     return {
       label: scoped.some((j) => j.status === "queued")

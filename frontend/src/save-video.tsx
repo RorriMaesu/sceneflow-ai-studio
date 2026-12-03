@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request, useConnection } from "./api";
-import { readDraft, changed } from "./draft-store";
+import { requestSavedExport, useExportDraft } from "./export-drafts";
 import type { Project, Job, Asset } from "./types";
 export function SaveVideoPage({
   project,
@@ -26,31 +26,9 @@ export function SaveVideoPage({
     queryFn: () => request(`/api/projects/${project.id}/exports?page=${page}`),
     refetchInterval: 4000,
   });
-  const hasDraft = () => {
-    try {
-      const d = readDraft<any>(
-        localStorage,
-        "timeline." + project.id,
-        (v) => Array.isArray(v?.clips) && !!v?.settings,
-      );
-      const c=readDraft<any>(localStorage,'captions.'+project.id,v=>Array.isArray(v?.items));
-      return !!d && changed(d.value, d.baseline) || !!c && changed(c.value,c.baseline);
-    } catch {
-      return false;
-    }
-  };
-  const [draft, setDraft] = useState(hasDraft);
-  useEffect(() => {
-    const refresh = () => setDraft(hasDraft());
-    window.addEventListener("storage", refresh);
-    window.addEventListener("sceneflow-draft-changed", refresh);
-    return () => {
-      window.removeEventListener("storage", refresh);
-      window.removeEventListener("sceneflow-draft-changed", refresh);
-    };
-  }, [project.id]);
+  const draft = useExportDraft(project.id);
   const exports = jobs.filter(
-    (j) => j.project_id === project.id && j.kind === "export",
+    (j) => j.project_id === project.id && j.kind === "export" && !j.snapshot?.is_editing_preview,
   );
   const active = exports.find((j) =>
     ["queued", "running", "submitted", "reconciling"].includes(j.status),
@@ -77,8 +55,7 @@ export function SaveVideoPage({
       {draft ? (
         <div className="draft-warning panel">
           <p>
-            Your edit has a protected draft that has not been applied yet. Save
-            or discard it in Edit before creating the finished video.
+            Save or discard your {draft === "captions" ? "caption" : "timeline"} changes in Edit before creating the finished video.
           </p>
           <button className="button primary" onClick={() => go("Timeline")}>
             Return to my edit
@@ -110,10 +87,7 @@ export function SaveVideoPage({
               act(async () => {
                 setSubmitting(true);
                 try {
-                  const r = await request(
-                    `/api/projects/${project.id}/export`,
-                    {},
-                  );
+                  const r = await requestSavedExport(project.id);
                   setRequested(r.job_id);
                   history.refetch();
                 } finally {
@@ -128,6 +102,7 @@ export function SaveVideoPage({
           </button>
         </div>
       )}
+      {jobs.some(j=>j.project_id===project.id && j.kind==="export" && j.snapshot?.is_editing_preview && ["queued","running","submitted","reconciling"].includes(j.status)) && <p role="status">An editing preview is in progress. {active||waiting?"Your finished video has also been requested.":"Choose Create finished video to queue a final MP4."}</p>}
       {active && (
         <p role="status">
           {active.status === "queued"
@@ -147,7 +122,7 @@ export function SaveVideoPage({
         <p>Loading saved videos…</p>
       ) : history.data?.items?.length ? (
         <div className="export-grid">
-          {history.data.items.map((a: Asset) => (
+          {history.data.items.map((a: Asset & { current_edit?: boolean }) => (
             <article className="export-card" key={a.id}>
               {renderMedia(a)}
               <h3>
@@ -158,7 +133,8 @@ export function SaveVideoPage({
                     : "Saved video"}
               </h3>
               <p>
-                {a.metadata.timeline_revision === project.timeline.revision
+                {a.current_edit === undefined ? `Saved edit ${a.metadata.timeline_revision}`
+                  : a.current_edit && a.metadata.timeline_revision === project.timeline.revision
                   ? "Current saved edit"
                   : "Earlier saved edit"}{" "}
                 · {Number(a.metadata.duration || 0).toFixed(1)} seconds

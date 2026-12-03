@@ -16,6 +16,44 @@ from .store import db, encode, now, uid
 export_owner = ContextVar('export_owner', default=None)
 
 
+def process_image(process):
+    image = Path(process.exe())
+    if image.is_absolute() or os.name != 'nt':
+        return image.resolve()
+    # psutil's device-to-drive lookup can omit the drive letter on mapped Windows volumes.
+    # Ask the OS for the mapped executable image of this PID, independent of argv[0].
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    open_process = kernel.OpenProcess
+    open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_process.restype = wintypes.HANDLE
+    handle = open_process(0x1000, False, process.pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = wintypes.DWORD(len(buffer))
+        if not kernel.QueryFullProcessImageNameW(wintypes.HANDLE(handle), 0, buffer, ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return Path(buffer.value).resolve()
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
+def matches_registered_image(process, registered):
+    expected = Path(registered)
+    current = process_image(process)
+    if os.name == 'nt' and expected.root and not expected.drive:
+        # Older workers recorded a device-root path. Accept its missing drive only when
+        # the absolute launch executable and Windows' independent image lookup agree.
+        launched = Path(process.cmdline()[0])
+        if not launched.is_absolute() or launched.resolve() != current:
+            return False
+        expected = Path(launched.drive + str(expected))
+    return expected.is_absolute() and expected.resolve() == current
+
+
 class MediaCancelled(ValueError):
     pass
 
@@ -29,7 +67,7 @@ def stop_export_worker(job_id, store=None):
         process=psutil.Process(owner['pid'])
         if abs(process.create_time()-owner['created'])>=.01:
             marker.unlink(missing_ok=True);return
-        matches=str(Path(process.exe()).resolve()).casefold()==owner['binary'].casefold()
+        matches=str(process_image(process)).casefold()==owner['binary'].casefold()
         matches=matches and (process.cmdline()==owner['arguments'] if owner.get('arguments') else any('export-'+job_id in p for p in process.cmdline()))
         if not matches:raise ValueError('The previous export worker could not be verified. Review it before retrying.')
         process.kill();process.wait(timeout=10)
@@ -148,7 +186,7 @@ def verify(path, kind):
     return result
 
 
-def add_asset(project_id, scene_id, job_id, kind, incoming, source_asset_id=None, extra=None):
+def add_asset(project_id, scene_id, job_id, kind, incoming, source_asset_id=None, extra=None, *, rollback=None):
     if source_asset_id:
         source = db.one('SELECT * FROM assets WHERE id=?', (source_asset_id,))
         if not source or source['project_id'] != project_id or (scene_id and source['scene_id'] != scene_id):
@@ -167,6 +205,14 @@ def add_asset(project_id, scene_id, job_id, kind, incoming, source_asset_id=None
     destination.parent.mkdir(parents=True, exist_ok=True)
     require_space(destination.parent, incoming.stat().st_size)
     temporary = destination.with_suffix(destination.suffix+'.part')
+    if rollback is not None:
+        # These names contain a newly generated asset UUID. An outer transaction
+        # can remove this import's files if a later take or timeline save fails.
+        owned = [temporary, destination, destination.with_suffix(destination.suffix+'.unverified')]
+        if kind == 'image':
+            owned.append(destination.with_suffix('.thumbnail.jpg'))
+        for path in owned:
+            rollback.callback(path.unlink, missing_ok=True)
     shutil.copyfile(incoming, temporary)
     metadata = {**verify(temporary, kind), **(extra or {})}
     if job_id and kind in ['image','video']:

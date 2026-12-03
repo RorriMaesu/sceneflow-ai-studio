@@ -1,5 +1,5 @@
 """Native Windows folder picker, without Tk or an extra GUI dependency."""
-def pick_folder():
+def pick_folder(title='Choose a SceneFlow library folder'):
     import os,threading
     if os.name!='nt':raise ValueError('Choose recommended folders on this system.')
     result={}
@@ -22,7 +22,7 @@ def pick_folder():
             ole.CoCreateInstance.argtypes=[ctypes.POINTER(GUID),ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(GUID),ctypes.POINTER(ctypes.c_void_p)];ole.CoCreateInstance.restype=ctypes.c_long
             checked(ole.CoCreateInstance(ctypes.byref(guid('dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7')),None,1,ctypes.byref(guid('d57c7288-d4ad-4768-be02-9d969532d960')),ctypes.byref(dialog)))
             checked(method(dialog,9,ctypes.c_long,wintypes.DWORD)(dialog,0x20|0x40|0x800|0x8|0x2000000))
-            checked(method(dialog,17,ctypes.c_long,ctypes.c_wchar_p)(dialog,'Choose a SceneFlow library folder'))
+            checked(method(dialog,17,ctypes.c_long,ctypes.c_wchar_p)(dialog,title))
             code=method(dialog,3,ctypes.c_long,wintypes.HWND)(dialog,None)
             if code&0xffffffff==0x800704c7:result['path']=None;return
             checked(code)
@@ -37,5 +37,5 @@ def pick_folder():
             if dialog:method(dialog,2,ctypes.c_ulong)(dialog)
             if initialized:ole.CoUninitialize()
     thread=threading.Thread(target=show,name='SceneFlow folder chooser');thread.start();thread.join()
-    if 'error' in result:raise ValueError('The Windows folder picker could not open. Use recommended folders, then try again.') from result['error']
+    if 'error' in result:raise ValueError('The Windows folder picker could not open. Open SceneFlow on this PC and try again.') from result['error']
     return result.get('path')

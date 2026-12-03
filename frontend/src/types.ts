@@ -29,6 +29,7 @@ export interface Scene {
 }
 export interface Project {
   production_id?: string | null;
+  guided_shot?: boolean;
   id: string;
   title: string;
   brief: string;
@@ -52,8 +53,11 @@ export interface Job {
   error: string | null;
   created: number;
   dependencies: string[];
+  wait_reason?: string;
+  wait_action?: string;
 }
 export interface Bootstrap {
+  workspace_folder?: string;
   version: string;
   phase: string;
   projects: Project[];

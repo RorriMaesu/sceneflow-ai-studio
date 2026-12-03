@@ -30,7 +30,7 @@ def require_session(request: Request):
         raise HTTPException(401, 'Connect to your local Studio Agent first.')
     row = db.one('SELECT * FROM sessions WHERE hash=?', (digest(authorization[7:]),))
     if not row or row['expires'] < now():
-        raise HTTPException(401, 'Your connection expired. Pair with the Studio Agent again.')
+        raise HTTPException(401, 'Your connection expired. Open the installed SceneFlow app again to reconnect.')
     origin = request.headers.get('origin')
     if origin is not None and origin != row['origin']:
         raise HTTPException(403, 'This session belongs to a different browser origin.')
@@ -49,7 +49,7 @@ def pair(code, origin, label, client):
         raise HTTPException(429, 'Too many pairing attempts. Wait one minute and try again.')
     if private['pair_expires'] < now() or not hmac.compare_digest(code, private['pair_code']):
         failures[client].append(now())
-        raise HTTPException(401, 'That pairing code is invalid or expired. Open the local launcher for a new code.')
+        raise HTTPException(401, 'That connection link or code is incorrect, expired or already used. Open SceneFlow again, then create a new link in Settings.')
     token = secrets.token_urlsafe(32)
     db.execute('INSERT INTO sessions VALUES(?,?,?,?,?)', (digest(token), origin, label, now()+7*86400, now()))
     rotate_pair_code()

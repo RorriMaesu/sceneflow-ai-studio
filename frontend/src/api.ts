@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { readPreference, writePreference } from "./browser-preferences";
 
 interface Connection {
   url: string;
@@ -6,24 +7,30 @@ interface Connection {
   set: (url: string, token: string) => void;
   disconnect: () => void;
 }
-const initial = new URLSearchParams(location.hash.slice(1));
-export const initialPairCode = initial.get("pair") || "";
-if (initialPairCode)
-  history.replaceState(null, "", location.pathname + location.search);
+export function consumeLaunchPairCode() {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  if (!fragment.has("pair")) return "";
+  const code = fragment.get("pair") || "";
+  history.replaceState(history.state, "", location.pathname + location.search);
+  return code;
+}
+export const initialPairCode = consumeLaunchPairCode();
+export const localAgentUrl =
+  ["127.0.0.1", "localhost"].includes(location.hostname) && location.port !== "5173"
+    ? location.origin : "http://127.0.0.1:8770";
 export const useConnection = create<Connection>((set) => ({
   url:
-    localStorage.getItem("sceneflow.agent") ||
-    (location.hostname === "127.0.0.1" && location.port !== "5173"
-      ? location.origin
-      : "http://127.0.0.1:8770"),
-  token: localStorage.getItem("sceneflow.session") || "",
+    (initialPairCode && localAgentUrl) ||
+    readPreference("sceneflow.agent") ||
+    localAgentUrl,
+  token: readPreference("sceneflow.session") || "",
   set: (url, token) => {
-    localStorage.setItem("sceneflow.agent", url);
-    localStorage.setItem("sceneflow.session", token);
+    writePreference("sceneflow.agent", url);
+    writePreference("sceneflow.session", token);
     set({ url, token });
   },
   disconnect: () => {
-    localStorage.removeItem("sceneflow.session");
+    writePreference("sceneflow.session", null);
     set({ token: "" });
   },
 }));
@@ -32,8 +39,9 @@ export async function request<T = any>(
   path: string,
   body?: unknown,
   method?: string,
+  agent: Pick<Connection, "url" | "token"> = useConnection.getState(),
 ): Promise<T> {
-  const { url, token } = useConnection.getState();
+  const { url, token } = agent;
   const options: RequestInit = {
     method: method || (body === undefined ? "GET" : "POST"),
     headers: {
@@ -47,7 +55,7 @@ export async function request<T = any>(
     response = await fetch(url + path, options);
   } catch {
     throw new Error(
-      "Your local Studio Agent is not reachable. Start START_STUDIO.bat, or allow local-network access in your browser. The local interface is also available at " +
+      "Open SceneFlow on this PC to reconnect. If your browser asks for local network access, allow it for SceneFlow. Your local studio address is " +
         url,
     );
   }
@@ -55,8 +63,9 @@ export async function request<T = any>(
     const data = await response
       .json()
       .catch(() => ({ detail: response.statusText }));
-    if (response.status === 401 && path !== "/api/pair")
-      useConnection.getState().disconnect();
+    const current = useConnection.getState();
+    if (response.status === 401 && path !== "/api/pair" && current.token === token && current.url === url)
+      current.disconnect();
     throw new Error(
       typeof data.detail === "string"
         ? data.detail

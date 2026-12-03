@@ -1,0 +1,99 @@
+name: Publish the Windows installer
+on:
+  push:
+    branches: [main]
+    paths: ['backend/studio/config.py']
+  workflow_dispatch:
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Identify the release
+        id: release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = [regex]::Match((Get-Content -Raw backend/studio/config.py), "(?m)^VERSION = '([0-9]+\.[0-9]+\.[0-9]+)'").Groups[1].Value
+          if (!$version) { throw 'The Studio version is missing.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          $tags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
+          if ($LASTEXITCODE) { throw 'Could not check published releases.' }
+          "publish=$($tags -notcontains ('v' + $version))" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-node@v4
+        if: steps.release.outputs.publish == 'true'
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v5
+        if: steps.release.outputs.publish == 'true'
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Assemble and verify offline installer
+        if: steps.release.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'sceneflow-release'
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          function Expand-Verified($uri, $expected, $name) {
+            $zip = Join-Path $stage "$name.zip"
+            Invoke-WebRequest -Uri $uri -OutFile $zip
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw "Checksum mismatch for $name" }
+            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $stage $name)
+          }
+          Expand-Verified 'https://www.python.org/ftp/python/3.13.14/python-3.13.14-embed-amd64.zip' '90b4e5b9898b72d744650524bff92377c367f44bd5fbd09e3148656c080ad907' 'embed'
+          Expand-Verified 'https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip' '60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba' 'ffmpeg'
+          $ff = (Get-ChildItem "$stage/ffmpeg" -Directory | Select-Object -First 1).FullName
+          $env:FFMPEG = Join-Path $ff 'bin/ffmpeg.exe'
+          Push-Location frontend
+          try {
+            npm ci
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            npm test
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            npm run build
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          python -m pip install --only-binary=:all: --no-deps --target "$stage/wheels" -r backend/runtime-locks/windows-studio-cp313.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/windows_release.py payloads --python-embed "$stage/embed" --packages "$stage/wheels" --ffmpeg-dir $ff --stage "$stage/payloads"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $installer = "$stage/SceneFlow-Setup-$env:RELEASE_VERSION.exe"
+          python scripts/windows_release.py build --stage "$stage/payloads" --output $installer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $installed = "$stage/installed"
+          $p = Start-Process -FilePath $installer -ArgumentList @('--headless','--approved','--offline','--no-shortcut','--no-browser','--port','8795','--install-dir',"`"$installed`"") -Wait -PassThru
+          if ($p.ExitCode) { throw "Offline installer exited with $($p.ExitCode)" }
+          try {
+            $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8795/api/health'
+            if ($health.version -ne $env:RELEASE_VERSION) { throw 'Installed version mismatch' }
+          } finally {
+            $p = Start-Process -FilePath "$installed/SceneFlowSetup.exe" -ArgumentList @('--headless','--stop','--offline','--no-browser','--no-shortcut') -Wait -PassThru
+            if ($p.ExitCode) { throw 'Could not close the release smoke test' }
+          }
+      - name: Publish the verified files
+        if: steps.release.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'sceneflow-release'
+          $exe = "$stage/SceneFlow-Setup-$env:RELEASE_VERSION.exe"
+          $zip = "$stage/payloads/SceneFlow-$env:RELEASE_VERSION-Windows.zip"
+          gh release create "v$env:RELEASE_VERSION" $exe "$exe.sha256" $zip "$zip.sha256" --target $env:GITHUB_SHA --title "SceneFlow AI Studio $env:RELEASE_VERSION" --notes "Windows users: download the SceneFlow-Setup EXE below, then choose Install and open. The offline installer includes the editing tutorial, Python and FFmpeg. The Windows ZIP is for updating an existing Studio."

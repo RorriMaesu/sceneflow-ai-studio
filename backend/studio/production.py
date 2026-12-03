@@ -35,6 +35,39 @@ def state(project_id):
     return db.one('SELECT * FROM production_state WHERE project_id=?', (project_id,))
 
 
+def explicit_after_pause(job, snapshot, paused_at):
+    manual = job['kind'] in ('export', 'master_export', 'qa') or snapshot.get('manual_override')
+    return (not snapshot.get('automatic') and manual
+            and snapshot.get('manual_requested_at', job['created']) > paused_at)
+
+
+def activity_jobs(project_id=None):
+    jobs = db.jobs(project_id)
+    if not any(job['status'] == 'queued' for job in jobs):
+        return jobs
+    sql = """SELECT j.id, p.mode, COALESCE(s.paused,1) paused, COALESCE(r.paused_at,0) paused_at,
+                    json_extract(sc.body,'$.disabled') disabled
+             FROM jobs j JOIN projects p ON p.id=j.project_id
+             LEFT JOIN production_state s ON s.project_id=p.id LEFT JOIN production_runs r ON r.project_id=p.id
+             LEFT JOIN scenes sc ON sc.id=j.scene_id WHERE j.status='queued'"""
+    rows = db.all(sql + (' AND p.id=?' if project_id else ''), (project_id,) if project_id else ())
+    controls = {row['id']: row for row in rows}
+    for job in jobs:
+        control = controls.get(job['id'])
+        if not control:
+            continue
+        snap = job['snapshot']
+        if control['disabled']:
+            job['wait_reason'] = 'This scene is excluded from production. Open its History tab and choose Enable scene to let its task run.'
+            job['wait_action'] = 'enable_scene'
+        elif control['paused'] and not explicit_after_pause(job, snap, control['paused_at']):
+            if not (job['error'] or '').startswith('Production time budget reached'):
+                job['wait_reason'] = 'Production is paused. Open the project and choose Resume production to continue.'
+        elif control['mode'] == 'manual' and snap.get('automatic'):
+            job['wait_reason'] = 'This automatic task is waiting because the project is in Manual mode.'
+    return jobs
+
+
 def pause(project_id, paused=True):
     previous=state(project_id)
     if not paused and previous['paused']:
@@ -368,7 +401,7 @@ class Dispatcher:
             control = state(job['project_id'])
             snap = json.loads(job['snapshot'])
             run=db.one('SELECT * FROM production_runs WHERE project_id=?',(project['id'],))
-            explicit=not snap.get('automatic') and (job['kind'] in ['export','master_export','qa'] or snap.get('manual_override')) and snap.get('manual_requested_at',job['created'])>(run['paused_at'] if run else 0)
+            explicit=explicit_after_pause(job, snap, run['paused_at'] if run else 0)
             if job['scene_id'] and db.scene(job['scene_id'])['body'].get('disabled'):
                 continue
             setup_probe = snap.get('setup_probe') and json.loads(project['settings']).get('setup_samples') and job['kind'] in {'speech','music','effects'}
@@ -421,7 +454,7 @@ class Dispatcher:
             if job['kind'] not in ['image','video']:
                 await self.execute_other(job,snap)
                 return
-            async with httpx.AsyncClient(timeout=20) as client:
+            async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
                 reason = await self.available(client,job)
                 if reason:
                     if reason != job['error']:
@@ -533,7 +566,9 @@ class Dispatcher:
     async def progress_listener(self,job):
         url=settings['comfy_url'].replace('http:','ws:')+'/ws?clientId=sceneflow-'+job['id']
         try:
-            async with websockets.connect(url,open_timeout=5,max_size=8*1024*1024) as ws:
+            # Version 15 introduced automatic proxy discovery. Studio's service URLs are loopback.
+            direct = {'proxy': None} if int(websockets.__version__.split('.')[0]) >= 15 else {}
+            async with websockets.connect(url, open_timeout=5, max_size=8*1024*1024, **direct) as ws:
                 async for raw in ws:
                     if not isinstance(raw,str):
                         continue
@@ -582,7 +617,7 @@ class Dispatcher:
 
     async def reconcile(self,job):
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
                 if not job['comfy_prompt_id']:
                     queue=(await client.get(settings['comfy_url']+'/queue')).json()
                     history=(await client.get(settings['comfy_url']+'/history',params={'max_items':300})).json()

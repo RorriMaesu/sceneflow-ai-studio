@@ -1,6 +1,6 @@
-.studio-setup { max-width: 1080px; display: grid; gap: 20px; }
+.studio-setup { max-width: 1080px; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
 .studio-setup > p { max-width: 75ch; }
-.studio-setup .settings-panel { display: grid; gap: 14px; padding: 24px; margin: 0; }
+.studio-setup .settings-panel { min-width: 0; grid-template-columns: minmax(0, 1fr); display: grid; gap: 14px; padding: 24px; margin: 0; }
 .studio-setup .settings-panel h3 { margin: 0; }
 .studio-setup .settings-panel p { font-size: 15px; line-height: 1.55; margin: 0; }
 .studio-setup summary { font-size: 16px; cursor: pointer; }
@@ -23,3 +23,14 @@
 .studio-setup progress { width: 100%; accent-color: var(--violet); }
 .studio-setup > .button { justify-self: start; }
 .setup-welcome { padding: 24px; display: grid; gap: 12px; margin-bottom: 20px; }
+
+.studio-setup label, .studio-setup select, .studio-setup input { min-width: 0; max-width: 100%; }
+.studio-setup .button, .setup-welcome .button { max-width: 100%; white-space: normal; height: auto; }
+.setup-welcome { min-width: 0; }
+.setup-welcome p, .pair-invitation { overflow-wrap: anywhere; min-width: 0; }
+.setup-welcome button { justify-self: start; }
+.pair-invitation { display: grid; gap: 10px; }
+.pair-invitation button { justify-self: start; }
+@media (max-width: 620px) {
+  .studio-setup .settings-panel, .setup-welcome { padding: 16px; }
+}

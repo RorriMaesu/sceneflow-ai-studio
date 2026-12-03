@@ -107,10 +107,14 @@ async def correct(identifier:str,body:Correction,session=Depends(require_session
 
 @router.get('/projects/{identifier}/exports')
 async def project_exports(identifier:str,page:int=1,session=Depends(require_session)):
-    db.project(identifier)
     if not 1<=page<=100000:raise ValueError('Choose a valid export history page.')
+    from .exports import saved_export_edit, matches_saved_edit
+    edit=saved_export_edit(identifier,db)
     rows=db.all("SELECT * FROM assets WHERE project_id=? AND kind='export' ORDER BY created DESC,id DESC LIMIT 21 OFFSET ?",(identifier,(page-1)*20))
-    for row in rows:row['metadata']=json.loads(row['metadata']);row.pop('path',None)
+    for row in rows:
+        row['metadata']=json.loads(row['metadata'])
+        row.pop('path',None)
+        row['current_edit']=matches_saved_edit(row['metadata'],edit['timeline_revision'],edit['caption_revision'])
     return {'items':rows[:20],'page':page,'has_more':len(rows)>20,'total':db.one("SELECT COUNT(*) n FROM assets WHERE project_id=? AND kind='export'",(identifier,))['n']}
 
 

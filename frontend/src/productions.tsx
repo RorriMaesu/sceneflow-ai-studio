@@ -1,8 +1,10 @@
-import { useState,useEffect } from 'react';
+import { useState,useEffect,useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { request,useConnection } from './api';
 import { readDraft,changed } from './draft-store';
 import { useRecoverableDraft,DraftNotice } from './recoverable-draft';
+import { downloadBackup } from './tools-panels';
+import { RestoreProject, type RestoredProject } from './restore-project';
 
 const kinds:Record<string,string>={series:'Show or series',movie:'Movie',music_video:'Music video'};
 
@@ -24,28 +26,65 @@ function MasterAssembly({production,act}:{production:any;act:any}){
   return <details><summary>Assemble finished episodes or chapters</summary><p>Save each sequence’s finished video first. Then combine current sequences in story order. Completed render sections are reused after an interruption.</p>{query.error&&<p role="alert">{query.error.message}</p>}{data&&<>{data.episodes.map((e:any)=><label key={e.id}><input type="checkbox" checked={chosen.includes(e.id)} disabled={!e.ready} onChange={v=>setChosen(old=>v.target.checked?[...old,e.id]:old.filter(id=>id!==e.id))}/>{e.season}.{e.number} · {e.title} · {e.ready?'Ready':`Finish ${e.sequences.filter((s:any)=>!s.ready).length} sequence(s) first`}</label>)}{data.music_master&&<p>The original locked song plays once. Separate speech and effects are retained. Sequence lengths must cover the whole song; original clip sound must be muted.</p>}<button className="button primary" disabled={!chosen.length||chosen.some(id=>!data.episodes.find((e:any)=>e.id===id)?.ready)} onClick={()=>act(()=>{for(const e of data.episodes.filter((e:any)=>chosen.includes(e.id)))for(const seq of e.sequences)for(const kind of ['timeline','captions']){const r=readDraft<any>(localStorage,kind+'.'+seq.project_id,v=>!!v);if(r&&changed(r.value,r.baseline))throw new Error('Save or discard the edit and caption drafts for your chosen sequences before assembly.');}return request(`/api/productions/${production.id}/master`,{revision:data.revision,episode_ids:chosen});},'Assembly queued. Your sequence videos stay available.')}>Assemble selected parts</button>{data.exports.map((a:any)=><p key={a.id}>{a.metadata.title} · {(a.metadata.duration/60).toFixed(1)} minutes <button className="button" onClick={()=>act(async()=>{const t=await request(`/api/assets/${a.id}/ticket`,{});const link=document.createElement('a');link.href=useConnection.getState().url+t.url;link.download='SceneFlow-production.mp4';link.click();},'Finished production ready to download.')}>Download MP4</button></p>)}</>}</details>;
 }
 
-export function ProductionsHub({act,choose,models,focusId}:{act:any;choose:(id:string)=>void;models:any[];focusId?:string}){
-  const list=useQuery<any[]>({queryKey:['productions'],queryFn:()=>request('/api/productions'),refetchInterval:10000});
+export function ProductionsHub({act,choose,models,focusId,onFocusHandled,connected,onRestored}:{act:any;choose:(id:string)=>void;models:any[];focusId?:string;onFocusHandled?:()=>void;connected:boolean;onRestored:(project:RestoredProject)=>void}){
+  const list=useQuery<any[]>({queryKey:['productions'],queryFn:()=>request('/api/productions'),enabled:connected,refetchInterval:10000});
   const [selected,setSelected]=useState('');
-  useEffect(()=>{if(focusId)setSelected(focusId);},[focusId]);
-  const detail=useQuery({queryKey:['production',selected],queryFn:()=>request('/api/productions/'+selected),enabled:!!selected,refetchInterval:10000});
-  const draft=useRecoverableDraft('new-production',{title:'',brief:'',purpose:'series'},0,v=>typeof v?.title==='string'&&!!kinds[v.purpose]);
+  const library=useRef<HTMLDetailsElement>(null);
+  useEffect(()=>{
+    if(!focusId || !library.current)return;
+    setSelected(focusId);
+    library.current.open=true;
+    library.current.querySelector('summary')?.focus({preventScroll:true});
+    library.current.scrollIntoView({block:'nearest'});
+    onFocusHandled?.();
+  },[focusId,onFocusHandled]);
+  const detail=useQuery({queryKey:['production',selected],queryFn:()=>request('/api/productions/'+selected),enabled:connected&&!!selected,refetchInterval:10000});
+  const emptyProduction={title:'',brief:'',purpose:'series',request_id:''};
+  const draft=useRecoverableDraft('new-production',emptyProduction,0,v=>typeof v?.title==='string'&&!!kinds[v.purpose]);
+  const [creating,setCreating]=useState(false);
+  function updateCreation(field:'title'|'brief'|'purpose',value:string){
+    draft.setValue(previous=>({...previous,[field]:value,request_id:previous.request_id||crypto.randomUUID()}));
+  }
+  async function createProduction(){
+    const request_id=draft.value.request_id||crypto.randomUUID();
+    if(!draft.value.request_id)draft.setValue(v=>({...v,request_id}));
+    setCreating(true);
+    try{
+      const result=await act(()=>request('/api/productions',{...draft.value,request_id}),'Production created.');
+      if(result){setSelected(result.id);draft.adopt(emptyProduction,0);void list.refetch();}
+    }finally{setCreating(false);}
+  }
   const [count,setCount]=useState(6),[season,setSeason]=useState(1),[episodeTitle,setEpisodeTitle]=useState('');
   const [model,setModel]=useState('');
   const p=detail.data;
   const refresh=()=>{detail.refetch();list.refetch();};
-  return <section className="panel sound-studio"><h2>Shows, movies & music videos</h2><p>Plan the whole production, then make it in manageable sequences. Start with a pilot or one sequence before creating the rest.</p>
+  return <details ref={library} className="panel sound-studio production-library">
+    <summary>Shows, movies &amp; music videos{list.data?.length ? ` (${list.data.length})` : ''}</summary>
+    <div className="production-library-body"><p>Organize a longer production into episodes, chapters and sequences.</p>
+    <RestoreProject onRestored={onRestored} disabled={!connected} label="Open a production backup"/>
     {list.error&&<p role="alert">{list.error.message}</p>}
     <label>Open a production<select value={selected} onChange={e=>setSelected(e.target.value)}><option value="">Choose a production</option>{list.data?.map(v=><option key={v.id} value={v.id}>{v.title} · {kinds[v.purpose]}</option>)}</select></label>
-    <details><summary>Create a show, movie or music video</summary><DraftNotice draft={draft} savedLabel="Nothing has been created yet."/><label>What are you making?<select value={draft.value.purpose} onChange={e=>draft.setValue(v=>({...v,purpose:e.target.value}))}>{Object.entries(kinds).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label><label>Name<input value={draft.value.title} maxLength={160} onChange={e=>draft.setValue(v=>({...v,title:e.target.value}))}/></label><label>What is it about?<textarea value={draft.value.brief} maxLength={12000} onChange={e=>draft.setValue(v=>({...v,brief:e.target.value}))}/></label><button className="button primary" disabled={!draft.value.title.trim()} onClick={()=>act(async()=>{const v=await request('/api/productions',draft.value);setSelected(v.id);draft.adopt({title:'',brief:'',purpose:'series'},0);list.refetch();},'Production created. Planning does not start footage generation.')}>Create production</button></details>
+    <details><summary>Create a show, movie or music video</summary><fieldset className="entry-controls" disabled={creating||!connected}>
+      <DraftNotice draft={draft} savedLabel="Nothing has been created yet."/>
+      <label>What are you making?<select value={draft.value.purpose} onChange={e=>updateCreation('purpose',e.target.value)}>{Object.entries(kinds).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
+      <label>Name<input value={draft.value.title} maxLength={160} onChange={e=>updateCreation('title',e.target.value)}/></label>
+      <label>What is it about?<textarea value={draft.value.brief} maxLength={12000} onChange={e=>updateCreation('brief',e.target.value)}/></label>
+      <button className="button primary" disabled={creating||!draft.value.title.trim()} onClick={createProduction}>{creating?'Creating…':'Create production'}</button>
+    </fieldset></details>
     {detail.error&&<p role="alert">{detail.error.message}</p>}
-    {p&&<><h3>{p.title}</h3><p>{p.brief}</p><MasterAssembly key={p.id} production={p} act={act}/><SharedGuide key={p.id} production={p} act={act} refresh={refresh}/>
+    {p&&<><h3>{p.title}</h3><p>{p.brief}</p>
+      <button type="button" className="button" onClick={() => act(async () => {
+        const backup = await request(`/api/productions/${p.id}/backup`, {});
+        await downloadBackup(backup.id);
+      }, 'Production backup saved. Your browser has been asked to download a copy.')}>Download whole production backup</button>
+      <MasterAssembly key={p.id} production={p} act={act}/><SharedGuide key={p.id} production={p} act={act} refresh={refresh}/>
       <details><summary>Plan {p.purpose==='series'?'a whole season':'the chapters'}</summary><p>The Director proposes an outline for review. It creates no pictures, video or sound.</p><label>{p.purpose==='series'?'Season':'Part'}<input type="number" min="1" max="100" value={season} onChange={e=>setSeason(Number(e.target.value))}/></label><label>{p.purpose==='series'?'Episodes':'Chapters'} in this outline<input type="number" min="1" max="24" value={count} onChange={e=>setCount(Number(e.target.value))}/></label><label>Story helper<select value={model||models[0]?.name||''} onChange={e=>setModel(e.target.value)}>{models.map(m=><option key={m.name} value={m.name}>{m.name}</option>)}</select></label><button className="button" disabled={!models.length||count<1||count>24} onClick={()=>act(()=>request(`/api/productions/${p.id}/outline`,{model:model||models[0]?.name,count,season}),'Outline queued. Review it here when Activity says it is ready.')}>Propose an outline</button></details>
       {p.outlines.map((o:any)=><article className="setup-tool" key={o.id}><h3>Review proposed outline</h3>{o.body.episodes.map((e:any,i:number)=><div key={i}><strong>{i+1}. {e.title}</strong><p>{e.summary}</p><details><summary>Continuity states</summary><p>Starts: {e.start_state}</p><p>Ends: {e.end_state}</p></details></div>)}<button className="button primary" onClick={()=>act(async()=>{await request(`/api/productions/${p.id}/outlines/${o.id}/apply`,{});refresh();},'Outline added. Each episode starts with an empty sequence; no footage was queued.')}>Use this outline</button></article>)}
       {p.episodes.map((e:any)=><article className="setup-tool" key={e.id}><h3>{p.purpose==='series'?`Season ${e.season} · Episode ${e.number}`:`Part ${e.season} · Chapter ${e.number}`} · {e.title}</h3><p>{e.summary}</p><EpisodeEditor episode={e} productionId={p.id} act={act} refresh={refresh}/><details><summary>Episode continuity</summary><p>Starts: {e.start_state||'Not specified'}</p><p>Ends: {e.end_state||'Not specified'}</p></details><div className="button-row">{e.sequences.map((s:any)=><button className="button" key={s.id} onClick={()=>choose(s.project_id)}>Open {s.title}</button>)}<button className="button" onClick={()=>act(async()=>{await request(`/api/productions/${p.id}/episodes/${e.id}/sequences`,{title:`Sequence ${e.sequences.length+1}`});refresh();},'Empty sequence added.')}>Add sequence</button></div></article>)}
       <details><summary>Add an episode or chapter yourself</summary><label>Season or part<input type="number" min="1" max="100" value={season} onChange={e=>setSeason(Number(e.target.value))}/></label><label>Title<input value={episodeTitle} maxLength={160} onChange={e=>setEpisodeTitle(e.target.value)}/></label><button className="button" disabled={!episodeTitle.trim()} onClick={()=>act(async()=>{const number=Math.max(0,...p.episodes.filter((e:any)=>e.season===season).map((e:any)=>e.number))+1;await request(`/api/productions/${p.id}/episodes`,{season,number,title:episodeTitle});setEpisodeTitle('');refresh();},'Episode added with an empty sequence.')}>Add to {p.purpose==='series'?'season':'part'} {season}</button></details>
     </>}
-  </section>;
+    </div>
+  </details>;
 }
 
 export function ProductionNavigator({projectId,choose}:{projectId:string;choose:(id:string)=>void}){

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 
@@ -7,7 +8,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel,ConfigDict,Field
 
 from .adapters import graph_hash,registry,validate_graph,validate_media_mappings
-from .bundles import create_bundle,restore_bundle
+from .bundles import backup_titles,create_bundle,download_name,restore_bundle
+from . import bundle_storage, restore_reviews
 from .config import ROOT
 from .exports import save_timeline
 from .media import add_asset,select_asset
@@ -30,9 +32,13 @@ async def reviews(identifier:str,session=Depends(require_session)):
     return [{**row,'body':json.loads(row['body'])} for row in db.all('SELECT q.* FROM qa q JOIN assets a ON a.id=q.asset_id WHERE a.project_id=? ORDER BY q.created DESC',(identifier,))]
 
 
-async def receive(file,suffix,limit):
+async def receive(file,suffix,limit,*,preflight=False):
     from .storage import cache_file
     path=cache_file(uid()+suffix);total=0
+    if preflight and file.size is not None:
+        if file.size > limit:
+            raise HTTPException(413, 'This file exceeds the supported import size.')
+        bundle_storage.check_space(path.parent, file.size)
     try:
         with path.open('wb') as out:
             while data:=await file.read(1024*1024):
@@ -97,10 +103,22 @@ async def backup(identifier:str,session=Depends(require_session)):
     return await asyncio.to_thread(create_bundle,identifier)
 
 
+@router.post('/productions/{identifier}/backup')
+async def production_backup(identifier:str,session=Depends(require_session)):
+    return await asyncio.to_thread(create_bundle,identifier,production=True)
+
+
 @router.get('/backups')
 async def backups(session=Depends(require_session)):
     from .storage import backup_files
-    return [{'id':p.name.split('.')[0],'filename':p.name,'bytes':p.stat().st_size,'created':p.stat().st_mtime} for p in sorted(backup_files(),key=lambda p:p.stat().st_mtime,reverse=True)]
+    titles = backup_titles()
+    records = []
+    for path in backup_files():
+        identifier = path.name.split('.')[0]
+        details = path.stat()
+        records.append({'id':identifier, 'filename':path.name, 'bytes':details.st_size,
+                        'created':details.st_mtime, 'title':titles.get(identifier)})
+    return sorted(records, key=lambda row:row['created'], reverse=True)
 
 
 @router.post('/backups/{identifier}/ticket')
@@ -118,14 +136,118 @@ async def download_backup(identifier:str,request:Request,ticket:str=''):
     from uuid import UUID
     identifier=str(UUID(identifier));verify_ticket(ticket,'backup',identifier,origin=request.headers.get('origin'))
     from .storage import backup_file
-    return FileResponse(backup_file(identifier),filename='SceneFlow-project-'+identifier+'.zip')
+    path=backup_file(identifier)
+    return FileResponse(path,filename=download_name(backup_titles().get(identifier), path.stat().st_mtime))
 
 
 @router.post('/backups/restore')
 async def restore(file:UploadFile,session=Depends(require_session)):
-    path=await receive(file,'.zip',10*1024**3)
+    suffix = Path(file.filename or '').suffix.lower()
+    if suffix != '.zip':
+        # Preserve valid native backups from clients that supply a generic upload filename.
+        signature = await file.read(2)
+        await file.seek(0)
+        if signature != b'PK':
+            if suffix in {'.exe','.msi','.bat','.cmd'}:
+                raise ValueError('This is an installer or launcher. Choose a SceneFlow project backup ZIP.')
+            if suffix in {'.mp4','.mkv','.mov','.webm','.avi'}:
+                raise ValueError('This is a finished movie. To open its editable scenes and timeline, choose the SceneFlow project backup ZIP.')
+            raise ValueError('Choose the ZIP file created by the project backup command in your original studio.')
+    path=await receive(file,'.zip',bundle_storage.MAX_BUNDLE_BYTES,preflight=True)
     try:return await asyncio.to_thread(restore_bundle,path)
     finally:path.unlink(missing_ok=True)
+
+
+async def receive_backup_stream(request, path):
+    length = request.headers.get('content-length')
+    expected = int(length) if length is not None else None
+    if expected is not None:
+        if not 0 <= expected <= bundle_storage.MAX_BUNDLE_BYTES:
+            raise HTTPException(413, 'This backup exceeds the supported 10 GiB limit.')
+        bundle_storage.check_space(path.parent, expected)
+    total = 0
+    digest = hashlib.sha256()
+    with path.open('xb') as out:
+        async for block in request.stream():
+            total += len(block)
+            if total > bundle_storage.MAX_BUNDLE_BYTES:
+                raise HTTPException(413, 'This backup exceeds the supported 10 GiB limit.')
+            if expected is None:
+                bundle_storage.check_space(path.parent, len(block))
+            out.write(block)
+            digest.update(block)
+    if expected is not None and total != expected:
+        raise ValueError('The upload stopped before the whole backup arrived. Choose the file again.')
+    return digest.hexdigest()
+
+
+async def finish_before_cleanup(function, *args):
+    worker = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        try:
+            await worker
+        finally:
+            raise
+
+
+@router.post('/backups/review-upload')
+async def review_upload(request: Request, session=Depends(require_session)):
+    from .bundles import inspect_bundle
+    identifier, path = restore_reviews.begin(db, session)
+    try:
+        checksum = await receive_backup_stream(request, path)
+        preview = await finish_before_cleanup(inspect_bundle, path)
+        preview.update(archive_sha256=checksum, cache_folder=str(path.parent), upload_bytes=path.stat().st_size)
+        return restore_reviews.ready(db, identifier, preview)
+    except BaseException:
+        row = db.one('SELECT * FROM restore_reviews WHERE id=?', (identifier,))
+        if row:
+            restore_reviews.finish(db, row)
+        raise
+    finally:
+        restore_reviews.active.discard(identifier)
+
+
+@router.post('/backups/{identifier}/recheck')
+def recheck_review(identifier:str,session=Depends(require_session)):
+    from .bundles import inspect_bundle
+    from . import storage
+    row = restore_reviews.owned(db,identifier,session)
+    path = Path(row['path'])
+    storage.reject_links(path)
+    if not path.is_file() or storage.identity(path.parent) != row['volume']:
+        raise ValueError('Reconnect the drive holding the uploaded backup and recheck space.')
+    old = json.loads(row['preview'])
+    current = inspect_bundle(path)
+    with db.transaction():
+        restore_reviews.owned(db,identifier,session)
+        return restore_reviews.ready(db,identifier,{**old,**current})
+
+
+@router.delete('/backups/{identifier}/review')
+def discard_review(identifier: str, session=Depends(require_session)):
+    with db.transaction():
+        row = restore_reviews.owned(db, identifier, session)
+        restore_reviews.finish(db, row)
+    return {'discarded': True}
+
+
+@router.post('/backups/{identifier}/restore')
+async def confirm_restore(identifier: str, session=Depends(require_session)):
+    row, path, preview = restore_reviews.claim(db, identifier, session)
+    def checked_restore():
+        with path.open('rb') as source:
+            checksum = hashlib.file_digest(source, 'sha256').hexdigest()
+        if checksum != preview['archive_sha256']:
+            raise ValueError('The uploaded backup changed. Select it again to review the current file.')
+        return restore_bundle(path, expected_volumes=preview['volumes'])
+    try:
+        return await finish_before_cleanup(checked_restore)
+    finally:
+        restore_reviews.active.discard(identifier)
+        restore_reviews.finish(db, row)
 
 
 class WorkflowInput(BaseModel):

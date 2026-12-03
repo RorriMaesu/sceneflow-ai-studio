@@ -8,7 +8,7 @@ const size = (n: number) => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.ce
 const labels: Record<string, string> = { models: "Creation tools", cache: "Temporary files", images: "Pictures", videos: "Video clips", music: "Music", speech: "Speech", effects: "Sound effects", exports: "Finished videos", backups: "Backups" };
 const states: Record<string, string> = { needs_download: "1 · Download files", needs_runtime: "2 · Finish program setup", needs_test: "3 · Run a sample", setup_required: "Setup required", storage_missing: "Reconnect drive", ready: "Ready on this PC" };
 
-export function StudioSetup({ act, done }: { act: any; done?: () => void }) {
+export function StudioSetup({ act, done, onFirstShot, returnToShot }: { act: any; done?: () => void; onFirstShot: () => void; returnToShot: boolean }) {
   const query = useQuery({ queryKey: ["studio-setup"], queryFn: () => request("/api/setup"), refetchInterval: 3000 });
   const [busy, setBusy] = useState(false);
   const [toolQuote,setToolQuote]=useState<any>();
@@ -17,6 +17,7 @@ export function StudioSetup({ act, done }: { act: any; done?: () => void }) {
   const [sample, setSample] = useState("");
   const [updates, setUpdates] = useState<any[]>();
   const [selectedRoot, setSelectedRoot] = useState("");
+  const [stagedRoutes,setStagedRoutes]=useState<Record<string,string>>({});
   const data = query.data;
   useEffect(() => { if (quote || runtimeQuote || toolQuote) { const review = document.getElementById("download-review"); review?.scrollIntoView({ block: "start" }); review?.focus({ preventScroll: true }); } }, [quote, runtimeQuote,toolQuote]);
   async function run(action: () => Promise<any>, message = "Setup updated.") {
@@ -29,50 +30,76 @@ export function StudioSetup({ act, done }: { act: any; done?: () => void }) {
   if (!data) return <p role="status">Checking your studio…</p>;
   const storage = data.storage;
   const roots = storage.roots;
-  const defaultRoot = roots.find((r: any) => r.id === storage.routes.models);
-  const hasFolders = Object.keys(storage.routes).length > 0;
+  const savedIds = new Set(Object.values(storage.routes));
+  const hasFolders = savedIds.size > 0;
+  const savedRoots = roots.filter((r: any) => savedIds.has(r.id));
+  const missingDrive = savedRoots.some((r: any) => !r.available);
+  const missingRoles = storage.roles.some((role: string) => !storage.routes[role]);
   const active = data.downloads.filter((d: any) => ["queued", "downloading", "verifying", "paused", "failed"].includes(d.status));
+  const chosenRoot = roots.find((r: any) => r.id === selectedRoot);
+  const changes:Record<string,string> = chosenRoot
+    ? Object.fromEntries(storage.roles.map((role:string)=>[role,selectedRoot]))
+    : Object.fromEntries(Object.entries(stagedRoutes).filter(([role,id])=>id!==storage.routes[role]));
+  const changedRoles=Object.keys(changes);
+  const finalRoutes={...storage.routes,...changes};
+  const unavailable=Object.values(finalRoutes).some(id=>!roots.some((r:any)=>r.id===id && r.available));
+  const cancelFolders=()=>{setSelectedRoot("");setStagedRoutes({});};
+  const chooseFolder=(forAll:boolean)=>run(async()=>{
+    const result=await request("/api/setup/folders/choose",{});
+    if(result.root && forAll){setSelectedRoot(result.root.id);setStagedRoutes({});}
+  },"");
+  const finish = () => run(async () => {
+    if (changedRoles.length) await request("/api/setup/folders/routes", {routes:changes});
+    const result = await request("/api/setup/finish", {use_recommended:storage.roles.some((role:string)=>!finalRoutes[role])});
+    cancelFolders();
+    done?.();
+    return result;
+  }, "Your studio folders are ready.");
   return <section className="studio-setup">
-    <h2>Set up your studio</h2>
-    <p>Choose where your work goes, then add only the tools you need. Your existing videos stay available.</p>
+    <h2>Studio setup</h2>
     <section className="panel settings-panel">
-      <h3>1. Choose your folders</h3>
-      <p>{hasFolders ? "Your new files will use the folders below." : "Recommended folders keep large files with this Studio installation."} Existing files keep their current locations.</p>
+      <h3>{data.setup_complete ? "Your folders" : "Where should SceneFlow save new files?"}</h3>
+      <p>These folders hold new media, downloads and finished videos. Existing files stay in their current locations.</p>
+      {!chosenRoot && !hasFolders && <p>Recommended folder <strong>{storage.recommended_path}</strong></p>}
+      {!chosenRoot && !hasFolders && <p>If you want to use a different drive, choose another folder below.</p>}
+      {!chosenRoot && savedRoots.length === 1 && <p>Current folder <strong>{savedRoots[0].path}</strong>{savedRoots[0].available && ` (${size(savedRoots[0].free_bytes)} free)`}</p>}
+      {!chosenRoot && savedRoots.length > 1 && <p>You use {savedRoots.length} folders. Expand “Choose separate folders” below to see where each kind of file goes.</p>}
+      {!chosenRoot && missingRoles && hasFolders && <p>File types without a folder will use <strong>{storage.recommended_path}</strong>.</p>}
+      {!chosenRoot && missingDrive && <p role="alert">A saved drive is disconnected. Reconnect it, or choose a folder on an available drive.</p>}
+      {changedRoles.length>0 && <p role="status">Pending folder changes for {changedRoles.map(role=>labels[role]||role).join(", ")}{chosenRoot && <> to <strong>{chosenRoot.path}</strong></>}.</p>}
       <div className="button-row">
-        <button className="button primary" disabled={busy || hasFolders} onClick={() => run(() => request("/api/setup/folders/recommended", {}), "Recommended folders are ready.")}>{hasFolders ? "Folders selected" : "Use recommended folders"}</button>
-        <button className="button" disabled={busy} onClick={() => run(async () => {
-          const value = await request("/api/setup/folders/choose", {});
-          if (value.root) setSelectedRoot(value.root.id);
-          return value;
-        }, "Folder chooser closed.")}>Choose another folder…</button>
+        <button className="button primary" disabled={busy||unavailable} onClick={finish}>{chosenRoot ? "Apply folder to all categories" : changedRoles.length ? "Apply selected folder changes" : !hasFolders ? "Use recommended folder" : missingRoles ? "Complete folder setup" : data.setup_complete ? (returnToShot ? "Back to my shot" : "Back to my productions") : "Continue with saved folders"}</button>
+        <button className="button" disabled={busy} onClick={()=>chooseFolder(true)}>Choose a folder for all categories</button>
+        {(chosenRoot||changedRoles.length>0) && <button className="button" disabled={busy} onClick={cancelFolders}>Cancel folder change</button>}
       </div>
-      {selectedRoot && <div className="setup-folder-choice">
-        <p>Selected: {roots.find((r: any) => r.id === selectedRoot)?.path || "Your chosen folder"}</p>
-        <button className="button" disabled={busy} onClick={() => run(async () => {
-          const result = await request("/api/setup/folders/routes", { routes: Object.fromEntries(storage.roles.map((role: string) => [role, selectedRoot])) });
-          setSelectedRoot(""); return result;
-        }, "New files will use your chosen folder.")}>Use for all new files</button>
-      </div>}
-      {defaultRoot && <p><strong>{defaultRoot.path}</strong> · {defaultRoot.available ? `${size(defaultRoot.free_bytes)} free` : "Drive missing — reconnect it"}</p>}
       <details><summary>Choose separate folders for pictures, voices, videos and more</summary>
-        {storage.roles.map((role: string) => <label key={role}>{labels[role] || role}
-          <select value={storage.routes[role] || ""} disabled={busy} onChange={(event) => run(() => request("/api/setup/folders/routes", { routes: { [role]: event.target.value } }), `${labels[role]} folder saved.`)}>
+        <button className="button" disabled={busy} onClick={()=>chooseFolder(false)}>Add a folder to the choices</button>
+        {storage.roles.map((role:string)=><label key={role}>{labels[role]||role}
+          <select value={finalRoutes[role]||""} disabled={busy} onChange={event=>{
+            const id=event.target.value;
+            setSelectedRoot("");
+            setStagedRoutes(previous=>({...previous,[role]:id}));
+          }}>
             <option value="" disabled>Choose a folder</option>
-            {roots.map((r: any) => <option key={r.id} value={r.id} disabled={!r.available}>{r.path}{!r.available ? " (missing drive)" : ""}</option>)}
+            {roots.map((r:any)=><option key={r.id} value={r.id} disabled={!r.available}>{r.path}{!r.available?" (missing drive)":""}</option>)}
           </select>
         </label>)}
-        <p>Use “Choose another folder” to add a location. Folder choices apply to new files.</p>
+        <p>Choose the categories to change, then apply your selection.</p>
       </details>
     </section>
-    <section className="panel settings-panel">
-      <h3>2. Check your existing tools</h3>
-      <p>Pictures & motion: <strong>{data.services.comfy.connected ? "Connected" : "Start the local video service"}</strong></p>
-      <p>Story helper: <strong>{data.services.ollama.connected ? "Connected" : "Start the local story helper"}</strong></p>
-      <p>New tools are marked Ready only after a sample succeeds on this computer. {data.memory_manager?.policy || "Graphics-heavy tasks share one work queue"}.</p>
-      {data.memory_manager?.active && <p role="status">A creation task is using the graphics card. Other requests will wait for a safe turn.</p>}
+    <section className="panel settings-panel first-shot-entry">
+      <div><h3>Original AI footage</h3><p>Check this PC’s graphics card and models, then generate a short shot you can edit.</p></div>
+      <button type="button" className="button" onClick={onFirstShot}>Make an AI shot</button>
     </section>
     <details className="panel settings-panel">
-      <summary>3. Add voices, music and other tools (optional)</summary>
+      <summary>AI tools on this computer (optional)</summary>
+      <p>You can learn, edit and export the practice film with the Windows installation. Connect these tools when you want to create original material.</p>
+      <p><strong>ComfyUI</strong> for images and motion · {data.services.comfy.connected ? "Connected" : "Offline"}</p>
+      <p><strong>Ollama</strong> for story suggestions · {data.services.ollama.connected ? "Connected" : "Offline"}</p>
+      {data.memory_manager?.active && <p role="status">A creation task is using the graphics card. Other requests will wait for a safe turn.</p>}
+    </details>
+    <details className="panel settings-panel">
+      <summary>Add voices, music and other tools</summary>
       <p>You can finish setup using your existing tools. Speech, music and other additions are optional.</p>
       <div className="setup-tools">
         {data.packs.map((p: any) => <article className="setup-tool" key={p.id}>
@@ -120,6 +147,5 @@ export function StudioSetup({ act, done }: { act: any; done?: () => void }) {
       <button className="button" disabled={busy} onClick={() => run(async () => setUpdates(await request("/api/setup/updates/check", {})), "Update check complete. Your tools were not changed.")}>Check for updates</button>
       {updates && updates.map((u: any) => <p key={u.pack_id}>{data.packs.find((p: any) => p.id === u.pack_id)?.name}: {u.error || (u.update_available ? "New version found — compatibility testing required before use." : "Catalog version is current.")}</p>)}
     </details>
-    <button className="button primary" disabled={busy || !hasFolders} onClick={() => run(async () => { const result = await request("/api/setup/finish", {}); done?.(); return result; }, "Setup saved. You can add or repair creation tools whenever you need them.")}>{data.setup_complete ? "Save setup choices" : "Finish setup with existing tools"}</button>
   </section>;
 }

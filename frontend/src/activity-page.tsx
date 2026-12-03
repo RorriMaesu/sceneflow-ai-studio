@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { request } from "./api";
 import type { Project, Job } from "./types";
+import { activityTarget, type ActivityTarget } from "./activity-target";
 const status: Record<string, string> = {
   completed: "Done",
   failed: "Needs review",
@@ -33,22 +34,18 @@ export function ActivityPage({
   projects,
   jobs,
   act,
-  choose,
-  goSetup,
-  openProduction,
+  openTask,
 }: {
   projects: Project[];
   jobs: Job[];
   act: any;
-  active?: string;
-  choose: (id: string) => void;
-  goSetup?: () => void;
-  openProduction?: (id:string) => void;
+  openTask: (projectId: string, target: ActivityTarget) => void;
 }) {
   const [scope, setScope] = useState("all"),
     [showDone, setShowDone] = useState(false),
     [reviewed, setReviewed] = useState<Record<string, boolean>>({});
   const scoped = jobs.filter((j) => scope === "all" || j.project_id === scope);
+  const jobsById = new Map(jobs.map(job => [job.id, job]));
   const shown = scoped.filter(
     (j) =>
       showDone || !["completed", "cancelled", "superseded"].includes(j.status),
@@ -85,7 +82,13 @@ export function ActivityPage({
             : "No work has been requested yet."}
         </p>
       )}
-      {shown.map((j) => (
+      {shown.map(j => {
+        const target = activityTarget(j, projects);
+        const productionTask = j.kind === "outline" || j.kind === "master_export";
+        const projectTitle = projects.find(p => p.id === j.project_id)?.title;
+        const dependency = j.status === "queued" && j.dependencies?.map(id => jobsById.get(id)).find(other => other && other.status !== "completed");
+        const waiting = dependency ? `Waiting for ${kinds[dependency.kind]?.toLowerCase() || "a previous task"} (${status[dependency.status] || dependency.status}).` : "In the queue. Studio checks automatically for an available worker.";
+        return (
         <article className="panel activity-card" key={j.id}>
           <div>
             <strong>
@@ -94,31 +97,31 @@ export function ActivityPage({
             <h3>
               {j.snapshot.scene_title ||
                 j.snapshot.title ||
-                projects.find((p) => p.id === j.project_id)?.title ||
+                projectTitle ||
                 (j.snapshot.setup_probe ? "Creation tool sample" : "Saved video")}
             </h3>
             <p>
-              {j.snapshot.setup_probe ? "Setup check: " : j.kind==='outline' ? "Production: " : "Video: "}
-              {projects.find((p) => p.id === j.project_id)?.title ||
-                (j.snapshot.setup_probe ? "Voices, music or effects" : j.kind==='outline' ? j.snapshot.title : "Archived video")}
+              {j.snapshot.setup_probe ? "Setup check: " : productionTask ? "Production: " : "Video: "}
+              {projectTitle ||
+                (j.snapshot.setup_probe ? "Voices, music or effects" : productionTask ? j.snapshot.title : "Archived video")}
             </p>
           </div>
           {!["completed", "superseded", "cancelled"].includes(j.status) && (
             <p>
-              {j.status === "failed"
+              {j.wait_reason || j.error || (j.status === "failed"
                 ? "This task could not finish. Your earlier versions remain available."
                 : j.status === "needs_attention"
                   ? "The original result is uncertain. Review it before starting another copy."
                   : j.status === "awaiting_review"
-                    ? "Open the video and review the scene or planning proposal."
+                    ? "Your review is needed before this task can continue."
                     : j.status === "queued"
-                      ? "Waiting for its turn, your review, or available resources."
-                      : ["speech","music","effects"].includes(j.kind) && !j.progress ? "Loading and creating sound. This can take several minutes; other graphics tasks wait their turn." : `${Math.round(j.progress * 100)}% of the current stage`}
+                      ? waiting
+                      : ["speech","music","effects"].includes(j.kind) && !j.progress ? "Loading and creating sound. This can take several minutes." : `${Math.round(j.progress * 100)}% of the current stage`)}
             </p>
           )}
           <div className="button-row">
-            <button className="button" onClick={() => j.snapshot.setup_probe && goSetup ? goSetup() : j.kind==='outline' && openProduction ? openProduction(j.snapshot.production_id) : choose(j.project_id)}>
-              {j.snapshot.setup_probe ? "Open tool setup" : j.kind==='outline' ? "Open production plan" : "Open video"}
+            <button className="button" onClick={() => openTask(j.project_id, target)}>
+              {target.label}
             </button>
             {["failed", "cancelled"].includes(j.status) && (
               <button
@@ -197,7 +200,7 @@ export function ActivityPage({
           )}
           <details>
             <summary>Task details</summary>
-            {j.error && <p className="error-text">{j.error}</p>}
+            {j.error && ["completed", "superseded", "cancelled"].includes(j.status) && <p>{j.error}</p>}
             <p>
               Task {j.id} · backend request{" "}
               {j.comfy_prompt_id || "not confirmed"}
@@ -219,7 +222,8 @@ export function ActivityPage({
             )}
           </details>
         </article>
-      ))}
+        );
+      })}
     </section>
   );
 }

@@ -117,12 +117,12 @@ async def model_details(model,client=None):
         return {**selected,'capabilities':response.json().get('capabilities',[])}
     if client:
         return await fetch(client)
-    async with httpx.AsyncClient(timeout=20) as c:
+    async with httpx.AsyncClient(timeout=20, trust_env=False) as c:
         return await fetch(c)
 
 
 async def llm_models():
-    async with httpx.AsyncClient(timeout=20) as c:
+    async with httpx.AsyncClient(timeout=20, trust_env=False) as c:
         response=await c.get(settings['ollama_url']+'/api/tags');response.raise_for_status()
         results=await asyncio.gather(*(model_details(m['name'],c) for m in response.json().get('models',[])),return_exceptions=True)
         return [result for result in results if isinstance(result,dict)]
@@ -311,7 +311,7 @@ def impact(proposal):
 async def execute_ai(job,snapshot):
     from .production import produce,update_job
     model=snapshot['model'];project=db.project(job['project_id'])
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
         reason=await prepare_gpu(client,model)
         if reason:
             if job['error']!=reason:

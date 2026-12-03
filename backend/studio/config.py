@@ -1,12 +1,15 @@
 import json
+import hashlib
 import os
 import secrets
 import time
 from pathlib import Path
 
-VERSION = '0.20.0'
-PHASE = 'Phase 20 · Easier setup and updates'
+VERSION = '0.26.0'
+PHASE = 'Editing and project recovery'
 ROOT = Path(os.environ.get('STUDIO_ROOT', Path(__file__).resolve().parents[2])).resolve()
+APP_ROOT = Path(__file__).resolve().parents[2]
+WORKSPACE_KEY = hashlib.sha256(os.path.normcase(str(ROOT)).encode()).hexdigest()[:24]
 PORT = int(os.environ.get('STUDIO_PORT', '8770'))
 for name in ['config', 'database', 'cache', 'temp', 'logs', 'projects', 'backups', 'workflows']:
     (ROOT / name).mkdir(parents=True, exist_ok=True)
@@ -18,7 +21,7 @@ DEFAULTS = {
     'desktop_notifications': False,
 }
 SETTINGS_FILE = ROOT / 'config' / 'settings.json'
-settings = {**DEFAULTS, **(json.loads(SETTINGS_FILE.read_text()) if SETTINGS_FILE.exists() else {})}
+settings = {**DEFAULTS, **(json.loads(SETTINGS_FILE.read_text(encoding='utf-8-sig')) if SETTINGS_FILE.exists() else {})}
 ALLOWED_ORIGINS = {f'http://127.0.0.1:{PORT}', f'http://localhost:{PORT}', 'http://127.0.0.1:5173', 'http://localhost:5173', 'https://rorrimaesu.github.io'}
 SECRET_FILE = ROOT / 'config' / 'agent.json'
 if SECRET_FILE.exists():
@@ -36,8 +39,14 @@ def rotate_pair_code():
 
 
 def save_settings(values):
+    updated = {**settings, **values}
+    temporary = SETTINGS_FILE.with_name('settings.' + secrets.token_hex(8) + '.tmp')
+    try:
+        temporary.write_text(json.dumps(updated, indent=2), encoding='utf-8')
+        os.replace(temporary, SETTINGS_FILE)
+    finally:
+        temporary.unlink(missing_ok=True)
     settings.update(values)
-    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding='utf-8')
 
 
 if not private['pair_code'] or private['pair_expires'] < time.time():

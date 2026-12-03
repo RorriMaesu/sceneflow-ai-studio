@@ -149,7 +149,7 @@ async def execute(job,snapshot):
     path=asset_path(asset['id'])
     with path.open('rb') as file:
         if hashlib.file_digest(file,'sha256').hexdigest()!=snapshot['asset_sha256']:raise ValueError('The asset changed before visual QA.')
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
         details=await model_details(snapshot['model'],client)
         if 'vision' not in details['capabilities']:raise ValueError('The selected model is not vision-capable. Manual approval is still available.')
         reason=await prepare_gpu(client,snapshot['model'])

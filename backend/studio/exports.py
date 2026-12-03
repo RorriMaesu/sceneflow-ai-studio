@@ -1,6 +1,6 @@
-import copy
 import json
 import math
+import re
 from pathlib import Path
 
 from .config import ROOT
@@ -8,7 +8,7 @@ from .media import add_asset, asset_path, executable, probe, run_tool
 from .store import Conflict, db, encode, now, uid
 
 
-def rebuild_timeline(project_id,partial=False):
+def rebuild_timeline(project_id,partial=False,preview=False):
     project=db.project(project_id)
     clips=[]
     for scene in project['scenes']:
@@ -27,10 +27,15 @@ def rebuild_timeline(project_id,partial=False):
             audio=db.one("SELECT id FROM assets WHERE job_id=? AND scene_id=? AND kind='audio' ORDER BY created LIMIT 1",(asset['job_id'],scene['id']))
             if audio:clips[-1]['audio_asset_id']=audio['id']
     timeline=project['timeline']
-    return save_timeline(project_id,timeline['revision'],clips,timeline.get('audio',[]),{**timeline['settings'],'partial':len(clips)<sum(not s['body'].get('disabled') for s in project['scenes'])},automatic=True)
+    settings = {**timeline['settings'], 'partial':len(clips)<sum(not s['body'].get('disabled') for s in project['scenes'])}
+    if preview:
+        if not clips:
+            raise ValueError('Choose a scene video before rebuilding your cut.')
+        return {**timeline, 'clips': clips, 'settings': settings}
+    return save_timeline(project_id,timeline['revision'],clips,timeline.get('audio',[]),settings,automatic=True)
 
 
-def save_timeline(project_id,revision,clips,audio,settings,automatic=False):
+def save_timeline(project_id,revision,clips,audio,settings,automatic=False,on_save=None):
     if not 0 < len(clips) <= 200:
         raise ValueError('A timeline needs between one and 200 clips.')
     if len({c.get('id') for c in clips})!=len(clips) or any(not isinstance(c.get('id'),str) for c in clips):
@@ -67,6 +72,16 @@ def save_timeline(project_id,revision,clips,audio,settings,automatic=False):
         raise ValueError('Invalid export fitting or audio policy.')
     if not 1<=int(settings.get('repeats',1))<=20:
         raise ValueError('Use between one and twenty loop repetitions.')
+    for field in ('audio_language','subtitle_language'):
+        if not re.fullmatch(r'[a-z]{3}', str(settings.get(field,'und'))):
+            raise ValueError('Use a three-letter ISO 639-2 language code, or und for unspecified.')
+    title=settings.get('export_title','')
+    if not isinstance(title,str) or len(title)>256 or any(ord(c)<32 for c in title):
+        raise ValueError('Use a movie title of up to 256 printable characters.')
+    if not isinstance(settings.get('subtitle_default',False),bool):
+        raise ValueError('Choose whether subtitles start enabled.')
+    if not isinstance(settings.get('preserve_mix_timing',False),bool):
+        raise ValueError('Choose whether to preserve mix levels and timing.')
     if settings.get('loop','none') not in ['none','continuous','fade_black','crossfade'] or settings.get('transition','cut') not in ['cut','fade','fade_black','dissolve'] or settings.get('codec','h264') not in ['h264','h265'] or not 0<=int(settings.get('crf',18))<=40 or not .05<=float(settings.get('transition_duration',.35))<=2:
         raise ValueError('Export codec, quality, transition, or loop setting is invalid.')
     body={'clips':clips,'audio':audio,'settings':settings}
@@ -74,6 +89,8 @@ def save_timeline(project_id,revision,clips,audio,settings,automatic=False):
         row=con.execute('SELECT revision FROM timelines WHERE project_id=?',(project_id,)).fetchone()
         if not row or row['revision']!=revision:
             raise Conflict('The timeline changed in another view. Refresh before saving.')
+        if on_save:
+            on_save(con)
         con.execute('CREATE TABLE IF NOT EXISTS timeline_revisions(project_id TEXT,revision INTEGER,body TEXT,created REAL,PRIMARY KEY(project_id,revision))')
         previous=con.execute('SELECT body FROM timelines WHERE project_id=?',(project_id,)).fetchone()
         old=json.loads(previous['body'])
@@ -85,21 +102,48 @@ def save_timeline(project_id,revision,clips,audio,settings,automatic=False):
     return {**body,'revision':revision+1}
 
 
+def saved_export_edit(project_id, store, *, include_media=False):
+    """Read the cut and its included captions from one SQLite snapshot."""
+    if not store.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_captions'"):
+        from .music_planning import migrate
+        migrate(store)
+    media_columns = ', t.body AS timeline, c.body AS captions' if include_media else ''
+    row = store.one(f'''
+        SELECT p.title, t.revision AS timeline_revision,
+               CASE WHEN json_extract(c.source,'$.include_mp4') AND json_array_length(c.body)>0
+                    THEN c.revision ELSE 0 END AS caption_revision {media_columns}
+          FROM projects p LEFT JOIN timelines t ON t.project_id=p.id
+                          LEFT JOIN project_captions c ON c.project_id=p.id
+         WHERE p.id=?''', (project_id,))
+    if not row:
+        raise KeyError('Project not found')
+    if include_media:
+        row['timeline'] = ({**json.loads(row['timeline']), 'revision': row['timeline_revision']}
+                           if row['timeline'] else None)
+        row['captions'] = json.loads(row['captions']) if row['caption_revision'] else []
+    return row
+
+
+def matches_saved_edit(metadata, timeline_revision, caption_revision):
+    return (metadata.get('timeline_revision') == timeline_revision
+            and metadata.get('caption_revision', 0) == caption_revision)
+
+
 def queue_export(project_id,automatic=False,preview=False):
-    from .production import pause,queue_snapshot
-    project=db.project(project_id)
-    timeline=copy.deepcopy(project['timeline'])
+    from .production import queue_snapshot
+    edit=saved_export_edit(project_id,db,include_media=True)
+    timeline=edit['timeline']
     if not timeline or not timeline['clips']:
         raise ValueError('Build and save a timeline before exporting.')
-    frozen={'project_id':project_id,'scene_id':None,'title':project['title'],'timeline':timeline,'timeline_revision':timeline['revision']}
-    from .music_planning import captions
-    subtitles=captions(project_id,db)
-    if subtitles['source'].get('include_mp4') and subtitles['items']:
-        frozen.update(captions=subtitles['items'],caption_revision=subtitles['revision'])
+    from .script_audio import verify_placed_dialogue
+    verify_placed_dialogue(project_id,timeline,db)
+    frozen={'project_id':project_id,'scene_id':None,'title':edit['title'],'timeline':timeline,'timeline_revision':timeline['revision']}
+    if edit['caption_revision']:
+        frozen.update(captions=edit['captions'],caption_revision=edit['caption_revision'])
     if preview:
         config=timeline['settings'];factor=min(1,640/max(config['width'],config['height']))
         timeline['settings']={**config,'width':max(64,int(config['width']*factor/2)*2),'height':max(64,int(config['height']*factor/2)*2),'fps':min(24,config['fps']),'codec':'h264','crf':28}
-        frozen.update(title='Editing preview · '+project['title'],is_editing_preview=True)
+        frozen.update(title='Editing preview · '+edit['title'],is_editing_preview=True)
     for clip in timeline['clips']+timeline.get('audio',[]):
         path=asset_path(clip['asset_id'])
         asset=db.one('SELECT sha256,project_id FROM assets WHERE id=?',(clip['asset_id'],))

@@ -30,7 +30,7 @@ export function ProjectStatus({
           </p>
         )}
       </div>
-      {project.mode !== "manual" && (
+      {project.mode !== "manual" && (project.scenes.length>0 || jobs.some(j=>j.project_id===project.id)) && (
         <button
           className="button"
           disabled={state.paused === null || result.isError}

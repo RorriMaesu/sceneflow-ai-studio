@@ -5,16 +5,21 @@ from pydantic import BaseModel,ConfigDict,Field
 from .store import db,now,uid
 from .security import require_session
 from . import productions,music_planning
+from .exports import saved_export_edit, matches_saved_edit
 
 router=APIRouter(prefix='/api/productions')
 
 
 def current_export(project):
-    subs=music_planning.captions(project['id'],db)
-    expected=subs['revision'] if subs['source'].get('include_mp4') and subs['items'] else 0
+    from .script_audio import verify_placed_dialogue
+    try:verify_placed_dialogue(project['id'],project['timeline'],db)
+    except ValueError:return None
+    edit=saved_export_edit(project['id'],db)
+    if edit['timeline_revision']!=project['timeline']['revision']:
+        return None
     for asset in db.all("SELECT * FROM assets WHERE project_id=? AND kind='export' ORDER BY created DESC",(project['id'],)):
         meta=json.loads(asset['metadata'])
-        if not meta.get('partial') and not meta.get('is_editing_preview') and meta.get('timeline_revision')==project['timeline']['revision'] and meta.get('caption_revision',0)==expected:
+        if not meta.get('partial') and not meta.get('is_editing_preview') and matches_saved_edit(meta,edit['timeline_revision'],edit['caption_revision']):
             return {**asset,'metadata':meta}
     return None
 
@@ -71,6 +76,7 @@ def queue(identifier,revision,episode_ids):
         if abs(elapsed-duration)>1/fps+.001:raise ValueError('The sequence lengths must add up to the locked song. Fit each sequence to its song section first.')
         audio.append({'id':uid(),'asset_id':master['asset_id'],'source_sha256':master['sha256'],'start':0,'trim_in':0,'trim_out':duration,'role':'music','volume':1,'duck':False})
     if not clips:raise ValueError('Choose at least one finished sequence.')
+    settings['export_title']=production['title']
     snapshot={'project_id':production['root_project_id'],'scene_id':None,'title':production['title'],'timeline_revision':revision,'timeline':{'revision':revision,'settings':settings,'clips':clips,'audio':audio},'master_sequences':frozen,'captions':captions,'manual_override':True,'manual_requested_at':now()}
     return {'job_id':queue_snapshot('master_export',snapshot)['id']}
 

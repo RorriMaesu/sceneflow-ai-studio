@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   QueryClient,
@@ -6,7 +7,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
   ArrowDown,
@@ -27,6 +28,7 @@ import {
   Eye,
   Film,
   Folder,
+  GraduationCap,
   Grid2X2,
   Image as ImageIcon,
   Layers,
@@ -55,7 +57,10 @@ import {
   Zap,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { initialPairCode, request, upload, useConnection } from "./api";
+import { readPairingInput } from "./pairing";
+import { readPreference, writePreference } from "./browser-preferences";
+import { RestoreProject, type RestoredProject } from "./restore-project";
+import { consumeLaunchPairCode, initialPairCode, localAgentUrl, request, upload, useConnection } from "./api";
 import type {
   Asset,
   Bootstrap,
@@ -66,6 +71,7 @@ import type {
   Workflow,
 } from "./types";
 import "./style.css";
+import "./onboarding.css";
 import { ProductionSettings } from "./production-settings";
 import { TimelineEditor } from "./timeline-editor";
 import { BackupPanel, WorkflowImporter, SceneHistory } from "./tools-panels";
@@ -76,6 +82,8 @@ import { useRecoverableDraft, DraftNotice } from "./recoverable-draft";
 import { DirectorProposal } from "./director-proposal";
 import { SaveVideoPage } from "./save-video";
 import { ActivityPage } from "./activity-page";
+import type { ActivityTarget } from "./activity-target";
+import { StudioSearch } from "./studio-search";
 import { FriendlySettings } from "./settings-page";
 import { StudioSetup } from "./studio-setup";
 import { SoundStudio } from "./sound-studio";
@@ -84,6 +92,12 @@ import { TimingCaptions } from './timing-captions';
 import { ProjectSteps, NextStep, StoryGuide, HelpPage } from "./guided-project";
 import { PAGE_NAMES, STEPS } from "./flow";
 import { NewVideoWizard } from "./new-video";
+import { StudioHome } from "./studio-home";
+import { StudioTutorial, getTutorialSummary } from "./studio-tutorial";
+import type { TutorialSelection } from "./studio-tutorial";
+import { FIRST_SHOT_PAGE, TUTORIAL_PAGE, useStudioPage, lastProjectStep } from "./tutorial-route";
+import { FirstShot } from "./first-shot";
+import { practiceRequestId } from "./practice-request";
 import type { NewVideoOptions } from "./new-video";
 import { MaintenancePanel } from "./maintenance-panel";
 import {
@@ -105,12 +119,14 @@ const client = new QueryClient({
 const NAV: [string, LucideIcon, string][] = [
   ["Overview", Grid2X2, "workspace"],
   ["Generation Queue", Activity, "workspace"],
+  [TUTORIAL_PAGE, GraduationCap, "studio"],
   ["Help", MessageCircle, "studio"],
   ["Setup", SlidersHorizontal, "studio"],
   ["Settings", SettingsIcon, "studio"],
 ];
 const SEARCH_NAV: [string, LucideIcon, string][] = [
   ...NAV,
+  [FIRST_SHOT_PAGE, WandSparkles, "studio"],
   ["Storyboard", Layers, "video"],
   ["Image Studio", ImageIcon, "video"],
   ["Video Studio", Video, "video"],
@@ -144,8 +160,8 @@ const short = (s: string) =>
     .replaceAll("_", " ")
     .replace("image to video", "Video")
     .replace("text to image", "Still");
-const phase = import.meta.env.VITE_PHASE || "Phase 1 · Foundation";
-const featurePhase = Number(import.meta.env.VITE_FEATURE_PHASE || 1);
+const phase = import.meta.env.VITE_PHASE || "SceneFlow Studio";
+const featurePhase = Number(import.meta.env.VITE_FEATURE_PHASE || 25);
 function Button({
   children,
   onClick,
@@ -213,10 +229,12 @@ function Media({
   asset,
   className = "",
   controls = false,
+  label,
 }: {
-  asset?: Asset;
+  asset?: Pick<Asset, "id" | "kind">;
   className?: string;
   controls?: boolean;
+  label?: string;
 }) {
   const playback = useRef({ time: 0, playing: false });
   const [failed, setFailed] = useState(false);
@@ -246,7 +264,7 @@ function Media({
     },
     onError: () => setFailed(true),
   };
-  const { data, refetch } = useQuery({
+  const { data, refetch, isError } = useQuery({
     queryKey: ["media", asset?.id],
     queryFn: () =>
       request<{ url: string }>(`/api/assets/${asset!.id}/ticket`, {}),
@@ -254,17 +272,7 @@ function Media({
     staleTime: 25 * 60 * 1000,
     refetchInterval: 25 * 60 * 1000,
   });
-  if (!asset || !data)
-    return (
-      <div className={`media-placeholder ${className}`}>
-        <ImageIcon size={24} />
-      </div>
-    );
-  const source =
-    useConnection.getState().url +
-    data.url +
-    (asset.kind === "image" && !controls ? "&thumbnail=true" : "");
-  if (failed)
+  if (failed || (asset && isError))
     return (
       <div className="media-placeholder">
         <p>Preview unavailable. Restore missing media or refresh its access.</p>
@@ -280,12 +288,23 @@ function Media({
         </button>
       </div>
     );
+  if (!asset || !data)
+    return (
+      <div className={`media-placeholder ${className}`}>
+        <ImageIcon size={24} />
+      </div>
+    );
+  const source =
+    useConnection.getState().url +
+    data.url +
+    (asset.kind === "image" && !controls ? "&thumbnail=true" : "");
   return asset.kind === "video" || asset.kind === "export" ? (
     <video
       {...mediaEvents}
       className={className}
       src={source}
       controls={controls}
+      aria-label={label}
       muted={!controls}
       playsInline
       preload="metadata"
@@ -293,29 +312,65 @@ function Media({
   ) : asset.kind === "audio" ? (
     <audio {...mediaEvents} src={source} controls />
   ) : (
-    <img className={className} src={source} alt="Scene asset" />
+    <img className={className} src={source} alt={label || "Scene asset"} />
   );
+}
+
+function ActionProblem({message,origin,dismiss,help}:{message:string;origin:HTMLElement|null;dismiss:()=>void;help:()=>void}){
+  const [host,setHost]=useState<HTMLElement|null>(null);
+  const banner=useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(()=>{
+    const anchor=origin?.closest(".button-row,button,label");
+    if(!anchor?.isConnected || !anchor.closest("main") || anchor.closest("[role=dialog]"))return;
+    const slot=document.createElement("div");
+    anchor.after(slot);
+    setHost(slot);
+    return ()=>{slot.remove();};
+  },[origin,message]);
+  React.useLayoutEffect(()=>{
+    if(document.querySelector("[role=dialog]"))return;
+    banner.current?.focus({preventScroll:true});
+    banner.current?.scrollIntoView({block:"nearest"});
+  },[host,message]);
+  const content=<div className="problem-banner" role="alert" ref={banner} tabIndex={-1}>
+    <strong>{message}</strong><div className="button-row">
+      <button className="button" onClick={()=>{dismiss();if(origin?.isConnected)origin.focus();}}>Dismiss</button>
+      <button className="button" onClick={()=>{dismiss();help();}}>Help</button>
+    </div></div>;
+  return host?.isConnected ? createPortal(content,host) : content;
 }
 
 function Studio() {
   const cache = useQueryClient();
   const connection = useConnection();
-  const reduced = useReducedMotion();
-  const [page, setPage] = useState("Overview");
-  const [active, setActive] = useState(
-    localStorage.getItem("sceneflow.project") || "",
-  );
+  const { page, routeProject, setPage, closeTutorial } = useStudioPage();
+  const active = routeProject || readPreference("sceneflow.project") || "";
   const [selected, setSelected] = useState("");
+  const [taskTarget, setTaskTarget] = useState<ActivityTarget>();
   const [pairOpen, setPairOpen] = useState(!!initialPairCode);
+  const [launchCode, setLaunchCode] = useState(initialPairCode);
+  const afterPair = useRef<(() => void) | null>(null);
+  const practiceToShow = useRef("");
+  const previewSeek=useRef<((time:number)=>void)|null>(null);
   const [newOpen, setNewOpen] = useState(false);
+  const starterAttempt = useRef<{ storageKey: string; id: string } | null>(null);
   const [productionFocus,setProductionFocus]=useState('');
+  const [restoredShot, setRestoredShot] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
-  const [search, setSearch] = useState("");
   const [toast, setToast] = useState("");
   const [problem, setProblem] = useState("");
+  const problemOrigin=useRef<HTMLElement|null>(null);
   const [busy, setBusy] = useState(false);
   const actionBusy=useRef(false);
   const [sidebar, setSidebar] = useState(false);
+  useEffect(() => {
+    if (!sidebar) return;
+    const desktop = window.matchMedia("(min-width: 781px)");
+    const closeOnDesktop = () => { if (desktop.matches) setSidebar(false); };
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => desktop.removeEventListener("change", closeOnDesktop);
+  }, [sidebar]);
+  const [setupFromShot, setSetupFromShot] = useState(false);
   const boot = useQuery<Bootstrap>({
     queryKey: ["bootstrap", connection.token],
     queryFn: () => request("/api/bootstrap"),
@@ -336,6 +391,15 @@ function Studio() {
   });
   const project = projectQuery.data;
   const data = boot.data;
+  const connected = !!connection.token && !!data && !boot.isError;
+  const shotWorkspace = data?.workspace_folder || (data ? connection.url : "practice:" + connection.url);
+  const tutorialProgress = page === "Overview" ? getTutorialSummary() : null;
+  const productions=useQuery<{id:string;title:string;purpose:string;episode_count:number}[]>({
+    queryKey:["productions"],queryFn:()=>request("/api/productions"),enabled:connected,refetchInterval:10000
+  });
+  const shows=productions.data||[];
+  const openShow=(id:string)=>{setProductionFocus(id);go("Overview");};
+  const savedProjects = data?.projects.filter(p => !p.production_id) ?? [];
   const scene = project?.scenes.find((s) => s.id === selected);
   const jobs = data?.jobs || [];
   const activeJobs = jobs.filter((j) =>
@@ -352,12 +416,19 @@ function Studio() {
     await Promise.allSettled([
       cache.invalidateQueries({ queryKey: ["bootstrap"] }),
       cache.invalidateQueries({ queryKey: ["project"] }),
+      cache.invalidateQueries({queryKey:["productions"]}),
       cache.invalidateQueries({ queryKey: ["models"] }),
     ]);
   };
   useCompletionNotifications(jobs, notify);
   async function act(fn: () => Promise<any>, success = "Saved") {
     if(actionBusy.current)return;
+    problemOrigin.current=document.activeElement instanceof HTMLElement?document.activeElement:null;
+    const session = useConnection.getState().token;
+    if (!session || cache.getQueryState(["bootstrap", session])?.status === "error") {
+      setProblem("Reconnect this browser to your local Studio before saving or starting a job.");
+      return;
+    }
     actionBusy.current=true;
     setBusy(true);
     setProblem("");
@@ -373,27 +444,78 @@ function Studio() {
       setBusy(false);
     }
   }
-  const choose = (id: string) => {
+  const choose = (id: string, destination = lastProjectStep(id), target?: ActivityTarget) => {
     if (document.querySelector('[data-unprotected="true"]')) {
       setProblem(
         "Save or discard the current draft before leaving. This browser could not protect it.",
       );
       return;
     }
-    setActive(id);
-    localStorage.setItem("sceneflow.project", id);
-    setSelected("");
-    setPage("Storyboard");
+    writePreference("sceneflow.project", id);
+    setSelected(target?.sceneId || "");
+    setTaskTarget(target);
+    setPage(destination,id);
   };
+  function openRestored(restored: RestoredProject) {
+    if (restored.restore_kind === "production") {
+      void cache.invalidateQueries({ queryKey: ["productions"] });
+      setProductionFocus(restored.id);
+      go("Overview");
+    } else if (restored.restore_kind === "guided_shot") {
+      void cache.invalidateQueries({ queryKey: ["first-shot-check"] });
+      setRestoredShot(restored.id);
+      go(FIRST_SHOT_PAGE);
+    } else {
+      choose(restored.id);
+    }
+    void refresh();
+    notify(`Opened ${restored.title}.`);
+  }
+  useEffect(() => {
+    function receiveLink() {
+      const code = consumeLaunchPairCode();
+      if (code) {
+        setLaunchCode(code);
+        setPairOpen(true);
+      }
+    }
+    window.addEventListener("hashchange", receiveLink);
+    return () => window.removeEventListener("hashchange", receiveLink);
+  }, []);
+  function closePair() {
+    afterPair.current = null;
+    setLaunchCode("");
+    setPairOpen(false);
+  }
+  function withStudio(action: () => void) {
+    if (connected) action();
+    else {
+      afterPair.current = action;
+      setPairOpen(true);
+    }
+  }
+  const openNewProject = () => withStudio(() => setNewOpen(true));
+  const openFirstShot = () => { setRestoredShot(""); go(FIRST_SHOT_PAGE); };
+  function openPractice(selection: TutorialSelection) {
+    withStudio(() => {
+      void act(async () => {
+        const { title, take, trim } = selection;
+        const request_id = await practiceRequestId(useConnection.getState().url, selection);
+        const practice = await request<Project>("/api/tutorial/project", { title, take, trim, request_id });
+        practiceToShow.current = practice.id;
+        choose(practice.id, "Timeline");
+      }, "Opened your practice edit.");
+    });
+  }
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key === "k") {
         event.preventDefault();
+        if (document.querySelector('[role="dialog"]:not(.command-modal)')) return;
         setSearchOpen((v) => !v);
       }
       if (event.key === "Escape") {
-        setPairOpen(false);
-        setNewOpen(false);
+        closePair();
         setSearchOpen(false);
         setSidebar(false);
       }
@@ -406,12 +528,14 @@ function Studio() {
     const previous = document.activeElement as HTMLElement | null;
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     if (!dialog) return;
-    dialog.querySelector<HTMLElement>("input,textarea,button")?.focus();
+    const firstField = dialog.querySelector<HTMLElement>("[data-dialog-start]") ||
+      dialog.querySelector<HTMLElement>("input,textarea,button");
+    firstField?.focus();
     const trap = (e: KeyboardEvent) => {
       if (e.key !== "Tab") return;
       const items = Array.from(
         dialog.querySelectorAll<HTMLElement>(
-          "button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),a[href]",
+          "button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),summary,a[href]",
         ),
       ).filter((el) => el.getClientRects().length);
       if (!items.length) return;
@@ -471,11 +595,24 @@ function Studio() {
     options?: NewVideoOptions,
   ) {
     if(options?.purpose && options.purpose!=='short'){
-      return act(async()=>{const p=await request('/api/productions',{title,brief,purpose:options.purpose});setProductionFocus(p.id);if(options.purpose==='music_video'&&p.episodes[0]?.sequences[0]){choose(p.episodes[0].sequences[0].project_id);go('Timeline');}else go('Overview');return p;},'Production created. Plan it before making footage.');
+      return act(async()=>{const p=await request('/api/productions',{request_id:options.request_id,title,brief,purpose:options.purpose});setProductionFocus(p.id);if(options.purpose==='music_video'&&p.episodes[0]?.sequences[0]){choose(p.episodes[0].sequences[0].project_id,'Timeline');}else go('Overview');return p;},'Production created. Plan it before making footage.');
+    }
+    let requestId = options?.request_id;
+    if (example) {
+      const storageKey = "sceneflow.starter.halloween." + (data?.workspace_folder || connection.url);
+      if (starterAttempt.current?.storageKey !== storageKey) {
+        const saved = readPreference(storageKey);
+        const id = saved && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(saved) ? saved : crypto.randomUUID();
+        starterAttempt.current = { storageKey, id };
+        writePreference(storageKey, id);
+      }
+      requestId = starterAttempt.current.id;
     }
     const created = await act(
       async () => {
         let p = await request<Project>("/api/projects", {
+          request_id: requestId,
+          starter: example ? "springfield_halloween" : undefined,
           title,
           brief: options
             ? brief + `\nPlanning target: about ${options.length} seconds.`
@@ -536,26 +673,13 @@ function Studio() {
           );
         }
 
-        if (example) {
-          for (const [name, description] of EXAMPLE) {
-            await request(`/api/projects/${p.id}/scenes`, {
-              title: name,
-              body: {
-                summary: description,
-                image_prompt: `A polished two-dimensional cartoon Halloween starting frame. ${description}. Dark theatrical background, clean bold outlines, expressive composition, space around the character. No text.`,
-                video_prompt: `Preserve the exact starting artwork and character design. ${description}. Subtle breathing, one clear readable motion, candlelight flicker. Locked camera, no cuts.`,
-                duration: 5,
-              },
-            });
-          }
-        }
         return p;
       },
       options ? "" : "Project created",
     );
-    if (created) {
-      if (!options) choose(created.id);
-      if (!options) setNewOpen(false);
+    if (created && example && starterAttempt.current) {
+      writePreference(starterAttempt.current.storageKey, null);
+      starterAttempt.current = null;
     }
     return created;
   }
@@ -576,6 +700,14 @@ function Studio() {
           ? "Manual mode: active work can finish; new automatic jobs will wait."
           : "Production mode updated. Completed assets are preserved.",
       );
+  }
+  function addScene(){
+    if(!project)return;
+    return act(async()=>{
+      const s=await request(`/api/projects/${project.id}/scenes`,{title:`Scene ${project.scenes.length+1}`,body:{}});
+      if(page!=="Storyboard")go("Storyboard");
+      setTaskTarget(undefined);setSelected(s.id);
+    },"Scene added.");
   }
   async function produce(scope: string) {
     if (!project) return;
@@ -611,6 +743,7 @@ function Studio() {
     );
   }
   useEffect(() => {
+    if (taskTarget?.sceneId && ["Storyboard", "Image Studio", "Video Studio"].includes(page)) return;
     window.scrollTo(0, 0);
     const heading = document.querySelector<HTMLElement>("main h1, main h2");
     if (heading) {
@@ -619,29 +752,28 @@ function Studio() {
     }
   }, [page, active]);
   useEffect(() => {
-    if (scene && ["Storyboard", "Image Studio", "Video Studio"].includes(page))
+    if (scene && taskTarget?.sceneId !== scene.id && ["Storyboard", "Image Studio", "Video Studio"].includes(page))
       requestAnimationFrame(() =>
         document
           .querySelector(".scene-editor")
           ?.scrollIntoView({ block: "start" }),
       );
-  }, [scene?.id, page]);
-  useEffect(() => {
-    if (problem && !newOpen && !pairOpen) {
-      const banner = document.querySelector<HTMLElement>(".problem-banner");
-      banner?.scrollIntoView({ block: "start" });
-      banner?.focus();
-    }
-  }, [problem, newOpen, pairOpen]);
-  const go = (next: string) => {
+  }, [scene?.id, page, taskTarget]);
+  const go = (next: string, returnToShot = false) => {
     if (document.querySelector('[data-unprotected="true"]')) {
       setProblem(
         "Save or discard the current draft before leaving. This browser could not protect it.",
       );
       return;
     }
+    setSetupFromShot(next === "Setup" && returnToShot);
+    setTaskTarget(undefined);
     setPage(next);
     setSidebar(false);
+  };
+  const dismissNavigation = () => {
+    setSidebar(false);
+    requestAnimationFrame(() => document.getElementById("studio-menu-toggle")?.focus());
   };
   return (
     <div
@@ -652,7 +784,10 @@ function Studio() {
           : "")
       }
     >
-      <aside className={`sidebar ${sidebar ? "open" : ""}`}>
+      {sidebar && <button type="button" tabIndex={-1} aria-label="Dismiss navigation" className="studio-scrim" onClick={dismissNavigation} />}
+      <aside id="studio-navigation" aria-label="Studio navigation" className={`sidebar ${sidebar ? "open" : ""}`}
+        onKeyDown={event => { if (sidebar && event.key === "Escape") dismissNavigation(); }}>
+        {sidebar && <button type="button" autoFocus className="studio-drawer-close" aria-label="Close navigation" onClick={dismissNavigation}><X size={18} /></button>}
         <a
           className="brand"
           href="#"
@@ -668,14 +803,11 @@ function Studio() {
             SceneFlow<span className="brand-sub">AI STUDIO</span>
           </span>
         </a>
-        <div className="workspace-label">YOUR LOCAL STUDIO</div>
         <button
           className="button primary sidebar-create"
-          onClick={() =>
-            connection.token ? setNewOpen(true) : setPairOpen(true)
-          }
+          onClick={() => { setSidebar(false); openNewProject(); }}
         >
-          + Create a production
+          <Plus size={16} aria-hidden="true" /> New production
         </button>
         <nav>
           {["workspace", "production", "studio"]
@@ -701,28 +833,23 @@ function Studio() {
             ))}
         </nav>
         <div className="sidebar-bottom">
-          <div className="local-card">
-            <ShieldCheck size={18} />
-            <div>
-              <strong>Made here. Stays here.</strong>
-              <span>Your studio runs on your PC.</span>
-            </div>
-          </div>
-          <button className="agent-button" onClick={() => setPairOpen(true)}>
-            <span className={`status-dot ${data ? "online" : ""}`} />
+          <button className="agent-button" onClick={() => { setSidebar(false); if (connected) go("Settings"); else setPairOpen(true); }}>
+            <span className={`status-dot ${connected ? "online" : ""}`} />
             <span>
-              {data ? "Studio Agent connected" : "Connect Studio Agent"}
+              {connected ? "Connected to this PC" : boot.isError ? "Reconnect to Studio" : "Connect this browser"}
             </span>
             <Link2 size={14} />
           </button>
           <span className="release-label">{phase}</span>
         </div>
       </aside>
-      <div className="main-shell">
+      <div className="main-shell" inert={sidebar || undefined}>
         <header className="topbar">
           <div className="breadcrumb">
             <button
               className="icon-button mobile-menu"
+              id="studio-menu-toggle"
+              aria-controls="studio-navigation" aria-expanded={sidebar}
               onClick={() => setSidebar(!sidebar)}
               aria-label={sidebar?'Close navigation':'Open navigation'}
             >
@@ -735,238 +862,94 @@ function Studio() {
           <div className="top-actions">
             <button
               className="search-button"
+              aria-label="Search projects and tools"
               onClick={() => setSearchOpen(true)}
             >
               <Search size={15} />
               <span>Search projects and tools</span>
               <kbd>Ctrl K</kbd>
             </button>
-            <span className="local-tag">
-              <Monitor size={13} /> LOCAL FIRST
-            </span>
             <button
               className="avatar"
               onClick={() => go("Settings")}
               aria-label="Studio settings"
             >
-              SF
+              <SettingsIcon size={16} aria-hidden="true" />
             </button>
           </div>
         </header>
         <main>
-          {problem && (
-            <div className="problem-banner" role="alert" tabIndex={-1}>
-              <strong>This action needs attention</strong>
-              <details>
-                <summary>Show the problem</summary>
-                <p>{problem}</p>
-              </details>
-              <div className="button-row">
-                <button className="button" onClick={() => setProblem("")}>
-                  Dismiss
-                </button>
-                <button className="button" onClick={() => go("Help")}>
-                  Help
-                </button>
-              </div>
-            </div>
-          )}
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={page + (!project ? "" : active)}
-              initial={reduced ? false : { opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0 }}
-            >
-              {(!connection.token || boot.isError) && (
+          {problem && <ActionProblem message={problem} origin={problemOrigin.current} dismiss={()=>setProblem("")} help={()=>go("Help")}/>}
+          <div key={page === TUTORIAL_PAGE ? page : page + (!project ? "" : active)}>
+              {page !== TUTORIAL_PAGE && (!connection.token || boot.isError) && (
                 <div className="connection-banner">
                   <Link2 size={17} />
                   <span>
                     {boot.isError
-                      ? "The local agent is unavailable. Your saved work stays on your PC."
-                      : "Connect your local Studio Agent to create and manage productions."}
+                      ? "Open the installed SceneFlow app again to reconnect to your saved work."
+                      : "Open the installed SceneFlow app on this PC to save projects. You can try the tutorial here."}
                   </span>
                   <button onClick={() => setPairOpen(true)}>
                     Connect <ArrowRight size={14} />
                   </button>
                 </div>
               )}
-              {connection.token && boot.isPending ? (
+              {page === TUTORIAL_PAGE ? (
+                <StudioTutorial onClose={closeTutorial} onCreate={openNewProject} onOpenPractice={openPractice} busy={busy} />
+              ) : connection.token && boot.isPending ? (
                 <section className="panel" role="status">
                   <h2>Reconnecting your local studio…</h2>
                   <p>Loading saved productions and current jobs.</p>
                 </section>
               ) : page === "Overview" ? (
                 <>
-                  {data && !data.settings.setup_complete && <section className="panel setup-welcome"><h2>Make this studio yours</h2><p>Choose where files go and add voices or music when you need them.</p><Button primary onClick={() => go("Setup")}>Set up my studio</Button></section>}
-                  <ReadinessCoach
-                    data={data}
-                    onSettings={() => go("Settings")}
-                    onModels={() => go("Model Library")}
-                  />
-
-                  <section className="hero">
-                    <div className="hero-copy">
-                      <span className="eyebrow">
-                        <span /> YOUR IDEAS. IN MOTION.
-                      </span>
-                      <h1>
-                        What would you like to make?
-                        <br />
-                        <em>Your next video starts here.</em>
-                      </h1>
-                      <p>
-                        Turn a spark of an idea into something worth watching.
-                        <br />
-                        Plan, create, and direct — all in your own studio.
-                      </p>
-                      <div className="hero-actions">
-                        <Button
-                          primary
-                          onClick={() =>
-                            connection.token
-                              ? setNewOpen(true)
-                              : setPairOpen(true)
-                          }
-                        >
-                          <Plus size={17} />
-                          Create a production
-                        </Button>
-                        <Button onClick={() => go("Help")}>How it works</Button>
-                      </div>
+                  <StudioHome returning={!!savedProjects.length||!!shows.length} progress={tutorialProgress!}
+                    onTutorial={() => go(TUTORIAL_PAGE)} onCreate={openNewProject} onShot={openFirstShot}>
+                  {data && <section className="home-library" aria-labelledby="saved-projects-heading">
+                    <div className="home-library-head">
+                      <h2 id="saved-projects-heading">Saved projects <span>{savedProjects.length+shows.length}</span></h2>
+                      <RestoreProject onRestored={openRestored} disabled={busy || !connected} />
                     </div>
-                    <div className="hero-art" aria-hidden="true">
-                      <div className="orbit orbit-one" />
-                      <div className="orbit orbit-two" />
-                      <div className="orbit orbit-three" />
-                      <div className="art-frame frame-back">
-                        <div className="mountain mountain-back" />
-                        <div className="planet" />
-                        <span className="frame-dot" />
-                      </div>
-                      <div className="art-frame frame-front">
-                        <div className="cinema-sun" />
-                        <div className="mountain" />
-                        <div className="mountain two" />
-                        <div className="frame-grain" />
-                        <div className="art-caption">
-                          <span>FROM IDEA TO FINAL CUT</span>
-                          <Play size={15} />
-                        </div>
-                      </div>
-                      <div className="art-spark">
-                        <Sparkles size={24} />
-                      </div>
-                      <div className="art-chip">
-                        <span className="status-dot online" /> Powered by your
-                        imagination
-                      </div>
-                    </div>
-                  </section>
-                  {data && <ProductionsHub act={act} choose={choose} models={data.services.ollama.models.filter((m:any)=>!m.remote_host)} focusId={productionFocus}/>}
-                  <section className="section">
-                    <div className="section-heading">
-                      <div>
-                        <h2>
-                          Standalone videos <span>{data?.projects.filter(p=>!p.production_id).length || 0}</span>
-                        </h2>
-                        <p>Every great story starts somewhere.</p>
-                      </div>
-                      <Button
-                        title="New project"
-                        aria-label="New project"
-                        onClick={() =>
-                          connection.token
-                            ? setNewOpen(true)
-                            : setPairOpen(true)
-                        }
-                      >
-                        <Plus size={16} />
-                        Create a production
-                      </Button>
-                    </div>
-                    {data?.projects.some(p=>!p.production_id) ? (
+                    {!connected && <p>Showing your last project list. Reconnect to open or restore a project.</p>}
+                    {savedProjects.length+shows.length > 0 ? (
                       <div className="project-grid">
-                        {data.projects.filter(p=>!p.production_id).map((p, index) => (
-                          <button
-                            key={p.id}
-                            className="project-card"
-                            onClick={() => choose(p.id)}
-                          >
-                            <div className={`project-cover cover-${index % 4}`}>
-                              {data.assets.find(
-                                (a) =>
-                                  a.project_id === p.id && a.kind === "image",
-                              ) ? (
-                                <Media
-                                  asset={data.assets.find(
-                                    (a) =>
-                                      a.project_id === p.id &&
-                                      a.kind === "image",
-                                  )}
-                                />
-                              ) : (
-                                <>
-                                  <div className="cover-lines" />
-                                  <Clapperboard size={38} />
-                                  <span className="cover-word">
-                                    {p.title.split(" ").slice(0, 2).join(" ")}
-                                  </span>
-                                </>
-                              )}
-                              <Badge>
-                                {MODES.find((m) => m.id === p.mode)?.name}
-                              </Badge>
-                            </div>
-                            <div className="project-card-info">
-                              <h3>
-                                {p.title}
-                                <ArrowUp size={15} />
-                              </h3>
-                              <span>
-                                {p.scene_count || 0} scenes{" "}
-                                <span className="separator-dot">·</span> Edited{" "}
-                                {new Date(
-                                  p.updated * 1000,
-                                ).toLocaleDateString()}
-                              </span>
-                            </div>
-                          </button>
-                        ))}
+                        {shows.map(p=><button key={"show-"+p.id} className="project-card" disabled={!connected} onClick={()=>openShow(p.id)}>
+                          <div className="project-cover" aria-hidden="true"><Clapperboard size={24}/></div>
+                          <div className="project-card-info"><h3>{p.title}</h3><span>{p.purpose==="series"?"Show":p.purpose==="music_video"?"Music video":"Movie"}</span></div>
+                          <ChevronRight className="project-arrow" size={15} aria-hidden="true"/>
+                        </button>)}
+                        {savedProjects.map(p => {
+                          const cover = data.assets.find(a => a.project_id === p.id && a.kind === "image");
+                          return (
+                            <button key={p.id} className="project-card" disabled={!connected} onClick={() => {
+                              if (p.guided_shot) { setRestoredShot(p.id); go(FIRST_SHOT_PAGE); }
+                              else choose(p.id);
+                            }}>
+                              <div className="project-cover" aria-hidden="true">
+                                {cover ? <Media asset={cover} /> : <Clapperboard size={24} />}
+                              </div>
+                              <div className="project-card-info">
+                                <h3>{p.title}</h3>
+                                <span>{p.scene_count ?? 0} {p.scene_count === 1 ? "scene" : "scenes"} · {MODES.find(m => m.id === p.mode)?.name || p.mode}</span>
+                                <span>{p.guided_shot ? "Open shot guide · " : ""}Edited {new Date(p.updated * 1000).toLocaleDateString()}</span>
+                              </div>
+                              <ChevronRight className="project-arrow" size={15} aria-hidden="true" />
+                            </button>
+                          );
+                        })}
                       </div>
                     ) : (
                       <div className="new-project-area">
-                        <div className="new-project-copy">
-                          <span className="tiny-label">
-                            THE BLANK CANVAS IS YOURS
-                          </span>
-                          <h3>What will you make first?</h3>
-                          <p>
-                            A short film. A Halloween projection. Something
-                            nobody has seen before.
-                          </p>
-                          <Button
-                            primary
-                            onClick={() =>
-                              connection.token
-                                ? setNewOpen(true)
-                                : setPairOpen(true)
-                            }
-                          >
-                            <Plus size={16} />
-                            Start a production
-                          </Button>
-                        </div>
-                        <div className="starter-card">
-                          <span className="starter-icon">✦</span>
-                          <h4>A little inspiration</h4>
+                        <p>Your editable projects will appear here. You can also open a backup from another Studio.</p>
+                        <details><summary>More starter options</summary><div className="starter-card">
+                          <Clapperboard size={20} aria-hidden="true" />
+                          <h4>Start with a Halloween storyboard</h4>
                           <p>
                             Open an eight-scene Halloween storyboard, ready for
                             your own direction.
                           </p>
                           <button
-                            disabled={!connection.token || busy}
+                            disabled={!connected || busy}
                             onClick={() =>
                               newProject(
                                 "A Springfield Halloween",
@@ -977,20 +960,24 @@ function Studio() {
                           >
                             Use Halloween starter <ArrowRight size={15} />
                           </button>
-                        </div>
+                        </div></details>
                       </div>
                     )}
-                  </section>
-                  <section className="studio-status">
-                    <div className="section-heading">
-                      <div>
-                        <h2>Your local studio</h2>
-                        <p>A clear view of what’s ready to create.</p>
-                      </div>
-                      <span className="secure-note">
-                        <Lock size={12} /> Private by design
-                      </span>
-                    </div>
+                  </section>}
+                  {data && <ProductionsHub connected={connected} act={act} choose={choose} models={data.services.ollama.models.filter((m:any)=>!m.remote_host)} focusId={productionFocus} onFocusHandled={() => setProductionFocus('')} onRestored={openRestored}/>}
+                  </StudioHome>
+                  {data && !data.settings.setup_complete && <section className="panel setup-welcome">
+                    <h2>Choose where new files go</h2>
+                    <p>Select a drive for footage, model downloads and finished videos.</p>
+                    <Button onClick={() => go("Setup")}>Choose folders</Button>
+                  </section>}
+                  {data?.settings.setup_complete && <details className="home-tools">
+                    <summary>Folders and storage</summary>
+                    {data.workspace_folder && <p>This Studio saves projects in <strong>{data.workspace_folder}</strong>.</p>}
+                    <Button onClick={() => go("Setup")}>View folders and optional tools</Button>
+                  </details>}
+                  {connected && data && <ReadinessCoach onSettings={() => go("Settings")} onModels={() => go("Model Library")}>
+                    <section className="studio-status" aria-label="Computer status">
                     <div className="status-grid">
                       <ServiceCard
                         icon={Clapperboard}
@@ -1026,7 +1013,7 @@ function Studio() {
                         <strong>
                           {data?.resources.gpu
                             ? `${fmt(data.resources.gpu.used)} / ${fmt(data.resources.gpu.total)}`
-                            : "Connect to monitor"}
+                            : "Unavailable"}
                         </strong>
                         <div className="meter">
                           <span
@@ -1039,7 +1026,7 @@ function Studio() {
                         </div>
                         <small>
                           {data?.resources.gpu?.name ||
-                            "Actual measurements, never estimates"}
+                            "Graphics card information unavailable"}
                         </small>
                       </div>
                       <div className="status-card">
@@ -1055,22 +1042,33 @@ function Studio() {
                         <small>Projects, media, and exports stay local.</small>
                       </div>
                     </div>
-                  </section>
+                    </section>
+                  </ReadinessCoach>}
                 </>
+              ) : page === FIRST_SHOT_PAGE ? (
+                <FirstShot key={shotWorkspace + restoredShot} initialProjectId={restoredShot}
+                  workspace={shotWorkspace} connected={connected} onConnect={() => setPairOpen(true)}
+                  onHome={() => go("Overview")} onSetup={() => go("Setup", true)} onTutorial={() => go(TUTORIAL_PAGE)}
+                  onEdit={id => { choose(id, "Timeline"); void refresh(); }}
+                  media={(id, kind, label) => <Media key={id} asset={{ id, kind }} controls={kind === "video"} label={label}/>}
+                />
               ) : page === "Help" ? (
-                <HelpPage go={go} />
+                <HelpPage go={go} openShot={openFirstShot} />
               ) : page === "Generation Queue" ? (
                 <ActivityPage
                   projects={data?.projects || []}
                   jobs={jobs}
                   act={act}
-                  active={active}
-                  choose={choose}
-                  goSetup={()=>go('Setup')}
-                  openProduction={(id)=>{setProductionFocus(id);go('Overview');}}
+                  openTask={(id, target) => {
+                    if (target.page === "Overview") {
+                      setProductionFocus(target.productionId || "");
+                      go("Overview");
+                    } else if (target.page === "Setup") go("Setup");
+                    else choose(id, target.page, target);
+                  }}
                 />
               ) : page === "Setup" ? (
-                data ? <StudioSetup act={act} done={() => go("Overview")} /> : <Empty title="Connect your studio first" description="Start SceneFlow on this PC, then connect this browser." action={<Button primary onClick={() => setPairOpen(true)}>Connect</Button>} />
+                connected ? <StudioSetup act={act} done={() => go(setupFromShot ? FIRST_SHOT_PAGE : "Overview")} returnToShot={setupFromShot} onFirstShot={openFirstShot} /> : <Empty title="Connect your studio first" description="Start SceneFlow on this PC, then connect this browser." action={<Button primary onClick={() => setPairOpen(true)}>Connect</Button>} />
               ) : page === "Settings" ? (
                 <FriendlySettings
                   project={project}
@@ -1085,6 +1083,8 @@ function Studio() {
                   data={data}
                   act={act}
                 />
+              ) : active && connected && projectQuery.isLoading ? (
+                <section className="panel" role="status">Opening your saved project…</section>
               ) : !project ? (
                 <Empty
                   title="Choose a production"
@@ -1141,9 +1141,25 @@ function Studio() {
                   <ProjectStatus project={project} jobs={jobs} act={act} />
                   <ProductionNavigator projectId={project.id} choose={choose}/>
                   <ProjectSteps project={project} page={page} go={go} />
+                  {page === "Timeline" && (
+                    <div className="primary-edit" ref={(panel) => {
+                      if (!panel || practiceToShow.current !== project.id) return;
+                      practiceToShow.current = "";
+                      requestAnimationFrame(() => {
+                        const heading = panel.querySelector("h2");
+                        if (!panel.isConnected || !heading) return;
+                        heading.tabIndex = -1;
+                        heading.focus({ preventScroll: true });
+                        panel.scrollIntoView({ block: "start" });
+                      });
+                    }}>
+                      <TimelineEditor previewSeek={previewSeek} key={project.id} project={project} act={act} renderMedia={(a) => <Media asset={a} controls />} />
+                    </div>
+                  )}
                   <NextStep
                     project={project}
                     jobs={jobs}
+                    canPlan={!!data?.services.ollama.connected && data.services.ollama.models.some(m=>!m.remote_host)} addScene={addScene}
                     page={page}
                     go={go}
                     act={act}
@@ -1152,7 +1168,7 @@ function Studio() {
                   {page === "Storyboard" && (
                     <StoryGuide project={project} go={go} act={act} />
                   )}
-                  {['Storyboard','Timeline'].includes(page) && <SoundStudio key={project.id} project={project} act={act} renderMedia={(a)=><Media asset={a}/>} goSetup={()=>go('Setup')}/>}
+                  {['Storyboard','Timeline'].includes(page) && <SoundStudio key={project.id} project={project} act={act} storyServiceConnected={!!data?.services.ollama.connected} renderMedia={(a)=><Media asset={a}/>} goSetup={()=>go('Setup')}/>}
                   {page === "Image Studio" && (
                     <VisualBible
                       key={project.id}
@@ -1169,6 +1185,7 @@ function Studio() {
                       {project.settings.qa_enabled ? "on" : "off"}.
                     </p>
                     <ProductionSettings
+                      storyServiceConnected={!!data?.services.ollama.connected}
                       key={project.id}
                       project={project}
                       workflows={models.data || []}
@@ -1176,7 +1193,7 @@ function Studio() {
                       act={act}
                     />
                     <ProductionInsights project={project} />
-                    <BackupPanel project={project} act={act} />
+                    <BackupPanel project={project} act={act} onRestored={openRestored} />
                   </details>
                   {["Storyboard", "Image Studio", "Video Studio"].includes(
                     page,
@@ -1200,20 +1217,7 @@ function Studio() {
                                 : "Create photos or clips, compare their versions, and choose what to use."}
                             </p>
                           </div>
-                          <Button
-                            onClick={() =>
-                              act(async () => {
-                                const s = await request(
-                                  `/api/projects/${project.id}/scenes`,
-                                  {
-                                    title: `Scene ${project.scenes.length + 1}`,
-                                    body: {},
-                                  },
-                                );
-                                setSelected(s.id);
-                              }, "Scene added")
-                            }
-                          >
+                          <Button onClick={addScene} disabled={busy}>
                             <Plus size={15} />
                             Add scene
                           </Button>
@@ -1239,7 +1243,7 @@ function Studio() {
                                 <button
                                   className={`scene-card ${selected === s.id ? "selected" : ""}`}
                                   key={s.id}
-                                  onClick={() => setSelected(s.id)}
+                                  onClick={() => { setTaskTarget(undefined); setSelected(s.id); }}
                                 >
                                   <div className="scene-poster">
                                     {page === "Video Studio" && video ? (
@@ -1350,6 +1354,7 @@ function Studio() {
                         <SceneInspector
                           key={scene.id}
                           scene={scene}
+                          taskTarget={taskTarget?.sceneId === scene.id ? taskTarget : undefined}
                           project={project}
                           workflows={models.data || []}
                           view={
@@ -1363,7 +1368,7 @@ function Studio() {
                           askDirector={() => go("AI Director")}
                           act={act}
                           produce={produce}
-                          close={() => setSelected("")}
+                          close={() => { setTaskTarget(undefined); setSelected(""); }}
                         />
                       )}
                     </div>
@@ -1375,15 +1380,7 @@ function Studio() {
                       act={act}
                     />
                   ) : page === "Timeline" ? (
-                    <>
-                    <TimingCaptions key={'timing-'+project.id} project={project} act={act} goSetup={()=>go('Setup')} models={data?.services.ollama.models||[]} goPlanning={()=>go('AI Director')}/>
-                    <TimelineEditor
-                      key={project.id}
-                      project={project}
-                      act={act}
-                      renderMedia={(a) => <Media asset={a} controls />}
-                    />
-                    </>
+                    <TimingCaptions onSeek={seconds=>previewSeek.current?.(seconds)} key={'timing-'+project.id} project={project} act={act} busy={busy} goSetup={()=>go('Setup')} models={data?.services.ollama.models||[]} goPlanning={()=>go('AI Director')}/>
                   ) : page === "Exports" ? (
                     <SaveVideoPage
                       key={project.id}
@@ -1397,15 +1394,7 @@ function Studio() {
                   ) : null}
                 </>
               )}
-            </motion.div>
-          </AnimatePresence>
-          <footer className="page-footer">
-            <span>
-              SceneFlow AI Studio <span>✦</span> A place for your next great
-              story.
-            </span>
-            <span>{phase}</span>
-          </footer>
+          </div>
         </main>
       </div>
       <AnimatePresence>
@@ -1429,76 +1418,29 @@ function Studio() {
         )}
       </AnimatePresence>
       {pairOpen && (
-        <PairDialog
-          close={() => setPairOpen(false)}
-          notify={notify}
-          refresh={refresh}
+        <PairDialog key={launchCode || "manual"}
+          launchCode={launchCode}
+          close={closePair}
+          connected={() => {
+            const next = afterPair.current;
+            closePair();
+            void refresh();
+            notify("Your private studio is connected.");
+            next?.();
+          }}
         />
       )}
       {newOpen && (
         <NewVideoWizard
           close={() => setNewOpen(false)}
           create={(v) => newProject(v.title, v.brief, false, v)}
+          problem={problem}
           busy={busy}
           models={data?.services.ollama.models || []}
         />
       )}
-      {searchOpen && (
-        <div className="modal-backdrop" onClick={() => setSearchOpen(false)}>
-          <div
-            className="command-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Search studio"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="command-input">
-              <Search size={19} />
-              <input
-                autoFocus
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search projects and studio tools…"
-              />
-              <kbd>ESC</kbd>
-            </div>
-            {(data?.projects || [])
-              .filter((p) =>
-                p.title.toLowerCase().includes(search.toLowerCase()),
-              )
-              .map((p) => (
-                <button
-                  key={p.id}
-                  onClick={() => {
-                    choose(p.id);
-                    setSearchOpen(false);
-                  }}
-                >
-                  <Folder size={17} />
-                  {p.title}
-                  <ArrowRight size={14} />
-                </button>
-              ))}
-            {SEARCH_NAV.filter((n) =>
-              (PAGE_NAMES[n[0]] || n[0])
-                .toLowerCase()
-                .includes(search.toLowerCase()),
-            ).map(([name, Icon]) => (
-              <button
-                key={name}
-                onClick={() => {
-                  go(name);
-                  setSearchOpen(false);
-                }}
-              >
-                <Icon size={17} />
-                {PAGE_NAMES[name] || name}
-                <ArrowRight size={14} />
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+      {searchOpen && <StudioSearch productions={shows} openProduction={openShow} projects={data?.projects || []} tools={SEARCH_NAV}
+        choose={choose} go={go} close={() => setSearchOpen(false)} />}
     </div>
   );
 }
@@ -1530,44 +1472,46 @@ function ServiceCard({
 }
 function PairDialog({
   close,
-  notify,
-  refresh,
+  connected,
+  launchCode,
 }: {
   close: () => void;
-  notify: (s: string) => void;
-  refresh: () => void;
+  connected: () => void;
+  launchCode: string;
 }) {
   const connection = useConnection();
-  const [url, setUrl] = useState(connection.url);
-  const [code, setCode] = useState(initialPairCode);
+  const [url, setUrl] = useState(launchCode && location.origin === localAgentUrl ? localAgentUrl : connection.url);
+  const [code, setCode] = useState(launchCode);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
-  async function connect(e: React.FormEvent) {
-    e.preventDefault();
+  const attempted = useRef(false);
+  const mounted = useRef(true);
+  async function connect() {
     setWorking(true);
     setError("");
     try {
-      const parsed = new URL(url);
-      if (
-        !["127.0.0.1", "localhost"].includes(parsed.hostname) ||
-        parsed.protocol !== "http:"
-      )
-        throw new Error("Use a loopback address on this computer.");
-      connection.set(parsed.origin, "");
+      const input = readPairingInput(code, url);
       const value = await request("/api/pair", {
-        code,
+        code: input.code,
         label: "SceneFlow browser",
-      });
-      connection.set(parsed.origin, value.token);
-      refresh();
-      notify("Your private studio is connected.");
-      close();
+      }, "POST", { url: input.origin, token: "" });
+      if (!mounted.current) return;
+      connection.set(input.origin, value.token);
+      connected();
     } catch (e) {
-      setError((e as Error).message);
+      if (mounted.current) setError((e as Error).message);
     } finally {
-      setWorking(false);
+      if (mounted.current) setWorking(false);
     }
   }
+  useEffect(() => {
+    mounted.current = true;
+    if (launchCode && location.origin === localAgentUrl && !attempted.current) {
+      attempted.current = true;
+      void connect();
+    }
+    return () => { mounted.current = false; };
+  }, []);
   return (
     <div className="modal-backdrop">
       <section
@@ -1586,54 +1530,42 @@ function PairDialog({
         <div className="modal-symbol">
           <Link2 size={25} />
         </div>
-        <span className="eyebrow">YOUR PRIVATE CONNECTION</span>
-        <h2 id="pair-title">Bring your studio online.</h2>
+        <h2 id="pair-title">Connect this browser</h2>
         <p>
-          Start <code>START_STUDIO.bat</code> on your PC, then enter the pairing
-          code from its window. Your files stay on your computer.
+          Open your SceneFlow shortcut on this PC, or double-click Open SceneFlow.cmd in the installation folder. Use the browser it opens.
         </p>
-        <form onSubmit={connect}>
+        <p>To continue here instead, choose Settings, then “Create a connection link” in the connected browser. Paste that link below.</p>
+        <form onSubmit={(event) => { event.preventDefault(); if (!working) void connect(); }}>
           <label>
-            Studio Agent address
-            <input
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              type="url"
-              required
-            />
-          </label>
-          <label>
-            Pairing code
+            Connection link or pairing code
             <input
               autoFocus
               value={code}
               onChange={(e) => setCode(e.target.value)}
               autoComplete="off"
-              placeholder="Enter your local code"
+              placeholder="Paste your connection link"
+              aria-invalid={!!error}
+              aria-describedby={error ? "pair-error" : undefined}
               required
             />
           </label>
-          {error && <div className="inline-error">{error}</div>}
+          <details>
+            <summary>Using a code? Check the studio address</summary>
+            <label>Address<input value={url} onChange={(e) => setUrl(e.target.value)} type="url" required /></label>
+          </details>
+          {error && <div id="pair-error" className="inline-error" role="alert">{error}</div>}
           <Button type="submit" primary disabled={working}>
             {working ? (
               <LoaderCircle className="spin" size={16} />
             ) : (
               <ShieldCheck size={16} />
             )}
-            Connect securely
+            {working ? "Connecting…" : "Connect browser"}
           </Button>
         </form>
         <div className="pair-note">
           <Lock size={14} /> Only your paired browser can access local projects.
         </div>
-        <a
-          href="http://127.0.0.1:8770"
-          target="_blank"
-          rel="noreferrer"
-          className="text-link"
-        >
-          Having trouble? Open the local interface <ExternalLink size={13} />
-        </a>
       </section>
     </div>
   );
@@ -1648,6 +1580,7 @@ function SceneInspector({
   view,
   busy,
   askDirector,
+  taskTarget,
 }: {
   scene: Scene;
   project: Project;
@@ -1658,6 +1591,7 @@ function SceneInspector({
   view: "story" | "image" | "video";
   busy: boolean;
   askDirector: () => void;
+  taskTarget?: ActivityTarget;
 }) {
   const legacyKey = "sceneflow.draft." + scene.id;
   const draft = useRecoverableDraft(
@@ -1687,7 +1621,16 @@ function SceneInspector({
     draft.setValue((v) => ({ ...v, body }));
   const change = (key: string, value: any) =>
     setBody({ ...body, [key]: value });
-  const [tab, setTab] = useState(view === "story" ? "Direction" : "Takes");
+  const [tab, setTab] = useState(taskTarget?.tab || (view === "story" && !taskTarget?.assetId ? "Direction" : "Takes"));
+  const inspector = useRef<HTMLElement>(null);
+  const targetAsset = taskTarget?.assetId || (taskTarget?.jobId && scene.assets.find(asset => asset.job_id === taskTarget.jobId)?.id);
+  useEffect(() => {
+    if (!taskTarget || !inspector.current) return;
+    const take = targetAsset && document.getElementById("take-" + targetAsset);
+    const el = take || inspector.current;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: "start" });
+  }, [taskTarget, targetAsset]);
   const versions = scene.assets.filter(
     (a) =>
       (view === "story"
@@ -1710,7 +1653,7 @@ function SceneInspector({
     (a) => a.id === scene.selected_image_id,
   );
   return (
-    <aside className="inspector scene-editor" data-view={view}>
+    <aside ref={inspector} tabIndex={-1} className="inspector scene-editor" data-view={view}>
       <div className="inspector-header">
         <span>
           <SlidersHorizontal size={16} /> {scene.title} · {project.title}
@@ -1984,7 +1927,7 @@ function SceneInspector({
             )}
             {versions.length ? (
               versions.map((a, index) => (
-                <div className="take" key={a.id}>
+                  <div className="take" key={a.id} id={"take-" + a.id} tabIndex={-1}>
                   <h3>
                     {a.kind === "image" ? "Photo" : "Clip"} version{" "}
                     {versions.length - index}
@@ -2418,40 +2361,7 @@ function ModelsPage({
     </section>
   );
 }
-const EXAMPLE = [
-  [
-    "Homer’s Worst Nightmare",
-    "Homer nervously holds a glowing jack-o-lantern as red eyes blink behind him",
-  ],
-  [
-    "Bart’s Chainsaw Prank",
-    "Bart reveals a theatrical toy chainsaw with a mischievous grin",
-  ],
-  [
-    "Maggie’s Demonic Transformation",
-    "Maggie’s innocent expression changes into a playful supernatural glow",
-  ],
-  [
-    "Mr. Burns the Vampire",
-    "Mr. Burns slowly opens his cape beneath a violet moon",
-  ],
-  [
-    "Groundskeeper Willie’s Nightmare",
-    "Willie watches a shadow move behind a crooked garden fence",
-  ],
-  [
-    "Homer’s Possessed Donut",
-    "A floating donut glows as Homer stares in comic disbelief",
-  ],
-  [
-    "Marge’s Witchcraft",
-    "Marge stirs a gently bubbling cauldron with green candlelight",
-  ],
-  [
-    "Lisa’s Skeleton Xylophone",
-    "Lisa plays a little skeleton xylophone as its bones softly glow",
-  ],
-];
+
 
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

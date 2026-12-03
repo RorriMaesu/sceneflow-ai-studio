@@ -32,6 +32,15 @@ def test_private_operations_require_pairing(connected):
     assert client.get('/api/projects').status_code == 401
 
 
+def test_browser_fallback_does_not_shadow_settings_or_story(connected):
+    client, headers, _ = connected
+    from studio.config import VERSION
+    assert client.get('/api/app-updates', headers=headers).json()['installed'] == VERSION
+    project = client.post('/api/projects', json={'title': 'First edit'}, headers=headers).json()
+    assert client.get(f"/api/projects/{project['id']}/script-drafts", headers=headers).json() == []
+    assert client.get('/api/no-such-operation', headers=headers).status_code == 404
+
+
 def test_hostile_origin_cannot_pair_or_mutate(connected):
     client, headers, _ = connected
     headers = {**headers, 'Origin': 'https://evil.example'}

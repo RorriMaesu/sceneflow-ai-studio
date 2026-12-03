@@ -8,7 +8,7 @@ from .config import ROOT,VERSION
 from .store import db,encode,now,uid
 from .security import require_session
 from . import storage
-from update_package import extract,digest,validate,version
+from update_package import extract,digest,validate,version,check_runtime_locks
 
 router=APIRouter(prefix='/api/app-updates')
 REPO='RorriMaesu/sceneflow-ai-studio'
@@ -80,7 +80,7 @@ async def stage(body:Review,session=Depends(require_session)):
     if digest(archive)!=review['sha256']:raise ValueError('The update checksum did not match. The installed app was not changed.')
     destination=folder/'application';value=await asyncio.to_thread(extract,archive,destination)
     if value['version']!=review['version']:raise ValueError('The package version did not match the reviewed release.')
-    if digest(destination/'backend/bootstrap-lock.txt')!=digest(ROOT/'backend/bootstrap-lock.txt'):raise ValueError('This release changes program dependencies. Its Windows setup requires a separate review; the installed app is preserved.')
+    check_runtime_locks(ROOT,destination)
     backup=storage.role_folder('backups')/'app-updates'/identifier;storage.reject_links(backup)
     plan={'schema':1,'id':identifier,'root':str(ROOT),'session':session['hash'],'state':'prepared','stage':str(destination),'backup':str(backup),'manifest_sha256':digest(destination/'release-manifest.json'),**{k:review[k] for k in ['version','old_version','release_url']}}
     write_plan(plan)
@@ -108,8 +108,7 @@ async def apply(body:Confirm,background_tasks:BackgroundTasks,session=Depends(re
 async def restore(body:Confirm,background_tasks:BackgroundTasks,session=Depends(require_session)):
     plan=read_plan()
     if not body.confirm or not plan or plan['state']!='applied':raise ValueError('Review an applied update before restoring its earlier application files.')
-    for item in plan.get('journal',[]):
-        expected=next(f for f in validate(Path(plan['stage']))['files'] if f['path']==item['path'])
-        if digest(ROOT/item['path'])!=expected['sha256']:raise ValueError('Application source changed after this update. Keep those edits and review the backup manually before restoring.')
+    from apply_update import check_rollback
+    check_rollback(ROOT, plan)
     dispatch(plan,True);background_tasks.add_task(stop_self)
     return {'restarting':True,'message':'Restoring the previous application files. Production data and models are kept.'}

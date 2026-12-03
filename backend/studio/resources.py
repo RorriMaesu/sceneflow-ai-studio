@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import shutil
 import time
+from urllib.parse import urlsplit
 
 import httpx
 import psutil
@@ -40,15 +41,17 @@ async def services(refresh=False):
     global _cache
     if not refresh and _cache[0] > time.monotonic()-10:
         return _cache[1]
-    async with httpx.AsyncClient(timeout=4) as client:
-        async def get(url):
-            try:
+    async def get(url):
+        try:
+            loopback=urlsplit(url).hostname in ('localhost','127.0.0.1','::1')
+            # A loopback service must remain available when an unrelated proxy lacks its optional driver.
+            async with httpx.AsyncClient(timeout=4,trust_env=not loopback) as client:
                 response = await client.get(url)
                 response.raise_for_status()
                 return response.json()
-            except (httpx.HTTPError, ValueError):
-                return None
-        comfy, ollama = await asyncio.gather(get(settings['comfy_url']+'/system_stats'), get(settings['ollama_url']+'/api/tags'))
+        except (httpx.HTTPError, ValueError, OSError, ImportError):
+            return None
+    comfy, ollama = await asyncio.gather(get(settings['comfy_url']+'/system_stats'), get(settings['ollama_url']+'/api/tags'))
     value = {'comfy': {'connected': comfy is not None, 'version': comfy.get('system', {}).get('comfyui_version') if comfy else None}, 'ollama': {'connected': ollama is not None, 'models': ollama.get('models', []) if ollama else []}}
     _cache = (time.monotonic(), value)
     return value

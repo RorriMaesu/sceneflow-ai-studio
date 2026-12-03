@@ -1,14 +1,53 @@
 import {useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
-import {request,upload,useConnection} from './api';
+import {request,useConnection} from './api';
+import { RestoreProject } from './restore-project';
 import type {Project,Scene} from './types';
 
-export function BackupPanel({project,act}:{project?:Project;act:any}){
-  const backups=useQuery<any[]>({queryKey:['backups'],queryFn:()=>request('/api/backups'),refetchInterval:30000});
-  return <section className="panel settings-panel"><h3>Project backups & portable bundles</h3><p>Bundles contain the selected project’s media and history. Restore creates a separate paused copy with new identifiers.</p>
-    <div className="button-row"><button className="button" disabled={!project} onClick={()=>act(async()=>{await request(`/api/projects/${project!.id}/backup`,{});backups.refetch()},'Project bundle saved on the project drive.')}>Back up {project?.title || 'selected project'}</button><label className="upload-label">Restore a project bundle<input type="file" accept=".zip" onChange={e=>{const file=e.target.files?.[0];if(file)act(()=>upload('/api/backups/restore',file),'Restored as a separate paused project. Open it from Overview.')}}/></label></div>
-    {backups.data?.map(b=><div className="setting-row" key={b.id}><span>{new Date(b.created*1000).toLocaleString()} · {(b.bytes/1024**2).toFixed(1)} MB</span><button className="button" onClick={()=>act(async()=>{const result=await request(`/api/backups/${b.id}/ticket`,{});const link=document.createElement('a');link.href=useConnection.getState().url+result.url;link.download=b.filename;link.click()},'')}>Download bundle</button></div>)}
-  </section>
+interface ProjectBackup {
+  id: string;
+  title?: string;
+  bytes: number;
+  created: number;
+}
+
+export async function downloadBackup(id: string) {
+  const ticket = await request(`/api/backups/${id}/ticket`, {});
+  const link = document.createElement('a');
+  link.href = useConnection.getState().url + ticket.url;
+  link.download = '';
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+export function BackupPanel({ project, act, onRestored }: {
+  project?: Project;
+  act: (task: () => Promise<unknown>, success?: string) => Promise<unknown>;
+  onRestored: (project: Pick<Project, 'id' | 'title'>) => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const backups = useQuery<ProjectBackup[]>({ queryKey: ['backups'], queryFn: () => request('/api/backups'), refetchInterval: 30000 });
+  return <section className="panel settings-panel">
+    <h3>Project backups</h3>
+    <p>This ZIP contains the open project's scenes, media and timeline. For all episodes and sequences together, use Download whole production backup in the production library.</p>
+    {project && <button type="button" className="button" disabled={saving} onClick={() => act(async () => {
+      setSaving(true);
+      try {
+        const copy = await request(`/api/projects/${project.id}/backup`, {});
+        await backups.refetch();
+        await downloadBackup(copy.id);
+      } finally {
+        setSaving(false);
+      }
+    }, 'Backup saved on the studio drive. Your browser has been asked to download a copy.')}>{saving ? 'Preparing project backup…' : 'Download project backup'}</button>}
+    <RestoreProject disabled={saving} onRestored={onRestored} />
+    {!!backups.data?.length && <h4>Saved on this studio drive</h4>}
+    {backups.data?.map(backup => <div className="setting-row" key={backup.id}>
+      <span><strong>{backup.title || 'Project backup'}</strong><br/>{new Date(backup.created * 1000).toLocaleString()} · {backup.bytes < 1024 ** 2 ? Math.ceil(backup.bytes / 1024) + ' KB' : (backup.bytes / 1024 ** 2).toFixed(1) + ' MB'}</span>
+      <button type="button" className="button" onClick={() => act(() => downloadBackup(backup.id), '')}>Download again</button>
+    </div>)}
+  </section>;
 }
 
 export function WorkflowImporter({act}:{act:any}){

@@ -67,6 +67,56 @@ def test_recognized_draft_cannot_overwrite_a_later_caption_edit(connected):
     with pytest.raises(Conflict):asyncio.run(caption_engine.apply(p['id'],'proposal'))
     assert edit.captions(p['id'])['items'][0]['text']=='My saved words'
 
+def test_replacing_caption_words_preserves_export_choice(recording, connected):
+    from studio import script_audio
+    client, headers, _ = connected
+    db, project, asset, _ = recording
+    pid = project['id']
+    route = f'/api/projects/{pid}/captions'
+    items = [{'start': 0, 'end': 1, 'text': 'Original'}]
+    edit.save_captions(pid, 0, items, {'kind': 'manual', 'include_mp4': True})
+    line = script_audio.save_line(pid, {'text': 'Recorded words', 'start': 3})
+    db.execute('UPDATE script_lines SET selected_asset_id=? WHERE id=?', (asset, line['id']))
+    script = client.post(route+'/from-script', headers=headers, json={'revision': 1})
+    assert script.status_code == 200 and script.json()['source']['include_mp4'] is True
+    proposal = uid()
+    db.execute('INSERT INTO caption_proposals VALUES(?,?,?,?,?,?,?,?)',
+               (proposal, pid, 'fixture', 2, encode(items), encode({'kind': 'native_qwen_captions'}), 'pending', now()))
+    recognized = client.post(route+f'/proposals/{proposal}/apply', headers=headers, json={})
+    assert recognized.status_code == 200 and recognized.json()['source']['include_mp4'] is True
+    updated = client.post(route, headers=headers, json={'revision': 3, 'items': items, 'include_mp4': False})
+    assert updated.status_code == 200 and updated.json()['source']['include_mp4'] is False
+
+def test_recognition_uses_selected_saved_placement(recording, connected, monkeypatch):
+    from studio import production
+    client, headers, _ = connected
+    db, project, asset, _ = recording
+    pid = project['id']
+    timeline = project['timeline']
+    # The same recording appears twice. The older placement has no track ID.
+    timeline['audio'] = [{'id': 'first', 'asset_id': asset, 'start': 1, 'trim_in': 0, 'trim_out': 2},
+                         {'asset_id': asset, 'start': 20, 'trim_in': 3, 'trim_out': 7}]
+    db.execute('UPDATE timelines SET body=? WHERE project_id=?', (encode(timeline), pid))
+    monkeypatch.setattr(caption_engine, 'runtime', lambda: {'manifest': encode({'hash': 'fixture'})})
+    monkeypatch.setattr(caption_engine, 'installed', lambda _: ({'revision': 'fixture'}, {'root_id': 'test'}, 'models'))
+    for name in ('recipe', 'qualification', 'fingerprint', 'adapter_hash'):
+        monkeypatch.setattr(caption_engine, name, lambda *args: 'fixture')
+    snapshots = []
+    def capture(kind, snapshot):
+        snapshots.append(snapshot)
+        return {'id': 'fixture'}
+    monkeypatch.setattr(production, 'queue_snapshot', capture)
+    def recognize(**options):
+        return client.post(f'/api/projects/{pid}/captions/recognize', headers=headers, json={'asset_id': asset, **options})
+    revision = timeline['revision']
+    assert recognize(track_index=1, timeline_revision=revision).status_code == 200
+    assert recognize(track_id='first').status_code == 200
+    assert recognize().status_code == 200
+    assert [(s['source_start'], s['seconds'], s['offset']) for s in snapshots] == [(3,4,20), (0,2,1), (0,10,0)]
+    assert recognize(track_index=1, timeline_revision=revision+1).status_code == 409
+    assert recognize(track_index=1, track_id='first', timeline_revision=revision).status_code >= 400
+    assert len(snapshots) == 3
+
 def test_song_markers_captions_and_history_survive_a_portable_backup(recording,tmp_path,monkeypatch):
     import shutil
     if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):pytest.skip('Media verification needs FFmpeg/FFprobe')
@@ -121,3 +171,27 @@ def test_fitting_visuals_keeps_song_speed_exact_and_reuses_one_music_track(edito
     current=db.project(p['id'])['timeline']
     modules['exports'].save_timeline(p['id'],current['revision'],current['clips'][:1],current['audio'],current['settings'])
     with pytest.raises(ValueError,match='more seconds'):edit.place_song(p['id'],0,3,True)
+
+
+def test_caption_pickup_preserves_other_ranges_and_undo(connected):
+    client, headers, store = connected
+    project = store.create_project('Pickup')
+    pid = project['id']
+    url = f'/api/projects/{pid}/captions'
+    original = [{'start':0,'end':1.5,'text':'Opening'}, {'start':19,'end':23,'text':'Original line'}]
+    edit.save_captions(pid,0,original,{'include_mp4':True})
+    draft = [{'start':20,'end':22,'text':'Pickup'}]
+    def propose(revision):
+        identifier = uid()
+        store.execute('INSERT INTO caption_proposals VALUES(?,?,?,?,?,?,?,?)',
+                      (identifier,pid,'job',revision,encode(draft),encode({'offset':20,'range_end':22}),'pending',now()))
+        return url+'/proposals/'+identifier+'/apply'
+    result = client.post(propose(1),json={},headers=headers)
+    assert result.status_code == 200,result.text
+    assert [(c['start'],c['end']) for c in result.json()['items']] == [(0,1.5),(19,20),(20,22),(22,23)]
+    assert 'Opening' in client.get(url+'/text?format=srt',headers=headers).json()['text']
+    assert client.post(url+'/undo',headers=headers,json={'revision':1}).status_code == 409
+    restored = client.post(url+'/undo',headers=headers,json={'revision':2}).json()
+    assert restored['items']==original and restored['source']['include_mp4']
+    replaced = client.post(propose(3),headers=headers,json={'whole_track':True})
+    assert replaced.json()['items']==draft and replaced.json()['source']['include_mp4']

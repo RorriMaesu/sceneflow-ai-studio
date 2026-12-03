@@ -153,7 +153,8 @@ async def command(job, arguments, environment, folder, step, timeout=1200):
                                    stdout=log, stderr=subprocess.STDOUT,
                                    creationflags=0x08000000 if os.name == 'nt' else 0)
         original = psutil.Process(process.pid)
-        owner = {'pid': process.pid, 'created': original.create_time(), 'executable': original.exe(), 'arguments': arguments}
+        from .media import process_image
+        owner = {'pid': process.pid, 'created': original.create_time(), 'executable': str(process_image(original)), 'arguments': arguments}
         db.execute('UPDATE runtime_install_jobs SET owner=? WHERE id=?', (encode(owner), job['id']))
         started = now()
         try:
@@ -179,7 +180,8 @@ def stop_previous(owner):
         process = psutil.Process(owner['pid'])
         if abs(process.create_time() - owner['created']) >= .01:
             return True
-        if process.cmdline() != owner['arguments'] or Path(process.exe()).resolve() != Path(owner['executable']).resolve():
+        from .media import matches_registered_image
+        if process.cmdline() != owner['arguments'] or not matches_registered_image(process,owner['executable']):
             return False
         children = process.children(recursive=True)
         for child in reversed(children):

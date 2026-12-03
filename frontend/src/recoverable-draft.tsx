@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { changed, readDraft, writeDraft, draftConflicts } from "./draft-store";
+import { useEffect, useRef, useState } from "react";
+import { changed, readDraft, writeDraft, draftAfterSave, draftConflicts, markUnstoredDraft } from "./draft-store";
 
 export function useRecoverableDraft<T>(
   key: string,
@@ -27,25 +27,41 @@ export function useRecoverableDraft<T>(
     }
   });
   const [storageError, setStorageError] = useState("");
+  const latest = useRef(record);
+  const mounted = useRef(true);
+  const updateRecord = (next: typeof record) => {
+    latest.current = next;
+    if (mounted.current) setRecord(next);
+  };
   const dirty = changed(record.value, record.baseline);
   const conflict = dirty && draftConflicts(record.revision, revision);
   useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      markUnstoredDraft(key, false);
+      window.dispatchEvent(new Event("sceneflow-draft-changed"));
+    };
+  }, [key]);
+  useEffect(() => {
     try {
       writeDraft(localStorage, key, record);
-      window.dispatchEvent(new Event("sceneflow-draft-changed"));
+      markUnstoredDraft(key, false);
       setStorageError("");
     } catch {
+      markUnstoredDraft(key, dirty);
       setStorageError(
         "This browser could not protect your draft. Save your changes before leaving this screen.",
       );
     }
+    window.dispatchEvent(new Event("sceneflow-draft-changed"));
   }, [key, record]);
   useEffect(() => {
     if (
       revision > record.revision &&
       (!dirty || !changed(record.value, server))
     )
-      setRecord({ version: 1, value: server, baseline: server, revision });
+      updateRecord({ version: 1, value: server, baseline: server, revision });
   }, [revision, dirty]);
   useEffect(() => {
     if (!dirty || !storageError) return;
@@ -56,28 +72,33 @@ export function useRecoverableDraft<T>(
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty, storageError]);
-  const setValue = (next: T | ((old: T) => T)) =>
-    setRecord((r) => ({
-      ...r,
-      value: typeof next === "function" ? (next as (v: T) => T)(r.value) : next,
-    }));
-  const adopt = (value: T, base: number) => {
-    const next = {
-      version: 1 as const,
-      value,
-      baseline: value,
-      revision: base,
-    };
+  const setValue = (next: T | ((old: T) => T)) => {
+    const current = latest.current;
+    updateRecord({ ...current, value: typeof next === "function" ? (next as (v: T) => T)(current.value) : next });
+  };
+  const adopt = (value: T, base: number, submitted?: T) => {
+    let next = { version: 1 as const, value, baseline: value, revision: base };
+    if (submitted !== undefined) {
+      let pending = latest.current;
+      if (!mounted.current) {
+        try { pending = readDraft<T>(localStorage, key, valid) ?? pending; } catch { /* Use the last live edit. */ }
+      }
+      next = draftAfterSave(pending, submitted, value, base);
+    }
+    const stillDirty = changed(next.value, next.baseline);
     try {
       writeDraft(localStorage, key, next);
+      markUnstoredDraft(key, false);
       window.dispatchEvent(new Event("sceneflow-draft-changed"));
       setStorageError("");
     } catch {
+      markUnstoredDraft(key, mounted.current && stillDirty);
       setStorageError(
         "This browser could not update its protected draft. Reopen this screen before making more changes.",
       );
     }
-    setRecord(next);
+    updateRecord(next);
+    return stillDirty;
   };
   return {
     value: record.value,

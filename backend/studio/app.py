@@ -1,9 +1,12 @@
 import asyncio
+from contextlib import suppress
 import json
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,8 +14,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .config import ALLOWED_ORIGINS, PHASE, PORT, ROOT, VERSION, rotate_pair_code, save_settings, settings
+from .config import ALLOWED_ORIGINS, APP_ROOT, PHASE, PORT, ROOT, VERSION, WORKSPACE_KEY, rotate_pair_code, save_settings, settings
 from .resources import resources, services
+from .production import activity_jobs
 from .security import check_origin, pair, require_session, ticket, verify_ticket
 from .store import Conflict, db
 from .validation import project_settings,scene_body
@@ -30,9 +34,14 @@ async def lifespan(app):
     await runtimes.start()
     await dispatcher.start()
     await tools.start()
+    from .restore_reviews import housekeeping
+    uploads = asyncio.create_task(housekeeping(db))
     try:
         yield
     finally:
+        uploads.cancel()
+        with suppress(asyncio.CancelledError):
+            await uploads
         await tools.stop()
         await dispatcher.stop()
         await runtimes.stop()
@@ -56,7 +65,7 @@ async def guard(request, call_next):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'no-referrer'
     response.headers['Cache-Control'] = 'no-store' if request.url.path.startswith('/api') else 'no-cache'
-    response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: http://127.0.0.1:8770; media-src 'self' blob: http://127.0.0.1:8770; connect-src 'self' http://127.0.0.1:8770 ws://127.0.0.1:8770; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    response.headers['Content-Security-Policy'] = f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: http://127.0.0.1:{PORT}; media-src 'self' blob: http://127.0.0.1:{PORT}; connect-src 'self' http://127.0.0.1:{PORT} ws://127.0.0.1:{PORT}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     return response
 
 
@@ -90,6 +99,8 @@ class PairInput(Strict):
 
 
 class ProjectInput(Strict):
+    request_id: UUID | None = None
+    starter: Literal['springfield_halloween'] | None = None
     title: str = Field(min_length=1, max_length=160)
     brief: str = Field(default='', max_length=30000)
     mode: str = Field(default='hybrid', pattern='^(manual|hybrid|automatic)$')
@@ -117,7 +128,8 @@ class SceneEdit(Strict):
 
 @app.get('/api/health')
 async def health():
-    return {'service': 'SceneFlow Studio Agent', 'version': VERSION, 'phase': PHASE, 'pairing_required': True}
+    return {'service': 'SceneFlow Studio Agent', 'version': VERSION, 'phase': PHASE, 'pairing_required': True,
+            'workspace_key':WORKSPACE_KEY}
 
 
 def validate_workflows(values):
@@ -145,7 +157,7 @@ async def new_pair_code(session=Depends(require_session)):
 
 @app.get('/api/bootstrap')
 async def bootstrap(session=Depends(require_session)):
-    return {'version': VERSION, 'phase': PHASE, 'projects': db.projects(), 'jobs': db.jobs(), 'assets': db.assets(), 'resources': resources(), 'services': await services(), 'settings': settings}
+    return {'version': VERSION, 'phase': PHASE, 'workspace_folder': str(ROOT), 'projects': db.projects(), 'jobs': activity_jobs(), 'assets': db.assets(), 'resources': resources(), 'services': await services(), 'settings': settings}
 
 
 @app.get('/api/resources')
@@ -171,10 +183,18 @@ async def project_list(session=Depends(require_session)):
 
 @app.post('/api/projects')
 async def create_project(body: ProjectInput, session=Depends(require_session)):
-    project_settings(body.settings)
-    if body.settings.get('reference_asset_ids'):raise ValueError('Create the project before importing its visual references.')
-    validate_workflows(body.settings)
-    return db.create_project(**body.model_dump())
+    payload = body.model_dump(exclude={'request_id', 'starter'})
+    def create(_con):
+        project_settings(body.settings)
+        if body.settings.get('reference_asset_ids'):raise ValueError('Create the project before importing its visual references.')
+        validate_workflows(body.settings)
+        identifier = db.create_project(**payload)['id']
+        if body.starter:
+            from .starters import add_halloween
+            add_halloween(db, identifier)
+        return identifier
+    signature = {**payload, 'starter': body.starter} if body.starter else payload
+    return db.project(db.create_once(body.request_id, 'project', signature, create))
 
 
 @app.get('/api/projects/{identifier}')
@@ -251,12 +271,16 @@ async def archive_project(identifier: str, session=Depends(require_session)):
 
 @app.get('/api/jobs')
 async def jobs(project_id: str | None = None, session=Depends(require_session)):
-    return db.jobs(project_id)
+    return activity_jobs(project_id)
 
 
 @app.get('/api/assets')
 async def assets(project_id: str | None = None, session=Depends(require_session)):
-    return db.assets(project_id=project_id)
+    rows=db.assets(project_id=project_id)
+    if project_id:
+        from .script_audio import annotate_recordings
+        return annotate_recordings(project_id,rows)
+    return rows
 
 
 @app.patch('/api/settings')
@@ -333,21 +357,11 @@ from .music_planning import router as music_router
 app.include_router(music_router)
 from .caption_engine import router as caption_router
 app.include_router(caption_router)
+from .tutorial_project import router as tutorial_router
+app.include_router(tutorial_router)
+from .first_shot import router as first_shot_router
+app.include_router(first_shot_router)
 
-
-@app.get('/{path:path}')
-async def frontend(path: str):
-    if path.startswith(('api/', 'ws')):
-        raise HTTPException(404, 'Operation not found.')
-    root = (ROOT / 'frontend' / 'dist').resolve()
-    target = (root / path).resolve()
-    if not target.is_relative_to(root):
-        raise HTTPException(403, 'Invalid application path.')
-    if target.is_file():
-        return FileResponse(target)
-    if (root / 'index.html').exists():
-        return FileResponse(root / 'index.html')
-    return JSONResponse({'detail': 'The frontend has not been built. Run the setup script.'}, status_code=503)
 
 from .master_export import router as master_router
 app.include_router(master_router)
@@ -360,3 +374,19 @@ app.include_router(setup_tools_router)
 
 from .app_updates import router as app_updates_router
 app.include_router(app_updates_router)
+
+
+# Register the browser fallback after every API route.
+@app.get('/{path:path}')
+async def frontend(path: str):
+    if path.startswith(('api/', 'ws')):
+        raise HTTPException(404, 'Operation not found.')
+    root = (APP_ROOT / 'frontend' / 'dist').resolve()
+    target = (root / path).resolve()
+    if not target.is_relative_to(root):
+        raise HTTPException(403, 'Invalid application path.')
+    if target.is_file():
+        return FileResponse(target)
+    if (root / 'index.html').exists():
+        return FileResponse(root / 'index.html')
+    return JSONResponse({'detail': 'The frontend has not been built. Run the setup script.'}, status_code=503)
