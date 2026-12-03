@@ -2,7 +2,7 @@
 
 ## Installation and opening
 
-Open **SceneFlow-Setup-0.26.0.exe** for a new installation. Pick a drive or folder and check the destination shown before selecting **Install and open**. A drive with at least 750 MB free can hold the app. Allow additional room for videos. If setup cannot use your selection, choose a different writable folder or drive. **Open setup log** gives the details if you need help.
+Open the **SceneFlow-Setup** EXE from the latest release for a new installation. Use **Install on drive** to see how much space each drive has, or **Browse folders…** to pick a specific folder. Check the **Save in** path before choosing **Install and open**. The app needs at least 750 MB free. Allow additional room for videos. If setup cannot use your selection, choose a different writable folder or drive. **Open setup log** gives the details if you need help.
 
 If the browser closes, reopen the Start menu shortcut shown by the installer or **SceneFlowSetup.exe** in your Studio folder. If the browser never opens, use **Copy sign-in link** on the launcher's **Studio is ready** screen, paste it into your browser's address bar and press Enter. Create another link if ten minutes have passed.
 

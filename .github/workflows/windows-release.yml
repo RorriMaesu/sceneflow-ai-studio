@@ -99,4 +99,4 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP 'sceneflow-release'
           $exe = "$stage/SceneFlow-Setup-$env:RELEASE_VERSION.exe"
           $zip = "$stage/payloads/SceneFlow-$env:RELEASE_VERSION-Windows.zip"
-          gh release create "v$env:RELEASE_VERSION" $exe "$exe.sha256" $zip "$zip.sha256" --target $env:GITHUB_SHA --title "SceneFlow AI Studio $env:RELEASE_VERSION" --notes "Windows users: download the SceneFlow-Setup EXE below, then choose Install and open. The offline installer includes the editing tutorial, Python and FFmpeg. The Windows ZIP is for updating an existing Studio."
+          gh release create "v$env:RELEASE_VERSION" $exe "$exe.sha256" $zip "$zip.sha256" --target $env:GITHUB_SHA --title "SceneFlow AI Studio $env:RELEASE_VERSION" --notes "Windows users can download the SceneFlow-Setup EXE below, use Install on drive or Browse folders to pick a location, and then select Install and open. The offline installer includes the editing tutorial, Python and FFmpeg. The Windows ZIP is for updating an existing Studio."

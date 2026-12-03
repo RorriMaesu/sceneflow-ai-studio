@@ -5,7 +5,7 @@ import secrets
 import time
 from pathlib import Path
 
-VERSION = '0.26.0'
+VERSION = '0.26.1'
 PHASE = 'Editing and project recovery'
 ROOT = Path(os.environ.get('STUDIO_ROOT', Path(__file__).resolve().parents[2])).resolve()
 APP_ROOT = Path(__file__).resolve().parents[2]

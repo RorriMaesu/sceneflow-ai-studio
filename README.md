@@ -2,15 +2,17 @@
 
 SceneFlow turns footage into an edited MP4 on your Windows PC. The installer includes a practice film, an interactive editing tutorial, and the tools to export it. You can make your first video offline.
 
-**[Download SceneFlow 0.26.0 for Windows (64-bit)](https://github.com/RorriMaesu/sceneflow-ai-studio/releases/download/v0.26.0/SceneFlow-Setup-0.26.0.exe)**  
-The download is named **SceneFlow-Setup-0.26.0.exe**. If you use the [release page](https://github.com/RorriMaesu/sceneflow-ai-studio/releases/tag/v0.26.0), expand **Assets** and choose that same EXE. The installer includes Python and FFmpeg. Git and a terminal are only needed for development.
+**[Download SceneFlow 0.26.1 for Windows (64-bit)](https://github.com/RorriMaesu/sceneflow-ai-studio/releases/download/v0.26.1/SceneFlow-Setup-0.26.1.exe)**  
+The download is named **SceneFlow-Setup-0.26.1.exe**. If you use the [release page](https://github.com/RorriMaesu/sceneflow-ai-studio/releases/tag/v0.26.1), expand **Assets** and choose that same EXE. The installer includes Python and FFmpeg. Git and a terminal are only needed for development.
 
 ## Install and open SceneFlow
 
 1. **Open the downloaded EXE.** In your browser, press **Ctrl + J** to find the download. You can also open **Downloads** in File Explorer and double-click the installer.
-2. **Choose where Studio should live.** Pick a drive with at least **750 MB free for the app**, plus room for videos. If your C: drive is nearly full, pick another drive. Read the destination shown in the installer before continuing.
+2. **Choose an install drive.** In **Install on drive**, pick a drive with at least **750 MB free**, plus space for your videos. The installer shows how much space is available. If C: is full, pick another drive, such as D: or T:. Use **Browse folders…** to choose a specific folder. Check the path under **Save in** before continuing.
 3. **Select Install and open.** Wait for **Studio is ready**. A tab opens in your browser on this PC. When you see **My productions**, you’re ready to edit.
 4. **To open it again tomorrow**, use the Start menu shortcut shown on **Studio is ready**, or open the Studio folder you chose and double-click **SceneFlowSetup.exe**.
+
+The app, bundled tools, and default project, cache, and export folders go on the selected drive. If your browser is also running out of download space on C:, save the EXE to the other drive first.
 
 ## Make your first MP4
 

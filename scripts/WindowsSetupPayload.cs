@@ -8,6 +8,7 @@ using System.Reflection;
 partial class SceneFlowSetup {
     static readonly Assembly Source=typeof(SceneFlowSetup).Assembly;
     static readonly bool HasPayload=Source.GetManifestResourceInfo("SceneFlow.application.zip")!=null;
+    const long MinimumInstallSpace=750L*1024*1024;
     internal sealed class Destination {
         internal string Path, Note;
         internal bool Installed;
@@ -29,8 +30,10 @@ partial class SceneFlowSetup {
             (File.Exists(Path.Combine(folder,"backend","launch.py")) &&
              (File.Exists(Path.Combine(folder,"START_STUDIO.bat")) || File.Exists(Path.Combine(folder,"database","studio.sqlite3"))));
     }
-    static bool SpaceAvailable(string path) {
-        return new DriveInfo(Path.GetPathRoot(path)).AvailableFreeSpace>=750L*1024*1024;
+    static void RequireInstallSpace(string path) {
+        var drive=new DriveInfo(Path.GetPathRoot(path));
+        if(drive.AvailableFreeSpace<MinimumInstallSpace)
+            throw new IOException("Drive "+drive.Name.TrimEnd('\\')+" needs at least 750 MB free. Choose another drive or free up space.");
     }
     static bool PersonalFolder(string path) {
         // An empty Downloads or Desktop is still a container for the user's other files.
@@ -69,14 +72,15 @@ partial class SceneFlowSetup {
             note=existingStudio?"A separate copy will be installed beside your older Studio. Its projects stay in the older copy.":
                 "Setup will create its own folder here. Your other files stay in place.";
         }
-        if(!SpaceAvailable(target))throw new IOException("This drive needs at least 750 MB free. Choose another drive or free up space and retry.");
+        RequireInstallSpace(target);
         return new Destination{Path=target,Note=note};
     }
     static string DefaultDestination() {
         var local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var appDrive=Path.GetPathRoot(BaseFolder);
+        var installerFolder=Path.GetDirectoryName(Source.Location);
+        var appDrive=Path.GetPathRoot(installerFolder);
         if(!String.Equals(appDrive,Path.GetPathRoot(local),StringComparison.OrdinalIgnoreCase))
-            return Path.Combine(BaseFolder,"SceneFlow Studio");
+            return Path.Combine(installerFolder,"SceneFlow Studio");
         return Path.Combine(local,"SceneFlow Studio");
     }
     public class ReleaseFile {public string path {get;set;} public long bytes {get;set;} public string sha256 {get;set;}}
@@ -146,7 +150,6 @@ partial class SceneFlowSetup {
         RejectLinks(root);
         if(File.Exists(root))throw new IOException(root+" is a file. Choose a folder.");
         string parent=Path.GetDirectoryName(root);
-        Directory.CreateDirectory(parent);
         var previous=At("release-manifest.json");
         var contents=Directory.Exists(root)&&Directory.EnumerateFileSystemEntries(root).Any();
         if(contents) {
@@ -163,8 +166,8 @@ partial class SceneFlowSetup {
             return;
         }
         // Validate the application and both pinned tools before publishing any files into the chosen folder.
-        if(new DriveInfo(Path.GetPathRoot(root)).AvailableFreeSpace<750L*1024*1024)
-            throw new IOException("Choose a drive with at least 750 MB free for Studio. Finished movies will need additional room.");
+        RequireInstallSpace(root);
+        Directory.CreateDirectory(parent);
         string stage=Path.Combine(parent,".sceneflow-install-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         try {
