@@ -61,17 +61,18 @@ def samples(asset):
 
 
 async def queue_review(asset_id,model=None,automatic=False):
+    from .model_selection import resolve_qa_model
     from .production import pause,queue_snapshot
     asset=db.one('SELECT * FROM assets WHERE id=?',(asset_id,))
     if not asset or asset['kind'] not in ['image','video']:raise ValueError('Choose a scene still or video for visual review.')
     project=db.project(asset['project_id']);model=model or project['settings'].get('qa_model')
     if not model or model=='auto':
         from .director import llm_models
-        models=[m for m in await llm_models() if 'vision' in m['capabilities'] and not m.get('remote_host')]
-        if not models:raise ValueError('No installed local vision model was found. Continue with manual review or disable AI QA.')
-        model=min(models,key=lambda m:m['size'])['name']
-    details=await model_details(model)
-    if 'vision' not in details['capabilities']:raise ValueError('The selected QA model does not advertise vision support.')
+        models=await llm_models()
+        model,details=await resolve_qa_model('auto',models=models)
+    else:
+        details=await model_details(model)
+        if 'vision' not in details['capabilities']:raise ValueError('The selected QA model does not advertise vision support.')
     scene=db.scene(asset['scene_id']);generation=db.one('SELECT snapshot FROM jobs WHERE id=?',(asset['job_id'],)) if asset['job_id'] else None
     frozen=json.loads(generation['snapshot']) if generation else {}
     snapshot={'project_id':project['id'],'scene_id':scene['id'],'scene_title':scene['title'],'asset_id':asset_id,'asset_sha256':asset['sha256'],'model':model,'model_size':details.get('size'),'generation_job_id':asset['job_id'],'allow_actions':automatic,'scene_revision_id':json.loads(asset['metadata']).get('scene_revision_id',scene['revision_id']),'scene_brief':frozen.get('scene_brief',scene['body'].get('summary','')),'image_prompt':frozen.get('image_prompt',scene['body'].get('image_prompt','')),'video_prompt':frozen.get('video_prompt',scene['body'].get('video_prompt','')),'qa_policy':{k:copy.deepcopy(project['settings'].get(k)) for k in ['qa_rubric','qa_threshold','qa_regenerate','max_retries']}}

@@ -1035,6 +1035,8 @@ main {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .scene-card {
+  display: flex;
+  flex-direction: column;
   padding: 0;
   text-align: left;
   background: #191a21;
@@ -1044,6 +1046,52 @@ main {
   transition:
     border-color 0.2s,
     transform 0.2s;
+}
+.scene-card-select {
+  display: block;
+  width: 100%;
+  flex: 1;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+}
+.scene-card-select:hover {
+  background: transparent;
+}
+.scene-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  background: #14161e99;
+}
+.scene-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #9f7be5, #5eead4);
+  transition: width 0.3s ease;
+}
+.scene-progress-fill.queued {
+  opacity: 0.45;
+  background: #9f7be5;
+}
+.scene-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid #262834;
+  background: #15161d;
+}
+.scene-card-actions button {
+  padding: 4px 10px;
+  min-height: 28px;
+  font-size: 12px;
+  border-radius: 6px;
 }
 .scene-card:hover {
   transform: translateY(-2px);
@@ -2515,6 +2563,57 @@ select {
 .project-status .button {
   flex-shrink: 0;
 }
+.autopilot-status-card {
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.autopilot-status-card > div:first-child {
+  flex: 1;
+  min-width: 240px;
+}
+.autopilot-status-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+.autopilot-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #2b2640;
+  color: #dfd0ff;
+  font-size: 12px;
+  font-weight: 650;
+}
+.production-expert {
+  margin: 12px 0;
+  padding: 10px 14px;
+  border: 1px solid #343746;
+  border-radius: 10px;
+  background: #171922;
+}
+.production-expert > summary {
+  cursor: pointer;
+  color: #cfd2df;
+  font-weight: 650;
+}
+.production-expert[open] > summary {
+  margin-bottom: 12px;
+}
+.autopilot-export-hero {
+  flex-basis: 100%;
+  display: grid;
+  gap: 10px;
+  padding-top: 8px;
+}
+.autopilot-export-hero video {
+  max-width: 520px;
+  width: 100%;
+  border-radius: 10px;
+  background: #0d0f14;
+}
 .draft-notice {
   display: flex;
   flex-wrap: wrap;
@@ -2800,17 +2899,27 @@ select {
   font-size: 14px;
 }
 .new-video-wizard input[type="checkbox"],
-.check-label input[type="checkbox"] {
+.production-settings input[type="checkbox"],
+.check-label input[type="checkbox"],
+input[type="checkbox"] {
   width: 20px;
   height: 20px;
   min-width: 20px;
+  flex-shrink: 0;
   margin: 0;
 }
 .new-video-wizard form > label.check-label,
+.production-settings label.check-label,
+.activity-filters label.check-label,
 .check-label {
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 10px;
+  cursor: pointer;
+}
+.production-settings .quality-controls-disabled {
+  opacity: 0.55;
 }
 .new-video-wizard > p {
   font-size: 15px;
@@ -3009,7 +3118,6 @@ select {
   margin: 20px 0 8px;
 }
 .director-scope select {
-  display: block;
   width: 100%;
   margin-top: 8px;
 }
@@ -3138,10 +3246,9 @@ select {
   margin: 22px 0;
 }
 .activity-filters > label:first-child {
-  min-width: 250px;
+  min-width: 260px;
 }
 .activity-filters select {
-  display: block;
   width: 100%;
   margin-top: 8px;
 }

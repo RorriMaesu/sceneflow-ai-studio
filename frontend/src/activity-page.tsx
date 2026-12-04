@@ -85,7 +85,9 @@ export function ActivityPage({
       {shown.map(j => {
         const target = activityTarget(j, projects);
         const productionTask = j.kind === "outline" || j.kind === "master_export";
-        const projectTitle = projects.find(p => p.id === j.project_id)?.title;
+        const ownerProject = projects.find(p => p.id === j.project_id);
+        const isAutopilotProject = ownerProject?.mode === "automatic" && !j.snapshot.setup_probe && !productionTask;
+        const projectTitle = ownerProject?.title;
         const dependency = j.status === "queued" && j.dependencies?.map(id => jobsById.get(id)).find(other => other && other.status !== "completed");
         const waiting = dependency ? `Waiting for ${kinds[dependency.kind]?.toLowerCase() || "a previous task"} (${status[dependency.status] || dependency.status}).` : "In the queue. Studio checks automatically for an available worker.";
         return (
@@ -125,15 +127,20 @@ export function ActivityPage({
             </button>
             {["failed", "cancelled"].includes(j.status) && (
               <button
-                className="button"
+                className={isAutopilotProject ? "button primary" : "button"}
                 onClick={() =>
                   act(
-                    () => j.snapshot.setup_probe ? request(`/api/setup/packs/${j.snapshot.pack_id}/sample`,{seconds:j.snapshot.inputs?.seconds,vocal:j.snapshot.inputs?.instrumental===false}) : request(`/api/jobs/${j.id}/retry`, {}),
-                    "A new attempt was requested.",
+                    () =>
+                      j.snapshot.setup_probe
+                        ? request(`/api/setup/packs/${j.snapshot.pack_id}/sample`, { seconds: j.snapshot.inputs?.seconds, vocal: j.snapshot.inputs?.instrumental === false })
+                        : request(`/api/jobs/${j.id}/retry`, isAutopilotProject ? { continue_autopilot: true } : {}),
+                    isAutopilotProject
+                      ? "Retrying task and resuming Autopilot."
+                      : "A new attempt was requested.",
                   )
                 }
               >
-                Try again as a new version
+                {isAutopilotProject ? "Retry & continue Autopilot" : "Try again as a new version"}
               </button>
             )}
             {j.status === "queued" && (
@@ -182,19 +189,22 @@ export function ActivityPage({
                 I checked the original result
               </label>
               <button
-                className="button"
+                className={isAutopilotProject ? "button primary" : "button"}
                 disabled={!reviewed[j.id]}
                 onClick={() =>
                   act(
                     () =>
                       request(`/api/jobs/${j.id}/retry`, {
                         confirm_uncertain: true,
+                        ...(isAutopilotProject ? { continue_autopilot: true } : {}),
                       }),
-                    "A reviewed new attempt was requested.",
+                    isAutopilotProject
+                      ? "Reviewed retry started and Autopilot resumed."
+                      : "A reviewed new attempt was requested.",
                   )
                 }
               >
-                Create a new reviewed attempt
+                {isAutopilotProject ? "Retry & continue Autopilot" : "Create a new reviewed attempt"}
               </button>
             </details>
           )}

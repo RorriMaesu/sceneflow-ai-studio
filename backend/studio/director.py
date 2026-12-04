@@ -23,6 +23,7 @@ class PlannedScene(BaseModel):
     start_state:str=Field(default='',max_length=1000)
     end_state:str=Field(default='',max_length=1000)
     transition:str=Field(default='cut',pattern='^(cut|fade|dissolve)$')
+    narration:str=Field(default='',max_length=600)
 
 
 class StoryPlan(BaseModel):
@@ -30,6 +31,7 @@ class StoryPlan(BaseModel):
     title:str=Field(max_length=160)
     synopsis:str=Field(max_length=4000)
     style_guide:str=Field(max_length=5000)
+    music_prompt:str=Field(default='',max_length=500)
     scenes:list[PlannedScene]=Field(min_length=1,max_length=40)
 
 
@@ -212,6 +214,8 @@ def apply_proposal(identifier):
                 raise Conflict('The storyboard changed while planning. Review a fresh plan.')
             creates=[(s.title,s.model_dump(exclude={'title'})) for s in plan.scenes]
             config.update(style_guide=plan.style_guide,synopsis=plan.synopsis)
+            if plan.music_prompt.strip():
+                config['music_prompt']=plan.music_prompt.strip()
         else:
             job=con.execute('SELECT snapshot FROM jobs WHERE id=?',(proposal['job_id'],)).fetchone()
             operations_allowed=bool(job and json.loads(job['snapshot']).get('allow_operations'))
@@ -308,7 +312,41 @@ def impact(proposal):
     return result+['Active jobs keep frozen inputs. Earlier media stays available. New generation may use the GPU and take several minutes.']
 
 
+async def _generate_plan(client, model, project, snapshot, job):
+    creative = snapshot['context']
+    system = 'You are a practical film director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts and image-to-video motion prompts. Preserve character identity and style. Use one or two readable actions per shot, a locked camera unless requested, no unsupported transformations or camera cuts. Each duration must be between 1 and 5 seconds. Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
+    if project['settings'].get('auto_audio'):
+        system += ' Include a short spoken narration line per scene (fits the scene duration, max 12 words) in narration and a cohesive instrumental soundtrack cue in music_prompt.'
+    music_section = (creative.get('music') or {}).get('section')
+    if music_section:
+        system += ' Cover at least ' + str(music_section['target_seconds']) + ' seconds across the requested shots. Follow the selected song section and visual theme. Extra visuals can be trimmed; never stretch or regenerate the locked song.'
+    messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': encode({'creative_context': creative, 'scene_count': snapshot['scene_count']})}]
+    if snapshot['scene_count'] <= 4:
+        plan = await structured(client, model, messages, StoryPlan)
+    else:
+        outline = await structured(client, model, messages, Outline)
+        if len(outline.scenes) != snapshot['scene_count']:
+            raise ValueError('The model returned the wrong outline count. Request planning again.')
+        detailed = []
+        for start in range(0, len(outline.scenes), 4):
+            batch = outline.scenes[start:start + 4]
+            request = {'creative_context': creative, 'synopsis': outline.synopsis, 'style_guide': outline.style_guide, 'requested_scenes': [s.model_dump() for s in batch]}
+            part = await structured(client, model, [{'role': 'system', 'content': system + ' Detail only the supplied requested_scenes, in the same order.'}, {'role': 'user', 'content': encode(request)}], StoryPlan)
+            if len(part.scenes) != len(batch):
+                raise ValueError('A planning batch returned the wrong count. No partial plan was applied.')
+            detailed.extend(part.scenes)
+            db.execute('UPDATE jobs SET progress=? WHERE id=?', (len(detailed) / snapshot['scene_count'] * .9, job['id']))
+        plan = StoryPlan(title=project['title'], synopsis=outline.synopsis, style_guide=outline.style_guide, scenes=detailed)
+    if len(plan.scenes) != snapshot['scene_count']:
+        raise ValueError('The model returned the wrong number of scenes. No plan was committed.')
+    proposal = add_proposal(project, job['id'], 'plan', plan.model_dump(), snapshot)
+    if snapshot.get('auto_apply') and not project['scenes'] and project['revision'] == snapshot['base_revision']:
+        apply_proposal(proposal)
+    return proposal
+
+
 async def execute_ai(job,snapshot):
+    from contextlib import suppress
     from .production import produce,update_job
     model=snapshot['model'];project=db.project(job['project_id'])
     async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
@@ -318,34 +356,27 @@ async def execute_ai(job,snapshot):
                 update_job(job['id'],'queued',error=reason)
             return
         update_job(job['id'],'running',started=now(),error=None)
+        proposal=None
         try:
             creative=snapshot['context']
             if job['kind']=='plan':
-                system='You are a practical film director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts and image-to-video motion prompts. Preserve character identity and style. Use one or two readable actions per shot, a locked camera unless requested, no unsupported transformations or camera cuts. Each duration must be between 1 and 5 seconds. Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
-                music_section=(creative.get('music') or {}).get('section')
-                if music_section:system+=' Cover at least '+str(music_section['target_seconds'])+' seconds across the requested shots. Follow the selected song section and visual theme. Extra visuals can be trimmed; never stretch or regenerate the locked song.'
-                messages=[{'role':'system','content':system},{'role':'user','content':encode({'creative_context':creative,'scene_count':snapshot['scene_count']})}]
-                if snapshot['scene_count']<=4:
-                    plan=await structured(client,model,messages,StoryPlan)
-                else:
-                    outline=await structured(client,model,messages,Outline)
-                    if len(outline.scenes)!=snapshot['scene_count']:
-                        raise ValueError('The model returned the wrong outline count. Request planning again.')
-                    detailed=[]
-                    for start in range(0,len(outline.scenes),4):
-                        batch=outline.scenes[start:start+4]
-                        request={'creative_context':creative,'synopsis':outline.synopsis,'style_guide':outline.style_guide,'requested_scenes':[s.model_dump() for s in batch]}
-                        part=await structured(client,model,[{'role':'system','content':system+' Detail only the supplied requested_scenes, in the same order.'},{'role':'user','content':encode(request)}],StoryPlan)
-                        if len(part.scenes)!=len(batch):
-                            raise ValueError('A planning batch returned the wrong count. No partial plan was applied.')
-                        detailed.extend(part.scenes)
-                        db.execute('UPDATE jobs SET progress=? WHERE id=?',(len(detailed)/snapshot['scene_count']*.9,job['id']))
-                    plan=StoryPlan(title=project['title'],synopsis=outline.synopsis,style_guide=outline.style_guide,scenes=detailed)
-                if len(plan.scenes)!=snapshot['scene_count']:
-                    raise ValueError('The model returned the wrong number of scenes. No plan was committed.')
-                proposal=add_proposal(project,job['id'],'plan',plan.model_dump(),snapshot)
-                if snapshot.get('auto_apply') and not project['scenes'] and project['revision']==snapshot['base_revision']:
-                    apply_proposal(proposal)
+                try:
+                    proposal = await _generate_plan(client, model, project, snapshot, job)
+                except (ValueError, httpx.HTTPError) as first_err:
+                    if not (snapshot.get('auto_model_fallback') and snapshot.get('auto_continue') and project['mode'] == 'automatic' and not db.project(project['id'])['scenes']):
+                        raise
+                    with suppress(Exception):
+                        await unload(client, model)
+                    try:
+                        from .model_selection import resolve_llm
+                        alt_model, _ = await resolve_llm('auto', exclude={model})
+                    except ValueError:
+                        raise first_err
+                    alt_reason = await prepare_gpu(client, alt_model)
+                    if alt_reason:
+                        raise first_err
+                    model = alt_model
+                    proposal = await _generate_plan(client, alt_model, project, snapshot, job)
             else:
                 system='You are a thoughtful local film director. Answer questions clearly. Propose typed actions only when the user asks for a creative change. Use exact scene IDs from context for scene edits, and never apply a request for one scene to all scenes. Actions are suggestions requiring user review. Describe them as proposed changes; do not claim they have already been applied. You may propose duration, seed, installed workflow IDs, targeted regeneration, targeted visual review, or project pause/resume only when requested. Use available_workflows and exact selected scene IDs. Do not promise a model that is unavailable. Never propose shell commands, code execution, filesystem access, network operations, model downloads, or unsupported generation features. Keep creative changes targeted and preserve character/style rules.'
                 recent=snapshot.get('recent',[])
@@ -358,15 +389,27 @@ async def execute_ai(job,snapshot):
                 if reply.actions:
                     add_proposal(project,job['id'],'director',reply.model_dump(),snapshot)
         finally:
-            await unload(client,model)
+            with suppress(Exception):
+                await unload(client,model)
         update_job(job['id'],'completed',progress=1,finished=now())
-        if job['kind']=='plan' and snapshot.get('auto_continue') and snapshot.get('auto_apply') and db.project(project['id'])['mode']=='automatic' and db.one('SELECT status FROM proposals WHERE id=?',(proposal,))['status']=='applied':
+        if job['kind']=='plan' and snapshot.get('auto_continue') and snapshot.get('auto_apply') and db.project(project['id'])['mode']=='automatic' and proposal and db.one('SELECT status FROM proposals WHERE id=?',(proposal,))['status']=='applied':
             from .adapters import registry
             from .autopilot import clear_run_reason,queue_missing_automatic_qa,set_run_reason
             from .production import Dispatcher,pause,state
             if state(project['id'])['paused']:
                 return
             try:
+                from . import comfy_setup
+                if (not registry.list() or not registry.info) and comfy_setup.is_starting():
+                    for _ in range(25):
+                        try:
+                            if await comfy_setup.probe(comfy_setup.local_address(settings['comfy_url'])):
+                                break
+                        except ValueError:
+                            pass
+                        if not comfy_setup.is_starting():
+                            break
+                        await asyncio.sleep(1)
                 if not registry.list():
                     await registry.discover()
                 elif not registry.info:
@@ -374,10 +417,12 @@ async def execute_ai(job,snapshot):
                         await registry.discover()
                     except httpx.HTTPError:
                         pass
+                from .autopilot import queue_automatic_audio
                 dispatcher=Dispatcher()
                 clear_run_reason(project['id'])
                 await dispatcher.reuse_completed(project['id'])
                 await queue_missing_automatic_qa(project['id'])
+                await queue_automatic_audio(project['id'])
                 produce(project['id'],'all')
                 await dispatcher.maybe_export(project['id'])
                 await dispatcher.maybe_partial(project['id'])

@@ -51,6 +51,7 @@ export function NextStep({
   canPlan,
   addScene,
   openScene,
+  preparing,
 }: {
   project: Project;
   jobs: Job[];
@@ -61,9 +62,11 @@ export function NextStep({
   canPlan: boolean;
   addScene: () => void;
   openScene?: (sceneId: string, targetPage: string, assetId?: string) => void;
+  preparing?: boolean;
 }) {
   const cache = useQueryClient();
   const isAutopilot = project.mode === "automatic";
+  if (isAutopilot) return null;
   const proposals = useQuery<any>({
     queryKey: ["director", project.id],
     queryFn: () => request(`/api/projects/${project.id}/director`),
@@ -96,13 +99,17 @@ export function NextStep({
   );
   const readiness = useQuery<{
     ready: boolean;
+    comfy_can_start?: boolean;
+    comfy_installation?: string | null;
+    storage_can_recommend?: boolean;
+    recommended_folder?: string | null;
     checks: { id: string; label: string; state: "ready" | "blocked" | "warning"; detail: string; action?: string }[];
     blockers: { id: string; label: string; state: string; detail: string; action?: string }[];
     warnings: { id: string; label: string; state: string; detail: string; action?: string }[];
   }>({
     queryKey: ["autopilot-readiness", project.id, project.revision, project.scenes.length],
     queryFn: () => request(`/api/projects/${project.id}/autopilot-readiness`),
-    enabled: isAutopilot && !waiting && next.actionKind === "start_autopilot",
+    enabled: isAutopilot && !waiting && !preparing && next.actionKind === "start_autopilot",
     retry: false,
     refetchOnWindowFocus: false,
   });
@@ -121,11 +128,30 @@ export function NextStep({
     );
   const startAutopilot = () =>
     act(async () => {
-      const res = await request(`/api/projects/${project.id}/autopilot/start`, {});
+      const res = await request(`/api/projects/${project.id}/autopilot/start`, {
+        auto_prepare: true,
+      });
       await cache.invalidateQueries({ queryKey: ["performance", project.id] });
       await cache.invalidateQueries({ queryKey: ["autopilot-readiness", project.id] });
+      await cache.invalidateQueries({ queryKey: ["models"] });
       return res;
     }, "Autopilot started. Follow progress in Activity.");
+  const startComfy = () =>
+    act(async () => {
+      const res = await request("/api/setup/comfy/start", {});
+      if (res.state === "connected") {
+        await request("/api/workflows/discover", {}).catch(() => {});
+      }
+      await readiness.refetch();
+      await cache.invalidateQueries({ queryKey: ["models"] });
+      return res;
+    }, "ComfyUI launch requested. Workflows will refresh when connected.");
+  const useRecommendedFolder = () =>
+    act(async () => {
+      await request("/api/setup/folders/recommended", {});
+      await request("/api/setup/finish", { use_recommended: true });
+      await readiness.refetch();
+    }, "Recommended Studio folder configured.");
   const runAll = () =>
     isAutopilot
       ? startAutopilot()
@@ -136,10 +162,18 @@ export function NextStep({
             }),
           "Production requested. Follow progress in Activity.",
         );
+  const autoStartable =
+    isAutopilot &&
+    next.actionKind === "start_autopilot" &&
+    readiness.data?.ready === false &&
+    !!readiness.data?.comfy_can_start &&
+    readiness.data.blockers.every((b) => b.id === "engine" || b.id === "models");
+  const readinessLoading = isAutopilot && next.actionKind === "start_autopilot" && (!!preparing || readiness.isLoading);
   const readinessBlocked =
     isAutopilot &&
     next.actionKind === "start_autopilot" &&
-    readiness.data?.ready === false;
+    !autoStartable &&
+    (readinessLoading || readiness.data?.ready === false);
   const actionTargetPage: Record<string, string> = {
     setup: "Setup",
     models: "Model Library",
@@ -147,6 +181,7 @@ export function NextStep({
     director: "AI Director",
     storyboard: "Storyboard",
   };
+  const compactReadiness = page !== "Storyboard" && page !== "AI Director";
   return (
     <section className="next-step">
       <div>
@@ -158,7 +193,11 @@ export function NextStep({
         <p>
           {showCreate
             ? "Create the missing media for these scenes."
-            : next.detail}
+            : preparing
+              ? "Checking local models, storage, and starting background tools automatically."
+              : autoStartable
+                ? "ComfyUI is installed on this PC. Start Autopilot to launch ComfyUI and run through MP4 export automatically."
+                : next.detail}
         </p>
       </div>
       {showCreate ? (
@@ -172,10 +211,10 @@ export function NextStep({
       ) : isAutopilot && next.actionKind === "start_autopilot" ? (
         <button
           className="button primary"
-          disabled={busy || readinessBlocked}
+          disabled={busy || readinessBlocked || !!preparing}
           onClick={startAutopilot}
         >
-          {next.label}
+          {preparing ? "Preparing Autopilot…" : readinessLoading ? "Checking readiness…" : next.label}
         </button>
       ) : (
         (next.page !== page || page === "Storyboard" || !!next.sceneId) && (
@@ -203,43 +242,71 @@ export function NextStep({
       >
         More actions
       </button>
-      {isAutopilot && next.actionKind === "start_autopilot" && (readiness.data?.blockers?.length || readiness.data?.warnings?.length || readiness.isError) ? (
-        <div className="autopilot-readiness" role={readinessBlocked || readiness.isError ? "alert" : "status"}>
-          {readiness.isError && (
-            <p><CircleAlert size={15} aria-hidden="true" /> Could not verify Autopilot readiness: {(readiness.error as Error).message}</p>
-          )}
-          {readiness.data?.blockers.map((item) => (
-            <div key={item.id} className="autopilot-check blocked">
-              <CircleAlert size={15} aria-hidden="true" />
-              <div>
-                <strong>{item.label}</strong>
-                <p>{item.detail}</p>
+      {isAutopilot && !preparing && next.actionKind === "start_autopilot" && (readiness.data?.blockers?.length || readiness.data?.warnings?.length || (!compactReadiness && readiness.data?.storage_can_recommend) || readiness.isError) ? (
+        compactReadiness ? (
+          (readiness.data?.blockers?.length || readiness.isError) ? (
+            <div className="autopilot-readiness" role={readinessBlocked || readiness.isError ? "alert" : "status"}>
+              <div className="autopilot-check blocked">
+                <CircleAlert size={15} aria-hidden="true" />
+                <div>
+                  <strong>{autoStartable ? "ComfyUI will start when you launch Autopilot" : "Autopilot setup needed"}</strong>
+                  <p>{readiness.data?.blockers[0]?.detail || (readiness.error as Error | undefined)?.message}</p>
+                </div>
+                <button type="button" className="button" onClick={() => go("Storyboard")}>
+                  Open Story setup
+                </button>
               </div>
-              {item.action && actionTargetPage[item.action] && actionTargetPage[item.action] !== page && (
-                <button type="button" className="button" onClick={() => go(actionTargetPage[item.action!])}>
-                  Open {PAGE_NAMES_SHORT[actionTargetPage[item.action]] || actionTargetPage[item.action]}
+            </div>
+          ) : null
+        ) : (
+          <div className="autopilot-readiness" role={readinessBlocked || readiness.isError ? "alert" : "status"}>
+            {readiness.isError && (
+              <p><CircleAlert size={15} aria-hidden="true" /> Could not verify Autopilot readiness: {(readiness.error as Error).message}</p>
+            )}
+            {readiness.data?.blockers.map((item) => (
+              <div key={item.id} className="autopilot-check blocked">
+                <CircleAlert size={15} aria-hidden="true" />
+                <div>
+                  <strong>{item.label}</strong>
+                  <p>{item.detail}</p>
+                </div>
+                {item.action === "start_comfy" ? (
+                  <button type="button" className="button primary" disabled={busy} onClick={startComfy}>
+                    Start ComfyUI
+                  </button>
+                ) : item.action && actionTargetPage[item.action] && actionTargetPage[item.action] !== page ? (
+                  <button type="button" className="button" onClick={() => go(actionTargetPage[item.action!])}>
+                    Open {PAGE_NAMES_SHORT[actionTargetPage[item.action]] || actionTargetPage[item.action]}
+                  </button>
+                ) : null}
+              </div>
+            ))}
+            {readiness.data?.warnings.map((item) => (
+              <div key={item.id} className="autopilot-check warning">
+                <CircleAlert size={15} aria-hidden="true" />
+                <div>
+                  <strong>{item.label}</strong>
+                  <p>{item.detail}</p>
+                </div>
+              </div>
+            ))}
+            <div className="button-row">
+              {readiness.data?.storage_can_recommend && (
+                <button type="button" className="button" disabled={busy} onClick={useRecommendedFolder}>
+                  Use recommended library folder
                 </button>
               )}
+              <button
+                type="button"
+                className="button"
+                disabled={readiness.isFetching}
+                onClick={() => void readiness.refetch()}
+              >
+                <RefreshCw size={14} /> {readiness.isFetching ? "Checking…" : "Check readiness again"}
+              </button>
             </div>
-          ))}
-          {readiness.data?.warnings.map((item) => (
-            <div key={item.id} className="autopilot-check warning">
-              <CircleAlert size={15} aria-hidden="true" />
-              <div>
-                <strong>{item.label}</strong>
-                <p>{item.detail}</p>
-              </div>
-            </div>
-          ))}
-          <button
-            type="button"
-            className="button"
-            disabled={readiness.isFetching}
-            onClick={() => void readiness.refetch()}
-          >
-            <RefreshCw size={14} /> {readiness.isFetching ? "Checking…" : "Check readiness again"}
-          </button>
-        </div>
+          </div>
+        )
       ) : null}
       {more && (
         <div className="expert-actions">
@@ -251,7 +318,7 @@ export function NextStep({
           </p>
           <button
             className="button"
-            disabled={busy || (!isAutopilot && !project.scenes.length)}
+            disabled={busy || (isAutopilot ? readinessBlocked : !project.scenes.length)}
             onClick={runAll}
           >
             {isAutopilot ? "Start / continue Autopilot" : "Continue all unfinished scenes"}

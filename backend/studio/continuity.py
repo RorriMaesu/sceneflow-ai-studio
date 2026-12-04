@@ -24,9 +24,8 @@ def visual_inputs(scene,project,kind):
     prompt=body.get('image_prompt' if kind=='image' else 'video_prompt','')
     rules=config.get('visual_rules','').strip()
     if rules:prompt+='\nLocked appearance and style rules: '+rules
-    workflow=body.get(kind+'_workflow') or config.get(kind+'_workflow')
-    if references and workflow=='qwen-image-21':workflow='qwen-image-21-reference'
-    if kind=='video' and body.get('ending_asset_id') and workflow=='wan22-i2v':workflow='wan22-first-last'
+    from .model_selection import resolve_workflow_id
+    workflow=resolve_workflow_id(kind, body.get(kind+'_workflow') or config.get(kind+'_workflow'), scene, project)
     return prompt,workflow,references
 
 

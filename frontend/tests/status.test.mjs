@@ -1,5 +1,5 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
-import {productionState} from '../src/production-state.ts';
+import {autopilotStageSummary, productionState} from '../src/production-state.ts';
 const project={id:'p',title:'My video',scenes:[{id:'s',title:'Opening'}]};
 test('unknown work status never claims that production is ready',()=>assert.equal(productionState(project,[]).paused,null));
 test('an explicit task can run in a paused project without implying a resume',()=>{
@@ -40,4 +40,23 @@ test('autopilot status reports run reasons, wait reasons, unresolved failures ac
   const blocked=productionState(auto,[],{paused:1,auto_run:1},{reason:'AI quality check requested your review on First.'});
   assert.equal(blocked.label,'Production paused');
   assert.match(blocked.detail,/AI quality check/);
+
+  const setupBlocked=productionState({...auto,scenes:[],timeline:{clips:[]}},[],{paused:1,auto_run:0},null,{ready:false,comfy_can_start:false,blockers:[{id:'models',detail:'Connect ComfyUI.'}]});
+  assert.equal(setupBlocked.label,'Setup needed before Autopilot can run');
+  const autoStartComfy=productionState({...auto,scenes:[],timeline:{clips:[]}},[],{paused:1,auto_run:0},null,{ready:false,comfy_can_start:true,blockers:[{id:'engine',detail:'Offline'},{id:'models',detail:'Offline'}]});
+  assert.equal(autoStartComfy.label,'ComfyUI ready to start for Autopilot');
+
+  // Crash detection & stage progress summaries remain informative and non-blocking for manual control.
+  const crashed=productionState(auto,[{id:'r1',project_id:'p',scene_id:'s1',kind:'image',status:'reconciling',error:'ComfyUI closed unexpectedly. Restart ComfyUI to check saved progress before retrying.'}],{paused:0,auto_run:1});
+  assert.equal(crashed.label,'ComfyUI closed unexpectedly');
+  assert.equal(crashed.comfyCrashed,true);
+  assert.equal(productionState({...auto,scenes:[]},[],{paused:1,auto_run:0},null,null,true).label,'Preparing Autopilot…');
+  assert.match(autopilotStageSummary({...auto,scenes:[]},[]).label,/Stage 1 of 5/);
+  assert.match(autopilotStageSummary(auto,[]).label,/Stage 2 of 5 · Photos \(0\/2\)/);
+  assert.match(autopilotStageSummary(auto,resolvedJobs).label,/MP4 saved/);
+
+  const clipReadyAuto={...auto,scenes:[{id:'s1',title:'First',revision_id:'r1',selected_video_id:'v1',body:{}}],timeline:{revision:2,clips:[{id:'c'}]}};
+  const draftBlocked=productionState(clipReadyAuto,[],{paused:0,auto_run:1},null,null,false,'timeline');
+  assert.equal(draftBlocked.label,'Saved edit changes waiting');
+  assert.equal(draftBlocked.blockingDraft,'timeline');
 });

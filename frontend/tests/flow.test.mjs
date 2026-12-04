@@ -1,5 +1,5 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
-import {nextStep,neededScenes} from '../src/flow.ts';
+import {nextStep,neededScenes,titleFromBrief} from '../src/flow.ts';
 import {takeReplacement} from '../src/timeline-take.ts';
 const scene=(id)=>({id,body:{},revision_id:'r',assets:[],selected_image_id:null,selected_video_id:null});
 const project={id:'p',scenes:[scene('one'),scene('two')],timeline:{clips:[]}};
@@ -83,4 +83,9 @@ test('autopilot nextStep starts directly, surfaces QA or failures, and recognize
   );
   assert.equal(exported.page,'Exports');
   assert.equal(exported.label,'Download finished video');
+
+  const staleScene={...doneScene,video_current:false};
+  const staleNext=nextStep({...autoProject,scenes:[staleScene]},[],true);
+  assert.equal(staleNext.label,'Update changed scenes & re-export MP4');
+  assert.equal(titleFromBrief('A quiet lighthouse at dawn. The fog lifts.'),'A quiet lighthouse at dawn');
 });

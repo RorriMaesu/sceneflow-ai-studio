@@ -13,7 +13,7 @@ router=APIRouter(prefix='/api')
 
 class RequestAI(BaseModel):
     model_config=ConfigDict(extra='forbid')
-    model:str=Field(min_length=1,max_length=200)
+    model:str='auto'
     message:str=Field(default='',max_length=6000)
     scene_count:int=Field(default=4,ge=1,le=40)
     scene_id:str|None=None
@@ -30,7 +30,7 @@ async def language_models(session=Depends(require_session)):
         raise HTTPException(503,'Ollama is unavailable. Start the local service and refresh the model list.')
 
 
-def queue_ai(identifier,body,kind):
+def queue_ai(identifier,body,kind,*,auto_model_fallback=False):
     migrate();project=db.project(identifier)
     if body.scene_id and body.scene_id not in [s['id'] for s in project['scenes']]:
         raise ValueError('The selected scene belongs to another project.')
@@ -38,7 +38,7 @@ def queue_ai(identifier,body,kind):
         raise ValueError('Write a message for your Director.')
     if body.auto_apply and (project['scenes'] or project['mode']!='automatic'):
         raise ValueError('Automatic plan application is limited to an empty project in Automatic mode.')
-    snapshot={'project_id':identifier,'context':context(project,body.scene_id),'base_revision':project['revision'],'scene_revisions':{s['id']:s['revision'] for s in project['scenes']},**body.model_dump()}
+    snapshot={'project_id':identifier,'context':context(project,body.scene_id),'base_revision':project['revision'],'scene_revisions':{s['id']:s['revision'] for s in project['scenes']},**body.model_dump(),'auto_model_fallback':bool(auto_model_fallback)}
     if kind=='director':
         snapshot['recent']=list(reversed(db.all('SELECT role,content FROM chat WHERE project_id=? ORDER BY created DESC LIMIT 4',(identifier,))))
         db.execute('INSERT INTO chat VALUES(?,?,?,?,?)',(uid(),identifier,'user',body.message,now()))
@@ -54,11 +54,22 @@ def queue_ai(identifier,body,kind):
 
 @router.post('/projects/{identifier}/plan')
 async def plan(identifier:str,body:RequestAI,session=Depends(require_session)):
-    return queue_ai(identifier,body,'plan')
+    requested=(body.model or '').strip()
+    auto_fallback=requested in ('','auto')
+    if auto_fallback:
+        from .model_selection import resolve_llm
+        chosen,_=await resolve_llm(requested or 'auto')
+        body=body.model_copy(update={'model':chosen})
+    return queue_ai(identifier,body,'plan',auto_model_fallback=auto_fallback)
 
 
 @router.post('/projects/{identifier}/director')
 async def director(identifier:str,body:RequestAI,session=Depends(require_session)):
+    requested=(body.model or '').strip()
+    if requested in ('','auto'):
+        from .model_selection import resolve_llm
+        chosen,_=await resolve_llm(requested or 'auto')
+        body=body.model_copy(update={'model':chosen})
     return queue_ai(identifier,body,'director')
 
 

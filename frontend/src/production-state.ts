@@ -83,18 +83,80 @@ export function hasCurrentExport(project: Project, jobs: Job[]) {
   );
 }
 
+export interface ReadinessSummary {
+  ready?: boolean;
+  comfy_can_start?: boolean;
+  comfy_crashed?: boolean;
+  comfy_installation?: string | null;
+  models_download_bytes?: number | null;
+  storage_can_recommend?: boolean;
+  recommended_folder?: string | null;
+  checks?: { id: string; label?: string; state?: string; detail: string; action?: string }[];
+  blockers?: { id: string; label?: string; detail: string; action?: string }[];
+  warnings?: { id: string; label?: string; detail: string; action?: string }[];
+}
+
+export function autopilotStageSummary(project: Project, jobs: Job[]) {
+  const scoped = jobs.filter((j) => j.project_id === project.id);
+  const included = project.scenes.filter((s) => !s.body?.disabled);
+  const total = included.length;
+  if (hasCurrentExport(project, scoped)) {
+    return { step: 5, total: 5, label: "Done · MP4 saved" };
+  }
+  const activeExport = scoped.some((j) => j.kind === "export" && ["queued", "running", "submitted", "reconciling"].includes(j.status));
+  if (activeExport) return { step: 5, total: 5, label: "Stage 5 of 5 · Saving MP4" };
+  if (!total) return { step: 1, total: 5, label: "Stage 1 of 5 · Story" };
+  const stillsReady = included.filter((s) => !!s.selected_image_id && s.image_current !== false).length;
+  const videosReady = included.filter((s) => !!s.selected_video_id && s.video_current !== false).length;
+  if (stillsReady < total) {
+    return { step: 2, total: 5, label: `Stage 2 of 5 · Photos (${stillsReady}/${total})` };
+  }
+  if (videosReady < total) {
+    return { step: 3, total: 5, label: `Stage 3 of 5 · Motion (${videosReady}/${total})` };
+  }
+  return { step: 4, total: 5, label: "Stage 4 of 5 · Edit & export" };
+}
+
+export interface ProductionStatusResult {
+  label: string;
+  detail: string;
+  paused: boolean | null;
+  active: Job | undefined;
+  autoRun: boolean;
+  hasQueued: boolean;
+  failedJob?: Job;
+  qaIssue?: ReturnType<typeof qaReviewIssue>;
+  comfyCrashed?: boolean;
+  preparing?: boolean;
+  blockingDraft?: "timeline" | "captions" | "" | null;
+}
+
 export function productionState(
   project: Project,
   jobs: Job[],
   control?: ProductionControl,
   run?: ProductionRun | null,
-) {
+  readiness?: ReadinessSummary | null,
+  preparing?: boolean,
+  blockingDraft?: "timeline" | "captions" | "" | null,
+): ProductionStatusResult {
   const scoped = jobs.filter((j) => j.project_id === project.id);
   const active = scoped.find((j) =>
     ["running", "submitted", "reconciling"].includes(j.status),
   );
   const hasQueued = scoped.some((j) => j.status === "queued");
   const autoRun = !!control?.auto_run;
+  if (preparing && !active) {
+    return {
+      label: "Preparing Autopilot…",
+      detail: "Checking local models, folders, and starting background tools.",
+      paused: control ? !!control.paused : false,
+      active: undefined,
+      autoRun: true,
+      hasQueued,
+      preparing: true,
+    };
+  }
   if (!control)
     return {
       label: "Checking work status…",
@@ -109,6 +171,10 @@ export function productionState(
     const title =
       project.scenes.find((s) => s.id === active.scene_id)?.title ||
       project.title;
+    const comfyCrashed =
+      project.mode === "automatic" &&
+      (!!readiness?.comfy_crashed ||
+        (active.error || "").toLowerCase().includes("closed unexpectedly"));
     const task =
       (
         {
@@ -125,27 +191,37 @@ export function productionState(
         ? ` (${Math.round(active.progress * 100)}%)`
         : "";
     return {
-      label:
-        paused && project.mode !== "manual"
+      label: comfyCrashed
+        ? "ComfyUI closed unexpectedly"
+        : paused && project.mode !== "manual"
           ? "Paused for new automatic work"
           : task,
-      detail: `${paused && project.mode !== "manual" ? task + " · " : ""}${title}${pct}. ${paused && project.mode !== "manual" ? "The current task can finish." : active.error || ""}`,
+      detail: `${paused && project.mode !== "manual" && !comfyCrashed ? task + " · " : ""}${title}${pct}. ${paused && project.mode !== "manual" && !comfyCrashed ? "The current task can finish." : active.error || ""}`,
       paused,
       active,
       autoRun,
       hasQueued,
+      comfyCrashed,
     };
   }
-  if (scoped.some((j) => j.status === "needs_attention"))
+  const attention = scoped.find((j) => j.status === "needs_attention");
+  if (attention) {
+    const comfyCrashed =
+      project.mode === "automatic" &&
+      (!!readiness?.comfy_crashed ||
+        (attention.error || "").toLowerCase().includes("closed unexpectedly"));
     return {
-      label: "Needs your attention",
+      label: comfyCrashed ? "ComfyUI closed unexpectedly" : "Needs your attention",
       detail:
+        attention.error ||
         "A task needs recovery review before another copy is started. Open Activity.",
       paused,
       active,
       autoRun,
       hasQueued,
+      comfyCrashed,
     };
+  }
   const failed = unresolvedFailure(project, scoped);
   if (failed)
     return {
@@ -160,7 +236,36 @@ export function productionState(
       hasQueued,
       failedJob: failed,
     };
-  if (!scoped.length && !project.scenes.length && !project.timeline?.clips?.length)
+  const autoBlockedBySetup =
+    project.mode === "automatic" && readiness && readiness.ready === false;
+  const autoStartable =
+    !!autoBlockedBySetup &&
+    !!readiness?.comfy_can_start &&
+    !!readiness?.blockers?.length &&
+    readiness.blockers.every((b) => b.id === "engine" || b.id === "models");
+  const autopilotSetupState = () =>
+    autoStartable
+      ? {
+          label: "ComfyUI ready to start for Autopilot",
+          detail:
+            "ComfyUI is installed on this PC. Click Start Autopilot below to launch ComfyUI and run through MP4 export.",
+          paused,
+          active,
+          autoRun,
+          hasQueued,
+        }
+      : {
+          label: "Setup needed before Autopilot can run",
+          detail:
+            readiness?.blockers?.[0]?.detail ||
+            "Finish the setup checks below before starting Autopilot.",
+          paused,
+          active,
+          autoRun,
+          hasQueued,
+        };
+  if (!scoped.length && !project.scenes.length && !project.timeline?.clips?.length) {
+    if (autoBlockedBySetup) return autopilotSetupState();
     return project.mode === "automatic"
       ? {
           label: "Autopilot ready",
@@ -178,6 +283,7 @@ export function productionState(
           autoRun,
           hasQueued,
         };
+  }
   if (project.mode === "manual")
     return {
       label: hasQueued ? "Your requested work is waiting" : "Manual control",
@@ -202,7 +308,8 @@ export function productionState(
       qaIssue,
     };
   if (paused) {
-    if (project.mode === "automatic" && !autoRun && !hasQueued && !awaiting)
+    if (project.mode === "automatic" && !autoRun && !hasQueued && !awaiting) {
+      if (autoBlockedBySetup) return autopilotSetupState();
       return {
         label: "Autopilot ready",
         detail: "Click Start Autopilot below to finish all remaining stages automatically.",
@@ -211,6 +318,7 @@ export function productionState(
         autoRun,
         hasQueued,
       };
+    }
     return {
       label: "Production paused",
       detail:
@@ -257,6 +365,21 @@ export function productionState(
       autoRun,
       hasQueued,
     };
+  if (
+    project.mode === "automatic" &&
+    blockingDraft &&
+    project.scenes.some((s) => !s.body?.disabled && !!s.selected_video_id)
+  ) {
+    return {
+      label: "Saved edit changes waiting",
+      detail: `Unsaved ${blockingDraft} changes in Edit are holding up MP4 export. Save or discard them to finish.`,
+      paused,
+      active,
+      autoRun,
+      hasQueued,
+      blockingDraft,
+    };
+  }
   return {
     label: "Ready for your next step",
     detail: "Nothing is running in this video.",

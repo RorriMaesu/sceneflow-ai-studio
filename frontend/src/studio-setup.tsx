@@ -101,6 +101,7 @@ export function StudioSetup({ act, done, onFirstShot, returnToShot }: { act: any
     <details className="panel settings-panel">
       <summary>Add voices, music and other tools</summary>
       <p>You can finish setup using your existing tools. Speech, music and other additions are optional.</p>
+      {!hasFolders && <p role="status">Choose your studio folders above before downloading or setting up add-on tools.</p>}
       <div className="setup-tools">
         {data.packs.map((p: any) => <article className="setup-tool" key={p.id}>
           <div><h4>{p.name}</h4><span className="badge">{states[p.state] || p.state}</span></div>
@@ -119,7 +120,6 @@ export function StudioSetup({ act, done, onFirstShot, returnToShot }: { act: any
           </div>
         </article>)}
       </div>
-      {!hasFolders && <p>Choose your folders above before reviewing a download.</p>}
     </details>
     {toolQuote&&<section className="panel settings-panel" id="download-review" tabIndex={-1} aria-label="Review complete tool setup"><h3>Install this tool and check it works</h3><p>Up to <strong>{size(toolQuote.download_bytes_upper)}</strong> to download, including model and private program files. Verified cached files can reduce this.</p>{toolQuote.models.map((m:any)=><p key={m.pack_id}>Save model files to: {m.destination}<br/>License: {m.license} · <a href={m.source} target="_blank" rel="noreferrer">Official terms</a></p>)}{toolQuote.program&&<p>Private program folder: {toolQuote.program.destination}</p>}{Object.entries(toolQuote.working_bytes_by_volume).map(([volume,bytes])=><p key={volume}>{volume}: allow {size(Number(bytes))} of working space, plus the storage reserve.</p>)}<p>{toolQuote.note}</p><div className="button-row"><button className="button primary" disabled={busy} onClick={()=>run(async()=>{await request('/api/setup/tools',{quote_id:toolQuote.id,confirm:true});setToolQuote(undefined);},'Setup started. SceneFlow will download, verify, install and create the sample in order.')}>{toolQuote.automatic_sample?'Install and test':'Install caption tools'}</button><button className="button" disabled={busy} onClick={()=>setToolQuote(undefined)}>Not now</button></div></section>}
     {data.tool_setups?.filter((t:any)=>t.status!=='ready').map((t:any)=><section className="panel settings-panel" key={t.id}><h3>{data.packs.find((p:any)=>p.id===t.pack_id)?.name||'Tool'} setup</h3><p role="status">{t.step}</p>{t.error&&<p role="alert">{t.error}</p>}{['paused','failed'].includes(t.status)&&<button className="button" disabled={busy} onClick={()=>run(()=>request(`/api/setup/tools/${t.id}/continue`,{}),'Setup continued from saved files.')}>Continue setup</button>}{['queued','downloading','programs','testing'].includes(t.status)&&<button className="button" disabled={busy} onClick={()=>run(()=>request(`/api/setup/tools/${t.id}/pause`,{}),'Setup will pause after its current step.')}>Pause setup</button>}</section>)}

@@ -11,14 +11,14 @@ def project_settings(values):
             raise ValueError(f'{key} must be between {low} and {high}.')
     for key in ['width','height','fps','frames','image_steps','candidates','video_attempts','max_retries']:
         if key in values and int(values[key])!=values[key]:raise ValueError(f'{key} must be a whole number.')
-    for key in ['qa_enabled','qa_auto','qa_regenerate','auto_export','auto_approve_images','auto_approve_videos']:
+    for key in ['qa_enabled','qa_auto','qa_regenerate','auto_export','auto_approve_images','auto_approve_videos','chain_style_reference','auto_audio']:
         if key in values and not isinstance(values[key],bool):raise ValueError(f'{key} must be on or off.')
     enums={'qa_rubric':['lenient','balanced','strict'],'qa_image_mode':['every','selected','suspicious','off'],'qa_video_mode':['every','suspicious','off'],'audio_mode':['silent','preserve','mixed'],'failure_policy':['continue','stop','partial']}
     for key,options in enums.items():
         if key in values and values[key] not in options:raise ValueError('Unsupported '+key)
     if 'gates' in values and (not isinstance(values['gates'],dict) or set(values['gates'])-{'storyboard','prompts','image','video','timeline'} or any(not isinstance(v,bool) for v in values['gates'].values())):
         raise ValueError('Review gates must use the supported stage names and on/off values.')
-    for key in ['style_guide','synopsis','characters','visual_rules']:
+    for key in ['style_guide','synopsis','characters','visual_rules','music_prompt']:
         if key in values and len(str(values[key]))>12000:raise ValueError('Creative context exceeds the supported length.')
     return values
 
@@ -26,7 +26,7 @@ def project_settings(values):
 def scene_body(body):
     if body is None:return
     if 'ending_asset_id' in body and body['ending_asset_id'] is not None and (not isinstance(body['ending_asset_id'],str) or len(body['ending_asset_id'])>100):raise ValueError('Choose an ending image from this project.')
-    limits={'image_prompt':6000,'video_prompt':6000,'negative_prompt':2000,'summary':4000,'notes':12000,'start_state':2000,'end_state':2000}
+    limits={'image_prompt':6000,'video_prompt':6000,'negative_prompt':2000,'summary':4000,'notes':12000,'start_state':2000,'end_state':2000,'narration':600}
     for key,limit in limits.items():
         if key in body and (not isinstance(body[key],str) or len(body[key])>limit):raise ValueError(f'{key} exceeds its supported text length.')
     if 'duration' in body and (not isinstance(body['duration'],(int,float)) or not math.isfinite(body['duration']) or not 1<=body['duration']<=5):raise ValueError('Use scene durations from one to five seconds for the verified Wan preset.')

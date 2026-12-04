@@ -164,6 +164,9 @@ class ResourceBroker:
                             response.raise_for_status()
             except (httpx.HTTPError, ValueError):
                 if job['kind'] in {'image', 'video'}:
+                    from . import comfy_setup
+                    if comfy_setup.is_starting():
+                        return 'ComfyUI is starting on this PC; this task will run automatically as soon as it is ready.'
                     return 'The local photo/video service is unavailable. Start it and this task can continue.'
             try:
                 response = await client.get(settings['ollama_url'] + '/api/ps')

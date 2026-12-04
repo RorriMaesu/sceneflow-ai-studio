@@ -154,10 +154,15 @@ async def edit_episode(identifier:str,episode_id:str,body:EpisodeEdit,session=De
 @router.post('/productions/{identifier}/outline')
 async def outline(identifier:str,body:OutlineRequest,session=Depends(require_session)):
     from .director import model_details
+    from .model_selection import resolve_llm
     from .production import queue_snapshot
     production=get(identifier)
-    await model_details(body.model)
-    job=queue_snapshot('outline',{'project_id':production['root_project_id'],'production_id':identifier,'base_revision':production['revision'],'title':production['title'],'brief':production['brief'],'canon':production['canon'],**body.model_dump(),'manual_override':True,'manual_requested_at':now()})
+    chosen=body.model
+    if chosen in ('','auto'):
+        chosen,_=await resolve_llm('auto')
+    else:
+        await model_details(chosen)
+    job=queue_snapshot('outline',{'project_id':production['root_project_id'],'production_id':identifier,'base_revision':production['revision'],'title':production['title'],'brief':production['brief'],'canon':production['canon'],**body.model_dump(),'model':chosen,'manual_override':True,'manual_requested_at':now()})
     return {'job_id':job['id']}
 @router.post('/productions/{identifier}/outlines/{proposal_id}/apply')
 async def apply(identifier:str,proposal_id:str,session=Depends(require_session)):

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, CheckCircle2, ChevronDown, CircleAlert, Settings2, Sparkles, SlidersHorizontal, WandSparkles, X } from "lucide-react";
+import { ArrowRight, CheckCircle2, ChevronDown, CircleAlert, LoaderCircle, Settings2, Sparkles, SlidersHorizontal, WandSparkles, X } from "lucide-react";
 import { request } from "./api";
+import { titleFromBrief } from "./flow";
 import { useRecoverableDraft } from "./recoverable-draft";
 import type { Mode } from "./types";
 import "./project-entry.css";
@@ -16,6 +17,8 @@ export interface NewVideoOptions {
   mode: Mode;
   model: string;
   plan: boolean;
+  chain_style_reference?: boolean;
+  auto_audio?: boolean;
   reference?: File;
 }
 
@@ -42,20 +45,45 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
   problem: string;
 }) {
   const localModels = models.filter(m => !m.remote_host && !m.remote_model && !m.name.endsWith("-cloud") && !m.name.includes(":cloud"));
+  const defaultsQuery = useQuery<any>({
+    queryKey: ["model-defaults"],
+    queryFn: () => request("/api/model-defaults"),
+    staleTime: 15000,
+    refetchOnWindowFocus: false,
+  });
+  const defaultsData = defaultsQuery.data;
+  const recommendedLlm = defaultsData?.recommended?.llm || localModels[0]?.name || "";
+  const completionModels: Model[] = defaultsData?.choices?.llm?.length ? defaultsData.choices.llm : localModels;
+  const audioQualified = !!(defaultsData?.audio_packs?.["voices-small"]?.qualified || defaultsData?.audio_packs?.music?.qualified);
+  const defaultConfiguredLlm = defaultsData?.settings?.default_llm || "auto";
+  const defaultConfiguredMode: Mode = defaultsData?.settings?.default_mode || "hybrid";
   const empty: NewVideoOptions = {
     purpose: "short", title: "", brief: "", length: 15, shape: "landscape",
-    mode: "hybrid", model: localModels[0]?.name || "", plan: true,
+    mode: defaultConfiguredMode, model: defaultConfiguredLlm, plan: true,
   };
   const draft = useRecoverableDraft("new-video", empty, 0, v =>
     typeof v?.title === "string" && typeof v?.brief === "string" && Object.hasOwn(modes, v.mode));
   const form = draft.value;
+  useEffect(() => {
+    if (!defaultsData?.settings?.default_mode || draft.dirty || form.request_id) return;
+    if (form.mode !== defaultConfiguredMode) {
+      draft.adopt({ ...empty, mode: defaultConfiguredMode }, 0);
+    }
+  }, [defaultConfiguredMode]);
   const short = !form.purpose || form.purpose === "short";
-  const model = localModels.find(m => m.name === form.model)?.name || localModels[0]?.name || "";
-  const planning = short && form.plan && !!model;
+  const hasAnyModel = completionModels.length > 0;
+  const model =
+    !form.model || form.model === "auto"
+      ? "auto"
+      : completionModels.find(m => m.name === form.model)?.name || "auto";
+  const resolvedModelName = model === "auto" ? recommendedLlm : model;
+  const planning = short && form.plan && hasAnyModel;
   const isAutopilot = short && form.mode === "automatic";
   const dims = shapeDimensions[form.shape] || shapeDimensions.landscape;
   const readiness = useQuery<{
     ready: boolean;
+    comfy_can_start?: boolean;
+    storage_can_recommend?: boolean;
     blockers: { id: string; label: string; detail: string }[];
     warnings: { id: string; label: string; detail: string }[];
   }>({
@@ -111,7 +139,8 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (locked || submittingRef.current) return;
-    if (!form.title.trim()) return setError("Give your production a name.");
+    const resolvedTitle = form.title.trim() || (form.brief.trim() ? titleFromBrief(form.brief) : "");
+    if (!resolvedTitle) return setError("Give your production a name or describe what happens.");
     if (planning && !form.brief.trim()) return setError("Describe one thing that happens so the Director can plan your scenes.");
     if (form.brief.length > briefLimit) return setError("Shorten the description to " + briefLimit.toLocaleString() + " characters for this format.");
     setError("");
@@ -123,7 +152,7 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
     setSubmitting(true);
     try {
       const result = await create({
-        ...form, request_id: requestId, title: form.title.trim(), brief: form.brief.trim(),
+        ...form, request_id: requestId, title: resolvedTitle, brief: form.brief.trim(),
         model, plan: planning, reference: short ? reference : undefined,
       });
       if (!result) {
@@ -145,8 +174,8 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
         <form onSubmit={submit}>
           <fieldset className="entry-controls" disabled={locked}>
           <div className="entry-identity">
-            <label>Name
-              <input data-dialog-start required maxLength={160} value={form.title} onChange={e => change("title", e.target.value)} placeholder="Untitled production" />
+            <label>Name <small>(optional)</small>
+              <input data-dialog-start maxLength={160} value={form.title} onChange={e => change("title", e.target.value)} placeholder="Auto-named from description" />
             </label>
             <label>Production type
               <select value={form.purpose || "short"} onChange={e => change("purpose", e.target.value as NewVideoOptions["purpose"])}>
@@ -180,7 +209,7 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
               <small id="entry-mode-hint">{modeHints[form.mode]}</small>
             </div>
             <details className="entry-options">
-              <summary><Settings2 size={17} aria-hidden="true" /><span>Format and options<small>{formats[form.shape]} · {form.length} seconds{model ? ` · ${model}` : ""}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
+              <summary><Settings2 size={17} aria-hidden="true" /><span>Format and options<small>{formats[form.shape]} · {form.length} seconds{resolvedModelName ? ` · ${model === "auto" ? `Auto (${resolvedModelName})` : model}` : ""}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
               <div className="entry-fields">
                 <label>Planning length
                   <select value={form.length} onChange={e => change("length", Number(e.target.value))}>
@@ -196,14 +225,49 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
                   <input ref={fileField} type="file" accept="image/png,image/jpeg,image/webp" onChange={e => setReference(e.target.files?.[0])} />
                   <small>Choose the file again if you close this form.</small>
                 </label>
-                {localModels.length > 1 && <label className="entry-wide">Story planning model
+                {hasAnyModel && <label className="entry-wide">Story planning model
                   <select value={model} onChange={e => change("model", e.target.value)}>
-                    {localModels.map(m => <option key={m.name}>{m.name}</option>)}
+                    <option value="auto">
+                      Auto{recommendedLlm ? ` · ${recommendedLlm}` : " · most efficient"}
+                    </option>
+                    {completionModels.map(m => <option key={m.name} value={m.name}>{m.name}</option>)}
                   </select>
+                  <small>Image, video, QA, and voice defaults can be customized anytime in Settings.</small>
                 </label>}
+                {isAutopilot && (
+                  <>
+                    <label className="check-label entry-wide">
+                      <input
+                        type="checkbox"
+                        checked={!!form.chain_style_reference}
+                        onChange={e => change("chain_style_reference", e.target.checked)}
+                      />
+                      <span>
+                        Keep consistent look across scenes
+                        <small>Uses Scene 1&apos;s generated photo as reference for scenes 2+ (when no custom picture is chosen).</small>
+                      </span>
+                    </label>
+                    <label className="check-label entry-wide">
+                      <input
+                        type="checkbox"
+                        disabled={!audioQualified}
+                        checked={audioQualified && !!form.auto_audio}
+                        onChange={e => change("auto_audio", e.target.checked)}
+                      />
+                      <span>
+                        Include AI narration &amp; music automatically
+                        <small>
+                          {audioQualified
+                            ? "Queues voiceover lines and background score from your qualified audio packs."
+                            : "Run a quick Voice or Music sample test in Setup first to unlock automatic audio."}
+                        </small>
+                      </span>
+                    </label>
+                  </>
+                )}
               </div>
             </details>
-            {model ? <label className="check-label entry-plan">
+            {hasAnyModel ? <label className="check-label entry-plan">
               <input type="checkbox" checked={planning} onChange={e => change("plan", e.target.checked)} />
               <span>
                 Plan scenes with the Director
@@ -218,16 +282,35 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
                 ? "No local Ollama story model is connected. You can still create this Autopilot project, add scenes on the Storyboard, and click Start Autopilot."
                 : "You can add scenes by hand. Connect a local story model to have the Director draft them."}
             </p>}
-            {isAutopilot && readiness.data && (
-              <div className={"entry-readiness " + (readiness.data.ready ? "ready" : "blocked")} role={readiness.data.ready ? "status" : "alert"}>
-                {readiness.data.ready ? (
-                  <><CheckCircle2 size={15} aria-hidden="true" /><span>Autopilot readiness checks passed ({dims.width}×{dims.height}).</span></>
-                ) : (
-                  <><CircleAlert size={15} aria-hidden="true" /><div><strong>Autopilot setup needs attention before starting:</strong><span>{readiness.data.blockers[0]?.detail} You can still create the project and fix this on the Storyboard.</span></div></>
-                )}
+            {isAutopilot && readiness.isLoading && (
+              <div className="entry-readiness" role="status">
+                <LoaderCircle className="spin" size={15} aria-hidden="true" />
+                <span>Checking Autopilot readiness ({dims.width}×{dims.height})…</span>
               </div>
             )}
-          </> : <p className="entry-note">{form.purpose === "music_video" ? "You’ll open an edit where you can add your song." : "You’ll start with a production plan and add episodes or chapters as you go."}</p>}
+            {isAutopilot && readiness.data && (() => {
+              const autoStartable =
+                !readiness.data.ready &&
+                readiness.data.comfy_can_start &&
+                readiness.data.blockers.every(b => b.id === "engine" || b.id === "models");
+              return (
+                <div className={"entry-readiness " + (readiness.data.ready || autoStartable ? "ready" : "blocked")} role={readiness.data.ready || autoStartable ? "status" : "alert"}>
+                  {readiness.data.ready ? (
+                    <><CheckCircle2 size={15} aria-hidden="true" /><span>Autopilot readiness checks passed ({dims.width}×{dims.height}).</span></>
+                  ) : autoStartable ? (
+                    <><Sparkles size={15} aria-hidden="true" /><div><strong>Ready to launch:</strong><span>ComfyUI is installed on this PC and Studio will start it automatically when creating this Autopilot video.</span></div></>
+                  ) : (
+                    <><CircleAlert size={15} aria-hidden="true" /><div><strong>Autopilot setup needs attention before starting:</strong><span>{readiness.data.blockers[0]?.detail} You can still create the project and finish setup on the Storyboard.</span></div></>
+                  )}
+                </div>
+              );
+            })()}
+            {isAutopilot && (
+              <p className="entry-note">
+                Autopilot assembles finished clips into an MP4 automatically. To include AI narration or background music, open <strong>Voices, music &amp; sound</strong> on Story after sound tools are enabled in Setup.
+              </p>
+            )}
+          </> : <p className="entry-note">{form.purpose === "music_video" ? "You’ll open an edit where you can add your song. Sequences inside it can use Assisted or Autopilot mode." : "You’ll start with a production plan and add episodes or chapters as you go. Each sequence can run in Autopilot or Assisted mode."}</p>}
           {(error || failed) && <p className="entry-error" role="alert">{error || problem || "Studio could not create this production. Your draft is still here."}</p>}
           <div className="entry-submit">
             <span data-unprotected={draft.dirty && draft.storageError && !submitting ? "true" : undefined} role={draft.storageError ? "alert" : "status"}>{draft.storageError || (draft.dirty ? "Draft saved in this browser" : "")}</span>

@@ -16,7 +16,7 @@ export const PAGE_NAMES: Record<string, string> = {
   Exports: "Save video",
   "Generation Queue": "Activity",
   "AI Director": "Ask the Director",
-  "Model Library": "Advanced tools",
+  "Model Library": "Model library",
   Settings: "Settings",
   Setup: "Setup & downloads",
   Help: "Help",
@@ -137,11 +137,23 @@ export function nextStep(project: Project, jobs: Job[], canPlan = true): NextSte
         actionKind: "start_autopilot",
       };
     }
+    const hasStale = scenes.some(
+      (s) =>
+        !s.body?.disabled &&
+        ((s.selected_image_id && s.image_current === false) ||
+          (s.selected_video_id && s.video_current === false)),
+    );
     const hasProgress = scenes.some((s) => currentPhoto(s) || currentClip(s));
     return {
       page: "Storyboard",
-      label: hasProgress ? "Continue Autopilot" : "Start Autopilot",
-      detail: "Runs all remaining stages automatically through finished MP4 export.",
+      label: hasStale
+        ? "Update changed scenes & re-export MP4"
+        : hasProgress
+          ? "Continue Autopilot"
+          : "Start Autopilot",
+      detail: hasStale
+        ? "Some scenes were edited after their previous render. Run Autopilot to refresh them and rebuild your MP4."
+        : "Runs all remaining stages automatically through finished MP4 export.",
       actionKind: "start_autopilot",
     };
   }
@@ -184,6 +196,14 @@ export function nextStep(project: Project, jobs: Job[], canPlan = true): NextSte
     detail: "Create a finished file from your saved edit.",
   };
 }
+export function titleFromBrief(brief: string): string {
+  const cleaned = brief.trim().replace(/\s+/g, " ");
+  const first = cleaned.split(/[.!?\n]/)[0].trim() || cleaned;
+  if (first.length <= 56) return first || "Quick Autopilot video";
+  const clipped = first.slice(0, 56).replace(/\s+\S*$/, "").trim();
+  return (clipped || first.slice(0, 56)).trim();
+}
+
 export function neededScenes(project: Project, kind: "image" | "video") {
   return project.scenes.filter(
     (s) =>

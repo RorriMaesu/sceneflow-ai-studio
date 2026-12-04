@@ -82,7 +82,23 @@ export function useCompletionNotifications(
         old !== job.status &&
         ["completed", "failed", "needs_attention"].includes(job.status)
       ) {
-        const message = `${job.kind === "export" ? "Movie export" : job.kind === "image" ? "Still generation" : job.kind === "video" ? "Animation" : "Studio job"} ${job.status === "completed" ? "completed" : job.status === "failed" ? "needs review after a failure" : "needs your attention"}.`;
+        const label =
+          job.kind === "export"
+            ? "MP4 export"
+            : job.kind === "plan"
+              ? "Scene plan"
+              : job.kind === "image"
+                ? "Photo"
+                : job.kind === "video"
+                  ? "Motion clip"
+                  : "Studio task";
+        const outcome =
+          job.status === "completed"
+            ? "is ready"
+            : job.status === "failed"
+              ? "needs review after a failure"
+              : "needs your attention";
+        const message = `${label} ${outcome}.`;
         notify(message);
         if (
           typeof Notification !== "undefined" &&

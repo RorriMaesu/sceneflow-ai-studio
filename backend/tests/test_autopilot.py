@@ -440,3 +440,317 @@ def test_autopilot_readiness_start_resume_and_mode_switch_routes(connected, tmp_
     resumed = client.post(f"/api/projects/{p2['id']}/resume", json={}, headers=headers)
     assert resumed.status_code == 200
     assert production_mod.state(p2['id'])['paused'] == 0 and production_mod.state(p2['id'])['auto_run'] == 1
+
+
+def test_model_defaults_auto_ranking_and_settings_routes(connected, monkeypatch):
+    client, headers, store = connected
+    director_mod = importlib.import_module('studio.director')
+    selection_mod = importlib.import_module('studio.model_selection')
+    _register_builtin_workflows(store)
+
+    gib = selection_mod.GIB
+    fake_models = [
+        {'name': 'qwen3.5:0.8b', 'size': int(0.8 * gib), 'capabilities': ['completion', 'vision']},
+        {'name': 'qwen3.5:4b-q4_K_M', 'size': int(3.4 * gib), 'capabilities': ['completion', 'vision']},
+        {'name': 'qwen2.5vl:7b', 'size': int(5.4 * gib), 'capabilities': ['completion', 'vision']},
+        {'name': 'deepseek-r1:8b', 'size': int(5.0 * gib), 'capabilities': ['completion']},
+        {'name': 'gpt-oss:20b', 'size': int(13.0 * gib), 'capabilities': ['completion']},
+        {'name': 'tiny-cloud:cloud', 'size': int(4.0 * gib), 'capabilities': ['completion'], 'remote_host': 'https://cloud.example'},
+    ]
+    monkeypatch.setattr(selection_mod, 'resources', lambda: {'gpu': {'name': 'RTX 5060 Ti', 'total': 16 * gib, 'free': 14 * gib}})
+    monkeypatch.setattr(director_mod, 'llm_models', lambda: asyncio.sleep(0, result=fake_models))
+    async def fake_details(name, client=None):
+        found = next((m for m in fake_models if m['name'] == name), None)
+        if not found:
+            raise ValueError('Not found')
+        return found
+    monkeypatch.setattr(director_mod, 'model_details', fake_details)
+
+    summary = client.get('/api/model-defaults', headers=headers)
+    assert summary.status_code == 200
+    body = summary.json()
+    # Recommends efficient 3.4 GiB 4B model over tiny 0.8B, reasoning R1, or huge 20B model.
+    assert body['recommended']['llm'] == 'qwen3.5:4b-q4_K_M'
+    assert body['recommended']['qa_model'] in ('qwen3.5:4b-q4_K_M', 'qwen2.5vl:7b')
+    assert all(m['name'] != 'tiny-cloud:cloud' for m in body['choices']['llm'])
+    assert len(body['choices']['image_workflow']) >= 2
+    assert len(body['choices']['video_workflow']) >= 2
+
+    saved = client.patch('/api/settings', json={'default_llm': 'qwen2.5vl:7b', 'default_qa_enabled': True, 'default_voice': 'Vivian'}, headers=headers)
+    assert saved.status_code == 200
+    assert saved.json()['default_llm'] == 'qwen2.5vl:7b'
+    assert saved.json()['default_qa_enabled'] is True
+    assert saved.json()['default_voice'] == 'Vivian'
+
+    # New project picks up saved global defaults.
+    proj = client.post('/api/projects', json={'title': 'Defaults project', 'mode': 'automatic'}, headers=headers).json()
+    assert proj['settings']['llm'] == 'qwen2.5vl:7b'
+    assert proj['settings']['qa_enabled'] is True
+    assert proj['settings']['default_voice'] == 'Vivian'
+
+    # Reset back to defaults to leave config clean.
+    client.patch('/api/settings', json={'default_llm': 'auto', 'default_qa_enabled': False, 'default_voice': 'Ryan'}, headers=headers)
+
+
+def test_autopilot_auto_fallback_and_transient_error_recovery(connected, tmp_path, monkeypatch):
+    client, headers, store = connected
+    director_mod = importlib.import_module('studio.director')
+    production_mod = importlib.import_module('studio.production')
+    adapters_mod = importlib.import_module('studio.adapters')
+    monkeypatch.setattr(importlib.import_module('studio.storage'), 'ROOT', tmp_path)
+    _register_builtin_workflows(store)
+
+    gib = 1024 ** 3
+    models = [
+        {'name': 'qwen3.5:4b', 'size': 3 * gib, 'capabilities': ['completion']},
+        {'name': 'qwen3:8b', 'size': 5 * gib, 'capabilities': ['completion']},
+    ]
+    monkeypatch.setattr(director_mod, 'llm_models', lambda: asyncio.sleep(0, result=models))
+    monkeypatch.setattr(director_mod, 'model_details', lambda m, c=None: asyncio.sleep(0, result=next(x for x in models if x['name'] == m)))
+    monkeypatch.setattr(director_mod, 'resources', lambda: {'gpu': {'free': 14 * gib, 'total': 16 * gib}})
+
+    async def fake_discover():
+        return adapters_mod.registry.list()
+    monkeypatch.setattr(adapters_mod.registry, 'discover', fake_discover)
+
+    seen_models = []
+    def ollama_fallback_handler(request):
+        if request.url.host == '127.0.0.1' and request.url.port == 8188:
+            if request.url.path == '/queue':
+                return httpx.Response(200, json={'queue_running': [], 'queue_pending': []})
+            if request.url.path == '/history':
+                return httpx.Response(200, json={})
+        if request.url.path == '/api/tags':
+            return httpx.Response(200, json={'models': models})
+        if request.url.path == '/api/show':
+            name = json.loads(request.content)['model']
+            return httpx.Response(200, json={'capabilities': ['completion']})
+        if request.url.path == '/api/ps':
+            return httpx.Response(200, json={'models': []})
+        if request.url.path == '/api/generate':
+            return httpx.Response(200, json={'done': True})
+        if request.url.path == '/api/chat':
+            body = json.loads(request.content)
+            seen_models.append(body['model'])
+            if body['model'] == 'qwen3.5:4b':
+                return httpx.Response(200, json={'message': {'content': 'not-json'}})
+            return httpx.Response(200, json={'message': {'content': json.dumps({
+                'title': 'Recovered Plan', 'synopsis': 'Recovered cleanly.', 'style_guide': 'Warm light.',
+                'scenes': [{'title': 'Scene 1', 'summary': 'Lantern glows.', 'image_prompt': 'Warm glowing lantern on wooden table at dusk.', 'video_prompt': 'The flame sways softly inside the glass lantern.', 'duration': 3}],
+            })}})
+        raise AssertionError('Unexpected ' + str(request.url))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(director_mod.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(ollama_fallback_handler), **kw))
+
+    p = store.create_project('Fallback Plan', brief='Warm lantern', mode='automatic')
+    routes_dir = importlib.import_module('studio.routes_director')
+    queued = asyncio.run(routes_dir.plan(p['id'], routes_dir.RequestAI(model='auto', scene_count=1, auto_apply=True, auto_continue=True), {'hash': 's'}))
+    plan_job = store.one('SELECT * FROM jobs WHERE id=?', (queued['job_id'],))
+    asyncio.run(director_mod.execute_ai(plan_job, json.loads(plan_job['snapshot'])))
+    assert 'qwen3.5:4b' in seen_models and 'qwen3:8b' in seen_models
+    assert len(store.scenes(p['id'])) == 1
+
+    # Transient Comfy OOM in Autopilot clears cache, supersedes failed job, and queues 1 retry.
+    img_job = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image'", (p['id'],))
+    snap = json.loads(img_job['snapshot'])
+    free_calls = []
+    def comfy_free_handler(request):
+        if request.url.path == '/free':
+            free_calls.append(True)
+            return httpx.Response(200, json={})
+        raise AssertionError('Unexpected ' + str(request.url))
+    monkeypatch.setattr(production_mod.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(comfy_free_handler), **kw))
+    retried = asyncio.run(production_mod.Dispatcher()._maybe_auto_retry_transient(img_job, snap, 'CUDA out of memory during sampler'))
+    assert retried is True and len(free_calls) == 1
+    assert store.one('SELECT status FROM jobs WHERE id=?', (img_job['id'],))['status'] == 'superseded'
+    jobs_after = [j for j in store.jobs(p['id']) if j['kind'] == 'image' and j['status'] == 'queued']
+    assert len(jobs_after) == 1 and jobs_after[0]['snapshot']['auto_error_retry'] == 1
+
+    # Retrying explicit failure via /autopilot/retry-failed unblocks and re-queues stage.
+    store.execute("UPDATE jobs SET status='failed', error='Transient GPU error' WHERE id=?", (jobs_after[0]['id'],))
+    monkeypatch.setattr(importlib.import_module('studio.autopilot').comfy_setup, 'probe', lambda _a: asyncio.sleep(0, result={'system': {'comfyui_version': '1.0'}, 'devices': [{'name': 'RTX', 'vram_total': 16 * gib}]}))
+    monkeypatch.setattr(importlib.import_module('studio.autopilot').comfy_setup, 'engine_status', lambda **_k: asyncio.sleep(0, result={'models': [], 'download_bytes': 0, 'can_start': False}))
+    monkeypatch.setattr(importlib.import_module('studio.autopilot'), 'resources', lambda: {'gpu': {'free': 14 * gib, 'total': 16 * gib}, 'ram_total': 32 * gib, 'ram_available': 24 * gib})
+    monkeypatch.setattr(importlib.import_module('studio.autopilot'), 'services', lambda _r=False: asyncio.sleep(0, result={'comfy': {'connected': True}, 'ollama': {'connected': True, 'models': models}}))
+    monkeypatch.setattr(importlib.import_module('studio.autopilot'), 'executable', lambda k: k)
+    res = client.post(f"/api/projects/{p['id']}/autopilot/retry-failed", json={}, headers=headers)
+    assert res.status_code == 200
+    assert any(j['status'] == 'queued' and j['kind'] == 'image' for j in store.jobs(p['id']))
+
+
+def test_autopilot_auto_prepare_nonblocking_while_comfy_starting(monkeypatch, connected):
+    import importlib
+    client, headers, store = connected
+    autopilot = importlib.import_module('studio.autopilot')
+    gib = 1024 ** 3
+    models = [{'name': 'qwen3.5:4b', 'size': 3 * gib, 'capabilities': ['completion'], 'parameter_size': '4B'}]
+    start_calls = []
+
+    monkeypatch.setattr(autopilot.comfy_setup, 'probe', lambda _a: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(autopilot.comfy_setup, 'engine_status', lambda **_k: asyncio.sleep(0, result={'models': [], 'download_bytes': 0, 'can_start': True, 'installation': 'M:/ComfyUI'}))
+    monkeypatch.setattr(autopilot.comfy_setup, 'is_starting', lambda: bool(start_calls))
+
+    async def fake_start_engine(wait_seconds=12):
+        start_calls.append(wait_seconds)
+        return {'state': 'starting', 'message': 'ComfyUI is opening in the background.'}
+
+    monkeypatch.setattr(autopilot.comfy_setup, 'start_engine', fake_start_engine)
+    monkeypatch.setattr(autopilot, 'resources', lambda: {'gpu': {'free': 14 * gib, 'total': 16 * gib}, 'ram_total': 32 * gib, 'ram_available': 24 * gib})
+    monkeypatch.setattr(autopilot, 'services', lambda _r=False: asyncio.sleep(0, result={'comfy': {'connected': False}, 'ollama': {'connected': True, 'models': models}}))
+    monkeypatch.setattr(importlib.import_module('studio.director'), 'llm_models', lambda: asyncio.sleep(0, result=models))
+    monkeypatch.setattr(importlib.import_module('studio.director'), 'model_details', lambda name, c=None: asyncio.sleep(0, result=models[0]))
+
+    p = store.create_project('Fast Launch', brief='Morning harbor', mode='automatic')
+    res = client.post(f"/api/projects/{p['id']}/autopilot/start", json={'model': 'auto', 'scene_count': 2, 'auto_prepare': True}, headers=headers)
+    assert res.status_code == 200
+    body = res.json()
+    assert body['started'] is True and body['planning'] is True
+    assert start_calls == [0]
+    assert any(j['kind'] == 'plan' and j['status'] == 'queued' for j in store.jobs(p['id']))
+
+
+def test_autopilot_detects_comfy_crash_and_recovers(monkeypatch, connected):
+    import importlib
+    client, headers, store = connected
+    autopilot = importlib.import_module('studio.autopilot')
+    production = importlib.import_module('studio.production')
+    comfy_setup = importlib.import_module('studio.comfy_setup')
+    registry = importlib.import_module('studio.adapters').registry
+    gib = 1024 ** 3
+
+    _register_builtin_workflows(store)
+    p = store.create_project('Crash Recovery', brief='Lantern pier', mode='automatic')
+    scene = store.add_scene(p['id'], 'Pier', {'summary': 'Foggy pier', 'image_prompt': 'Glowing brass lantern on a foggy wooden pier at dawn.', 'video_prompt': 'Soft mist drifts past the glowing lantern.', 'duration': 3})
+    production.produce(p['id'], 'all')
+    job = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image'", (p['id'],))
+    production.update_job(job['id'], 'reconciling', comfy_prompt_id='lost-prompt')
+
+    # When Studio's launched ComfyUI exited unexpectedly, reconcile preserves job status and explains recovery.
+    monkeypatch.setattr(comfy_setup, 'exited_unexpectedly', lambda: 1)
+    monkeypatch.setattr(comfy_setup, 'is_starting', lambda: False)
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(production.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(lambda req: (_ for _ in ()).throw(httpx.ConnectError('offline'))), **kw))
+    asyncio.run(production.Dispatcher().reconcile(store.one('SELECT * FROM jobs WHERE id=?', (job['id'],))))
+    row = store.one('SELECT status, error FROM jobs WHERE id=?', (job['id'],))
+    assert row['status'] == 'reconciling' and 'closed unexpectedly' in (row['error'] or '').lower()
+
+    # Clicking restart-comfy boots ComfyUI, checks history cleanly, supersedes lost attempt, and restarts Autopilot.
+    comfy_online = {'ready': False}
+    monkeypatch.setattr(comfy_setup, 'probe', lambda _a: asyncio.sleep(0, result={'system': {'comfyui_version': '1.0'}, 'devices': [{'name': 'RTX', 'vram_total': 16 * gib}]} if comfy_online['ready'] else None))
+    async def fake_start(wait_seconds=12):
+        comfy_online['ready'] = True
+        return {'state': 'connected'}
+    monkeypatch.setattr(comfy_setup, 'start_engine', fake_start)
+    monkeypatch.setattr(comfy_setup, 'exited_unexpectedly', lambda: None if comfy_online['ready'] else 1)
+    monkeypatch.setattr(comfy_setup, 'engine_status', lambda **_k: asyncio.sleep(0, result={'models': [], 'download_bytes': 0, 'can_start': False, 'process_state': 'running' if comfy_online['ready'] else 'crashed'}))
+    monkeypatch.setattr(registry, 'discover', lambda: asyncio.sleep(0, result=registry.list()))
+    monkeypatch.setattr(autopilot, 'resources', lambda: {'gpu': {'free': 14 * gib, 'total': 16 * gib}, 'ram_total': 32 * gib, 'ram_available': 24 * gib})
+    monkeypatch.setattr(autopilot, 'services', lambda _r=False: asyncio.sleep(0, result={'comfy': {'connected': comfy_online['ready']}, 'ollama': {'connected': True, 'models': []}}))
+    monkeypatch.setattr(autopilot, 'executable', lambda k: k)
+    def comfy_empty_history(request):
+        if request.url.path.startswith('/history/'):
+            return httpx.Response(200, json={})
+        if request.url.path == '/queue':
+            return httpx.Response(200, json={'queue_running': [], 'queue_pending': []})
+        raise AssertionError('Unexpected ' + str(request.url))
+    monkeypatch.setattr(production.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(comfy_empty_history), **kw))
+
+    res = client.post(f"/api/projects/{p['id']}/autopilot/restart-comfy", json={}, headers=headers)
+    assert res.status_code == 200
+    assert comfy_online['ready'] is True
+    assert store.one('SELECT status FROM jobs WHERE id=?', (job['id'],))['status'] == 'superseded'
+    assert any(j['kind'] == 'image' and j['status'] == 'queued' for j in store.jobs(p['id']))
+
+
+def test_default_mode_free_gpu_retry_continue_and_step_down(monkeypatch, connected):
+    import importlib
+    client, headers, store = connected
+    autopilot = importlib.import_module('studio.autopilot')
+    production = importlib.import_module('studio.production')
+    routes_prod = importlib.import_module('studio.routes_production')
+    gib = 1024 ** 3
+
+    monkeypatch.setattr(importlib.import_module('studio.director'), 'llm_models', lambda: asyncio.sleep(0, result=[]))
+    monkeypatch.setattr(autopilot, 'resources', lambda: {'gpu': {'free': 14 * gib, 'total': 16 * gib}, 'ram_total': 32 * gib, 'ram_available': 24 * gib})
+    res = client.patch('/api/settings', json={'default_mode': 'automatic'}, headers=headers)
+    assert res.status_code == 200
+    defaults = client.get('/api/model-defaults', headers=headers).json()
+    assert defaults['settings']['default_mode'] == 'automatic'
+
+    # Free GPU cache succeeds cleanly when Comfy queue is idle and reports resident Ollama models.
+    free_calls = []
+    real_client = httpx.AsyncClient
+    def gpu_handler(request):
+        if request.url.path == '/queue':
+            return httpx.Response(200, json={'queue_running': [], 'queue_pending': []})
+        if request.url.path == '/free':
+            free_calls.append(True)
+            return httpx.Response(200, json={})
+        if request.url.path == '/api/ps':
+            return httpx.Response(200, json={'models': [{'name': 'qwen3.5:4b'}]})
+        raise AssertionError('Unexpected ' + str(request.url))
+    monkeypatch.setattr(routes_prod.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(gpu_handler), **kw))
+    monkeypatch.setattr(importlib.import_module('studio.resources'), 'gpu_info', lambda: {'free': 14 * gib, 'total': 16 * gib}, raising=False)
+    res_gpu = client.post('/api/studio/free-gpu', json={}, headers=headers)
+    assert res_gpu.status_code == 200 and res_gpu.json()['freed_comfy'] is True and free_calls == [True]
+    assert res_gpu.json()['resident_ollama'] == ['qwen3.5:4b']
+
+    # Activity retry with continue_autopilot=True unpauses project and queues automatic continuation; step_down lowers preset.
+    _register_builtin_workflows(store)
+    p = store.create_project('Step Down Project', mode='automatic', settings={'width': 640, 'height': 352, 'image_steps': 20})
+    scene = store.add_scene(p['id'], 'Pier', {'image_prompt': 'Glowing brass lantern', 'video_prompt': 'Mist drifts smoothly', 'duration': 3})
+    production.produce(p['id'], 'all')
+    job = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image'", (p['id'],))
+    production.update_job(job['id'], 'failed', error='CUDA out of memory', finished=now())
+    production.pause(p['id'], True)
+
+    retry_res = client.post(f"/api/jobs/{job['id']}/retry", json={'continue_autopilot': True}, headers=headers)
+    assert retry_res.status_code == 200 and production.state(p['id'])['paused'] == 0 and production.state(p['id'])['auto_run'] == 1
+
+    # Now fail the retried job and verify /autopilot/retry-failed with step_down=True scales down to 512x288 (12 steps).
+    latest = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image' ORDER BY created DESC LIMIT 1", (p['id'],))
+    production.update_job(latest['id'], 'failed', error='CUDA out of memory again', finished=now())
+    monkeypatch.setattr(autopilot.comfy_setup, 'probe', lambda _a: asyncio.sleep(0, result={'system': {'comfyui_version': '1.0'}, 'devices': [{'name': 'RTX', 'vram_total': 16 * gib}]}))
+    monkeypatch.setattr(autopilot.comfy_setup, 'engine_status', lambda **_k: asyncio.sleep(0, result={'models': [], 'download_bytes': 0, 'can_start': False, 'process_state': 'running'}))
+    monkeypatch.setattr(importlib.import_module('studio.adapters').registry, 'discover', lambda: asyncio.sleep(0, result=importlib.import_module('studio.adapters').registry.list()))
+    monkeypatch.setattr(autopilot, 'services', lambda _r=False: asyncio.sleep(0, result={'comfy': {'connected': True}, 'ollama': {'connected': True, 'models': []}}))
+    monkeypatch.setattr(autopilot, 'executable', lambda k: k)
+    sd_res = client.post(f"/api/projects/{p['id']}/autopilot/retry-failed", json={'step_down': True}, headers=headers)
+    assert sd_res.status_code == 200
+    updated_p = store.project(p['id'])
+    assert updated_p['settings']['width'] == 512 and updated_p['settings']['height'] == 288 and updated_p['settings']['image_steps'] == 12
+    queued_sd = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image' AND status='queued' ORDER BY created DESC LIMIT 1", (p['id'],))
+    assert json.loads(queued_sd['snapshot'])['width'] == 512
+
+
+def test_autopilot_chain_style_reference_links_scene1_photo(connected, tmp_path, monkeypatch):
+    import importlib
+    client, headers, store = connected
+    production_mod = importlib.import_module('studio.production')
+    media_mod = importlib.import_module('studio.media')
+    monkeypatch.setattr(media_mod, 'ROOT', tmp_path)
+    (tmp_path / 'projects').mkdir(exist_ok=True)
+    _register_builtin_workflows(store)
+
+    p = store.create_project('Consistent Film', mode='automatic', settings={'chain_style_reference': True, 'auto_export': False})
+    s1 = store.add_scene(p['id'], 'Scene One', {'image_prompt': 'A fox in a wool coat at dawn', 'video_prompt': 'The fox blinks gently', 'duration': 3})
+    s2 = store.add_scene(p['id'], 'Scene Two', {'image_prompt': 'The same fox walks onto a timber bridge', 'video_prompt': 'Wind rustles the coat', 'duration': 3})
+
+    # Initial produce queues only Scene 1 still cleanly while chaining waits for anchor look.
+    production_mod.produce(p['id'], 'all')
+    img_jobs = [j for j in store.jobs(p['id']) if j['kind'] == 'image']
+    assert len(img_jobs) == 1 and img_jobs[0]['scene_id'] == s1['id']
+
+    # Completing Scene 1 queues Scene 1 video AND chains Scene 1 image into Scene 2 via qwen-image-21-reference.
+    img_path = tmp_path / 'fox1.png'
+    _save_job_image(img_path, img_jobs[0], 'orange')
+    asset = media_mod.add_asset(p['id'], s1['id'], img_jobs[0]['id'], 'image', img_path, extra={'scene_revision_id': s1['revision_id']})
+    production_mod.update_job(img_jobs[0]['id'], 'completed', progress=1, finished=now())
+    asyncio.run(production_mod.Dispatcher().finalize(store.one('SELECT * FROM jobs WHERE id=?', (img_jobs[0]['id'],)), asset))
+
+    s2_updated = store.scene(s2['id'])
+    assert s2_updated['body']['reference_asset_ids'] == [asset['id']]
+    s2_img_job = store.one("SELECT * FROM jobs WHERE scene_id=? AND kind='image' AND status='queued'", (s2['id'],))
+    assert s2_img_job is not None
+    assert json.loads(s2_img_job['snapshot'])['workflow_id'] == 'qwen-image-21-reference'

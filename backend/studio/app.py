@@ -136,7 +136,7 @@ async def health():
 def validate_workflows(values):
     from .adapters import registry
     for field in ['image_workflow','video_workflow']:
-        if values.get(field) and registry.get(values[field])['status']!='ready':
+        if values.get(field) and values[field] != 'auto' and registry.get(values[field])['status']!='ready':
             raise ValueError('Choose an available workflow from the Model Library.')
 
 
@@ -221,13 +221,15 @@ async def edit_project(identifier: str, body: ProjectEdit, session=Depends(requi
             from .adapters import registry
             from .autopilot import validate_resolution_for_workflows
             validate_resolution_for_workflows(merged,body.mode or existing['mode'],registry.list())
-        if merged.get('qa_enabled'):
-            from .director import model_details,llm_models
-            model=merged.get('qa_model')
-            if not model:raise ValueError('Select a verified installed vision model or Auto before enabling AI quality control.')
-            if model=='auto':
-                if not any('vision' in m['capabilities'] and not m.get('remote_host') for m in await llm_models()):raise ValueError('No installed local vision model is available. Manual review remains available.')
-            elif 'vision' not in (await model_details(model))['capabilities']:raise ValueError('This installed model does not advertise vision support.')
+        if merged.get('qa_enabled') and any(k in body.settings for k in ('qa_enabled','qa_model')):
+            from .model_selection import resolve_qa_model
+            model=merged.get('qa_model') or 'auto'
+            try:
+                await resolve_qa_model(model)
+            except ValueError as err:
+                if model=='auto':
+                    raise ValueError('No installed local vision model is available. Manual review remains available.') from err
+                raise
     result=db.update_project(identifier, body.revision, body.model_dump(exclude_none=True, exclude={'revision'}))
     if body.mode=='manual':
         from .production import pause
@@ -316,9 +318,40 @@ async def assets(project_id: str | None = None, session=Depends(require_session)
 async def update_settings(values: dict, session=Depends(require_session)):
     if any(key not in settings for key in values):
         raise HTTPException(422, 'Unknown setting.')
-    if set(values)-{'comfy_url','ollama_url','vram_reserve_mb','disk_reserve_gb','memory_profile','desktop_notifications'}:
+    allowed_keys = {
+        'comfy_url','ollama_url','vram_reserve_mb','disk_reserve_gb','memory_profile','desktop_notifications',
+        'default_mode','default_llm','default_image_workflow','default_video_workflow','default_qa_model','default_qa_enabled','default_voice',
+    }
+    if set(values)-allowed_keys:
         raise HTTPException(422,'Executable and storage paths are controlled by the local installation configuration.')
     if 'desktop_notifications' in values and type(values['desktop_notifications']) is not bool:raise ValueError('Desktop notifications must be on or off.')
+    if 'default_mode' in values and values['default_mode'] not in ('hybrid','automatic','manual'):raise ValueError('Choose a supported default workflow mode.')
+    if 'default_qa_enabled' in values and type(values['default_qa_enabled']) is not bool:raise ValueError('Default AI quality control must be on or off.')
+    for key in ('default_llm','default_qa_model'):
+        if key in values:
+            val = values[key]
+            if not isinstance(val, str) or len(val) > 200:
+                raise ValueError('Choose a valid installed local model or Auto.')
+            if val and val != 'auto':
+                from .model_selection import resolve_llm, resolve_qa_model
+                if key == 'default_llm':
+                    await resolve_llm(val)
+                else:
+                    await resolve_qa_model(val)
+            values[key] = val or 'auto'
+    for key, task in (('default_image_workflow', 'text_to_image'), ('default_video_workflow', 'image_to_video')):
+        if key in values:
+            from .model_selection import catalog_workflows
+            val = values[key] or 'auto'
+            if val != 'auto':
+                found = next((w for w in catalog_workflows() if w['id'] == val and w.get('task') == task), None)
+                if not found:
+                    raise ValueError('Choose a supported local workflow or Auto.')
+            values[key] = val
+    if 'default_voice' in values:
+        from .audio_engine import VOICES
+        if values['default_voice'] not in VOICES:
+            raise ValueError('Choose one of the Studio preset voices.')
     for key,low,high in [('vram_reserve_mb',512,8192),('disk_reserve_gb',1,500)]:
         if key in values and (not isinstance(values[key],(int,float)) or not low<=values[key]<=high):raise ValueError('Resource reserves are outside supported bounds.')
     if 'memory_profile' in values and values['memory_profile'] not in ['conservative','balanced','performance']:raise ValueError('Unknown resource profile.')
@@ -330,6 +363,12 @@ async def update_settings(values: dict, session=Depends(require_session)):
             values[key] = values[key].rstrip('/')
     save_settings(values)
     return settings
+
+
+@app.get('/api/model-defaults')
+async def model_defaults(session=Depends(require_session)):
+    from .model_selection import model_defaults_summary
+    return await model_defaults_summary()
 
 
 @app.post('/api/events/ticket')

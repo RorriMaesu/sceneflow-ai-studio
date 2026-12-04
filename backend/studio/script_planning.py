@@ -52,9 +52,12 @@ async def drafts(identifier:str,session=Depends(require_session)):
     return [{**r,'body':json.loads(r['body'])} for r in db.all("SELECT * FROM script_proposals WHERE project_id=? AND status='pending' ORDER BY created DESC",(identifier,))]
 @router.post('/{identifier}/script-drafts')
 async def propose(identifier:str,body:Request,session=Depends(require_session)):
-    from .director import context,model_details
+    from .director import context
+    from .model_selection import resolve_llm
     from .production import queue_snapshot
-    migrate();project=db.project(identifier);await model_details(body.model)
+    migrate();project=db.project(identifier)
+    chosen,_=await resolve_llm(body.model or 'auto')
+    body=body.model_copy(update={'model':chosen})
     cast=script_audio.view(identifier)
     snap={'project_id':identifier,'scene_id':None,'signature':signature(identifier),'context':context(project),'cast':cast['cast'],'existing_lines':[{k:l[k] for k in ['cast_id','text']} for l in cast['lines'][-12:]],**body.model_dump(),'manual_override':True,'manual_requested_at':now()}
     return {'job_id':queue_snapshot('script',snap)['id']}

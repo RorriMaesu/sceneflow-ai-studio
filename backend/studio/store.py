@@ -142,11 +142,30 @@ class Store:
         return rows
 
     def create_project(self, title, brief='', mode='hybrid', settings=None):
+        from .config import settings as global_settings
+        from .model_selection import resolve_workflow_id
         identifier = uid()
         shape=(settings or {}).get('video_shape','landscape')
         if shape not in ['landscape','portrait','square']:raise ValueError('Choose a supported video shape.')
         export_width,export_height={'landscape':(1920,1080),'portrait':(1080,1920),'square':(1080,1080)}[shape]
-        values = {'image_workflow': 'qwen-image-21', 'video_workflow': 'wan22-i2v', 'llm': '', 'qa_model': '', 'qa_enabled': False, 'audio_mode': 'silent', 'width': 640, 'height': 352, 'frames': 49, 'fps': 16, 'image_steps': 12, 'candidates': 1, 'max_retries': 2, 'gates': {'storyboard': False, 'prompts': False, 'image': True, 'video': True, 'timeline': True}, 'paused': True, 'auto_export': False, **(settings or {})}
+        img_default = global_settings.get('default_image_workflow', 'auto')
+        vid_default = global_settings.get('default_video_workflow', 'auto')
+        if img_default in ('', 'auto', None):
+            img_default = resolve_workflow_id('image', 'auto')
+        if vid_default in ('', 'auto', None):
+            vid_default = resolve_workflow_id('video', 'auto')
+        values = {
+            'image_workflow': img_default,
+            'video_workflow': vid_default,
+            'llm': global_settings.get('default_llm', 'auto'),
+            'qa_model': global_settings.get('default_qa_model', 'auto'),
+            'qa_enabled': bool(global_settings.get('default_qa_enabled', False)),
+            'default_voice': global_settings.get('default_voice', 'Ryan'),
+            'audio_mode': 'silent', 'width': 640, 'height': 352, 'frames': 49, 'fps': 16,
+            'image_steps': 12, 'candidates': 1, 'max_retries': 2,
+            'gates': {'storyboard': False, 'prompts': False, 'image': True, 'video': True, 'timeline': True},
+            'paused': True, 'auto_export': False, **(settings or {}),
+        }
         values.setdefault('auto_approve_images',True)
         values.setdefault('auto_approve_videos',True)
         values['auto_export']=(settings or {}).get('auto_export',True)

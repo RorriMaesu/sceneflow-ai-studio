@@ -1,8 +1,42 @@
 import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { request, useConnection } from "./api";
 import { NotificationSettings } from "./studio-care";
 import { MaintenancePanel } from "./maintenance-panel";
 import type { Bootstrap } from "./types";
+
+interface ModelDefaultsResponse {
+  ollama_connected: boolean;
+  gpu?: { name?: string; total?: number };
+  settings: {
+    default_mode?: "hybrid" | "automatic" | "manual";
+    default_llm: string;
+    default_image_workflow: string;
+    default_video_workflow: string;
+    default_qa_model: string;
+    default_qa_enabled: boolean;
+    default_voice: string;
+  };
+  recommended: {
+    llm: string | null;
+    image_workflow: string;
+    video_workflow: string;
+    qa_model: string | null;
+    voice: string;
+  };
+  choices: {
+    llm: { name: string; size: number; capabilities: string[] }[];
+    qa_model: { name: string; size: number; capabilities: string[] }[];
+    image_workflow: { id: string; name: string; status: string; reasons: string[]; tested: boolean }[];
+    video_workflow: { id: string; name: string; status: string; reasons: string[]; tested: boolean }[];
+    voice: { id: string; label: string }[];
+  };
+  audio_packs: Record<string, { id: string; name: string; state: string; ready: boolean }>;
+}
+
+const fmtGb = (bytes?: number) =>
+  bytes ? ` · ${(bytes / 1e9).toFixed(1)} GB` : "";
+
 export function FriendlySettings({
   data,
   act,
@@ -15,6 +49,7 @@ export function FriendlySettings({
   go: (p: string) => void;
   project?: any;
 }) {
+  const cache = useQueryClient();
   const [comfy, setComfy] = useState(
       data?.settings.comfy_url || "http://127.0.0.1:8188",
     ),
@@ -25,6 +60,12 @@ export function FriendlySettings({
     [copyMessage, setCopyMessage] = useState(""),
     [diagnostics, setDiagnostics] = useState<any>();
   const session = useConnection(s => s.token);
+  const defaults = useQuery<ModelDefaultsResponse>({
+    queryKey: ["model-defaults", session],
+    queryFn: () => request("/api/model-defaults"),
+    enabled: !!data && !!session,
+    staleTime: 15000,
+  });
   useEffect(() => { setInvite(null); setCopyMessage(""); }, [session]);
   useEffect(() => {
     if (!invite) return;
@@ -34,13 +75,159 @@ export function FriendlySettings({
     }, Math.max(0, invite.expires - Date.now()));
     return () => window.clearTimeout(timer);
   }, [invite]);
+  const modelData = defaults.data;
+  const saveDefaultSetting = (patch: Record<string, unknown>, message: string) =>
+    act(async () => {
+      await request("/api/settings", patch, "PATCH");
+      await Promise.allSettled([
+        cache.invalidateQueries({ queryKey: ["model-defaults"] }),
+        cache.invalidateQueries({ queryKey: ["autopilot-readiness"] }),
+        cache.invalidateQueries({ queryKey: ["studio-autopilot-readiness"] }),
+      ]);
+    }, message);
+  const rec = modelData?.recommended;
+  const cfg = modelData?.settings;
+  const llmValue = cfg?.default_llm || data?.settings.default_llm || "auto";
+  const imgValue = cfg?.default_image_workflow || data?.settings.default_image_workflow || "auto";
+  const vidValue = cfg?.default_video_workflow || data?.settings.default_video_workflow || "auto";
+  const qaValue = cfg?.default_qa_model || data?.settings.default_qa_model || "auto";
+  const qaOn = cfg?.default_qa_enabled ?? !!data?.settings.default_qa_enabled;
+  const voiceValue = cfg?.default_voice || data?.settings.default_voice || "Ryan";
+  const imgRecName = modelData?.choices.image_workflow.find(w => w.id === rec?.image_workflow)?.name || rec?.image_workflow || "Qwen Image 2.1";
+  const vidRecName = modelData?.choices.video_workflow.find(w => w.id === rec?.video_workflow)?.name || rec?.video_workflow || "Wan 2.2 · I2V";
   return (
     <section className="friendly-settings">
       <h1>Settings</h1>
       <p>
-        Your preferences and connection help. Creative settings belong inside
-        each video.
+        Choose your default AI models by task, manage notifications, and inspect local Studio connections.
       </p>
+      {data && (
+        <section className="panel settings-panel" aria-label="AI models by task">
+          <h2>AI models &amp; defaults by task</h2>
+          <p>
+            Every task defaults automatically to the most efficient model verified on this PC. Override any task below for new projects and Autopilot.
+          </p>
+          {defaults.isLoading ? (
+            <p role="status">Inspecting installed local models…</p>
+          ) : modelData ? (
+            <>
+              <div className="settings-grid">
+                <label>
+                  Default workflow for new videos
+                  <select
+                    value={modelData.settings.default_mode || "hybrid"}
+                    onChange={(e) => saveDefaultSetting({ default_mode: e.target.value }, "Default workflow mode saved.")}
+                  >
+                    <option value="hybrid">Assisted · review between stages</option>
+                    <option value="automatic">Autopilot · plan to MP4 automatically</option>
+                    <option value="manual">Manual · start each task yourself</option>
+                  </select>
+                </label>
+                <label>
+                  Story planning &amp; AI Director
+                  <select
+                    value={llmValue}
+                    onChange={(e) => saveDefaultSetting({ default_llm: e.target.value }, "Default planning model saved.")}
+                  >
+                    <option value="auto">
+                      Auto{rec?.llm ? ` · ${rec.llm}` : " · most efficient"}
+                    </option>
+                    {llmValue !== "auto" && !modelData.choices.llm.some(m => m.name === llmValue) && (
+                      <option value={llmValue}>{llmValue} · currently unavailable</option>
+                    )}
+                    {modelData.choices.llm.map((m) => (
+                      <option key={m.name} value={m.name}>
+                        {m.name}{fmtGb(m.size)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Still-image generation
+                  <select
+                    value={imgValue}
+                    onChange={(e) => saveDefaultSetting({ default_image_workflow: e.target.value }, "Default image workflow saved.")}
+                  >
+                    <option value="auto">
+                      Auto · {imgRecName}
+                    </option>
+                    {modelData.choices.image_workflow.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}{w.status !== "ready" ? " · verify with ComfyUI" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Video animation
+                  <select
+                    value={vidValue}
+                    onChange={(e) => saveDefaultSetting({ default_video_workflow: e.target.value }, "Default video workflow saved.")}
+                  >
+                    <option value="auto">
+                      Auto · {vidRecName}
+                    </option>
+                    {modelData.choices.video_workflow.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}{w.status !== "ready" ? " · verify with ComfyUI" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  AI Visual Quality Control (QA)
+                  <select
+                    value={qaValue}
+                    onChange={(e) => saveDefaultSetting({ default_qa_model: e.target.value }, "Default vision QA model saved.")}
+                  >
+                    <option value="auto">
+                      Auto{rec?.qa_model ? ` · ${rec.qa_model}` : " · most efficient vision"}
+                    </option>
+                    {qaValue !== "auto" && !modelData.choices.qa_model.some(m => m.name === qaValue) && (
+                      <option value={qaValue}>{qaValue} · currently unavailable</option>
+                    )}
+                    {modelData.choices.qa_model.map((m) => (
+                      <option key={m.name} value={m.name}>
+                        {m.name}{fmtGb(m.size)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Voiceover narrator
+                  <select
+                    value={voiceValue}
+                    onChange={(e) => saveDefaultSetting({ default_voice: e.target.value }, "Default narrator voice saved.")}
+                  >
+                    {modelData.choices.voice.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.id} · {v.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <label className="check-label">
+                <input
+                  type="checkbox"
+                  checked={qaOn}
+                  onChange={(e) => saveDefaultSetting({ default_qa_enabled: e.target.checked }, "Default AI Quality Control preference saved.")}
+                />
+                Enable AI Quality Control automatically on new projects
+              </label>
+              <p className="muted">
+                Audio packs: Voices ({modelData.audio_packs["voices-small"]?.ready ? "ready" : "not set up"}) · Music ({modelData.audio_packs.music?.ready ? "ready" : "not set up"}) · Sound effects ({modelData.audio_packs.effects?.ready ? "ready" : "not set up"}).
+              </p>
+              <div className="button-row">
+                <button className="button" onClick={() => go("Model Library")}>Open model library</button>
+                <button className="button" onClick={() => go("Setup")}>Manage downloads &amp; folders</button>
+              </div>
+            </>
+          ) : (
+            <p className="muted">Could not inspect local models right now.</p>
+          )}
+        </section>
+      )}
       {data && <section className="panel settings-panel"><h2>Creation tools and folders</h2><p>Add voices, music and other tools, choose where files go, and check for updates.</p><button className="button" onClick={() => go("Setup")}>Open setup & downloads</button></section>}
       <section className="panel settings-panel">
         <h2>Notifications</h2>
@@ -137,7 +324,7 @@ export function FriendlySettings({
           manage installed tools.
         </p>
         <button className="button" onClick={() => go("Model Library")}>
-          Check advanced creation tools
+          Open model library
         </button>
         <MaintenancePanel data={data} act={act} maintenanceOnly />
         <div className="button-row">
@@ -178,12 +365,14 @@ export function FriendlySettings({
             <pre>{JSON.stringify(diagnostics, null, 2)}</pre>
           </details>
         )}
-        <details>
-          <summary>Disconnect this browser</summary>
-          <p>
-            Your saved videos remain on this computer. You will need a fresh
-            pairing code to reconnect.
-          </p>
+        <div className="setting-row">
+          <div>
+            <h3>Disconnect this browser</h3>
+            <p>
+              Your saved videos remain on this computer. You will need a fresh
+              pairing code to reconnect.
+            </p>
+          </div>
           <button
             className="button"
             onClick={() =>
@@ -195,7 +384,7 @@ export function FriendlySettings({
           >
             Disconnect this browser
           </button>
-        </details>
+        </div>
       </details>
       <p className="muted">
         SceneFlow {data?.version || ""} · Projects, media and models stay local.

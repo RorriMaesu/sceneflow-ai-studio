@@ -180,6 +180,8 @@ async def engine_status(info=None, connected=None, stats=None):
             'installation': str(root) if root else None, 'model_folder': str(model_folder) if model_folder else None,
             'folder_unavailable': bool(settings.get('first_shot_comfy_root')) and not root,
             'can_start': bool(private_python(root)) and not online, 'models': models, 'free_bytes': free,
+            'process_state': 'running' if online else ('starting' if is_starting() else ('crashed' if exited_unexpectedly() is not None else 'idle')),
+            'exit_code': exited_unexpectedly() if not online else None,
             'download_bytes': sum(m['bytes'] for m in models if m['installed'] is False and not m['on_disk']) if all(m['installed'] is not None for m in models) else None,
             'catalog_bytes': sum(m['bytes'] for m in models), 'portable_guide': PORTABLE_GUIDE}
 
@@ -210,7 +212,17 @@ def choose_installation():
     return True
 
 
-async def start_engine():
+def is_starting():
+    return _launched is not None and _launched.poll() is None
+
+
+def exited_unexpectedly():
+    if _launched is None:
+        return None
+    return _launched.poll()
+
+
+async def start_engine(wait_seconds: int = 12):
     global _launched
     try:
         address = local_address(settings['comfy_url'])
@@ -223,6 +235,7 @@ async def start_engine():
             return {'state': 'connected', 'message': 'Your existing ComfyUI is connected.'}
         if _launched is not None and _launched.poll() is None:
             return {'state': 'starting', 'message': 'ComfyUI is opening. Check the connection again in a moment.'}
+        _launched = None
         with socket.socket() as sock:
             sock.settimeout(.5)
             if sock.connect_ex(('127.0.0.1', port)) == 0:
@@ -252,7 +265,14 @@ async def start_engine():
                                              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         except OSError as error:
             raise ValueError(f'Windows could not start ComfyUI in {root}. Open that installation with its usual launcher and connect to its local address.') from error
-    for _ in range(12):
+    if wait_seconds <= 0:
+        await asyncio.sleep(0.1)
+        if _launched.poll() is not None:
+            raise ValueError(f'ComfyUI closed before it was ready. You can open its usual launcher, or check {log}.')
+        if await probe(address):
+            return {'state': 'connected', 'message': 'ComfyUI is connected.'}
+        return {'state': 'starting', 'message': 'ComfyUI is opening in the background.'}
+    for _ in range(wait_seconds):
         await asyncio.sleep(1)
         if await probe(address):
             return {'state': 'connected', 'message': 'ComfyUI is connected.'}

@@ -18,6 +18,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  CircleAlert,
   Clapperboard,
   Clock,
   Command,
@@ -90,7 +91,7 @@ import { SoundStudio } from "./sound-studio";
 import { ProductionsHub,ProductionNavigator } from './productions';
 import { TimingCaptions } from './timing-captions';
 import { ProjectSteps, NextStep, StoryGuide, HelpPage } from "./guided-project";
-import { PAGE_NAMES, STEPS } from "./flow";
+import { PAGE_NAMES, STEPS, titleFromBrief } from "./flow";
 import { NewVideoWizard } from "./new-video";
 import { StudioHome } from "./studio-home";
 import { StudioTutorial, getTutorialSummary } from "./studio-tutorial";
@@ -357,11 +358,15 @@ function Studio() {
   const [productionFocus,setProductionFocus]=useState('');
   const [restoredShot, setRestoredShot] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
-  const [toast, setToast] = useState("");
+  const [toast, setToast] = useState<{ text: string; tone?: "success" | "warning" | "error" } | null>(null);
+  const toastTimer = useRef<number | undefined>(undefined);
   const [problem, setProblem] = useState("");
   const problemOrigin=useRef<HTMLElement|null>(null);
   const [busy, setBusy] = useState(false);
+  const [autopilotLaunchingId, setAutopilotLaunchingId] = useState("");
   const actionBusy=useRef(false);
+  const modeTargetRef = useRef<{ id: string; mode: Mode } | null>(null);
+  const modeRunningRef = useRef(false);
   const [sidebar, setSidebar] = useState(false);
   useEffect(() => {
     if (!sidebar) return;
@@ -408,9 +413,10 @@ function Studio() {
   const pending = jobs.filter((j) =>
     ["queued", "waiting", "awaiting_review"].includes(j.status),
   );
-  const notify = (message: string) => {
-    setToast(message);
-    window.setTimeout(() => setToast(""), 5500);
+  const notify = (text: string, tone: "success" | "warning" | "error" = "success") => {
+    window.clearTimeout(toastTimer.current);
+    setToast(text ? { text, tone } : null);
+    if (text) toastTimer.current = window.setTimeout(() => setToast(null), 5500);
   };
   const refresh = async () => {
     await Promise.allSettled([
@@ -588,6 +594,48 @@ function Studio() {
       socket?.close();
     };
   }, [connection.token, connection.url]);
+  async function launchAutopilotStart(
+    projectId: string,
+    payload: { model?: string; scene_count?: number } = {},
+  ) {
+    setAutopilotLaunchingId(projectId);
+    try {
+      await request(`/api/projects/${projectId}/autopilot/start`, {
+        ...payload,
+        auto_prepare: true,
+      });
+      await Promise.allSettled([
+        cache.invalidateQueries({ queryKey: ["performance", projectId] }),
+        cache.invalidateQueries({ queryKey: ["autopilot-readiness", projectId] }),
+        cache.invalidateQueries({ queryKey: ["models"] }),
+        refresh(),
+      ]);
+      notify("Autopilot started. Continuing through finished MP4 export.");
+    } catch (startErr) {
+      const detail = (startErr as Error).message;
+      await Promise.allSettled([
+        cache.invalidateQueries({ queryKey: ["performance", projectId] }),
+        cache.invalidateQueries({ queryKey: ["autopilot-readiness", projectId] }),
+        refresh(),
+      ]);
+      setProblem("Autopilot setup needs attention before starting: " + detail);
+      notify("Autopilot mode active. Finish the setup below to start.", "warning");
+    } finally {
+      setAutopilotLaunchingId((current) => (current === projectId ? "" : current));
+    }
+  }
+  async function quickAutopilot(brief: string, shape: string, length: number) {
+    return newProject(titleFromBrief(brief), brief, false, {
+      purpose: "short",
+      title: titleFromBrief(brief),
+      brief,
+      length,
+      shape,
+      mode: "automatic",
+      model: "auto",
+      plan: true,
+    });
+  }
   async function newProject(
     title: string,
     brief: string,
@@ -620,7 +668,7 @@ function Studio() {
           mode: options?.mode || "hybrid",
           settings: options
             ? {
-                llm: options.model,
+                llm: options.model || "auto",
                 video_shape: options.shape,
                 scene_count: Math.ceil(options.length / 4),
                 width:
@@ -636,10 +684,13 @@ function Studio() {
                       ? 384
                       : 352,
                 image_steps: 20,
+                ...(options.chain_style_reference ? { chain_style_reference: true } : {}),
+                ...(options.auto_audio ? { auto_audio: true } : {}),
               }
             : {},
         });
-        choose(p.id);
+        let destination: string | undefined;
+        let asyncAutopilotPayload: { model: string; scene_count: number } | null = null;
         try {
           if (options) {
             if (options.reference) {
@@ -656,40 +707,36 @@ function Studio() {
                 "PATCH",
               );
             }
-            if (options.plan && options.model && brief.trim()) {
+            if (options.plan && (options.model || "auto") && brief.trim()) {
               if (options.mode === "automatic") {
-                try {
-                  await request(`/api/projects/${p.id}/autopilot/start`, {
-                    model: options.model,
-                    scene_count: Math.ceil(options.length / 4),
-                  });
-                  go("Storyboard");
-                  notify("Autopilot started. Planning scenes and continuing through MP4 export.");
-                } catch (startErr) {
-                  go("Storyboard");
-                  notify(
-                    "Video created in Autopilot mode. Resolve setup below to start: " +
-                      (startErr as Error).message,
-                  );
-                }
+                destination = "Storyboard";
+                asyncAutopilotPayload = {
+                  model: options.model || "auto",
+                  scene_count: Math.ceil(options.length / 4),
+                };
               } else {
                 await request(`/api/projects/${p.id}/plan`, {
-                  model: options.model,
+                  model: options.model || "auto",
                   scene_count: Math.ceil(options.length / 4),
                   auto_apply: false,
                   auto_continue: false,
                 });
-                go("AI Director");
+                destination = "AI Director";
               }
             } else if (options.mode === "automatic") {
-              go("Storyboard");
+              destination = "Storyboard";
             }
           }
         } catch (error) {
           notify(
             "Your video was created. Setup needs attention: " +
               (error as Error).message,
+            "warning",
           );
+        }
+        choose(p.id, destination);
+        if (asyncAutopilotPayload) {
+          void launchAutopilotStart(p.id, asyncAutopilotPayload);
         }
 
         return p;
@@ -703,27 +750,80 @@ function Studio() {
     return created;
   }
   async function modeChange(mode: Mode) {
-    if (project)
-      await act(
-        async () => {
-          const updated = await request(
-            "/api/projects/" + project.id,
-            {
-              revision: project.revision,
-              mode,
-            },
-            "PATCH",
-          );
-          await cache.invalidateQueries({ queryKey: ["performance", project.id] });
-          await cache.invalidateQueries({ queryKey: ["autopilot-readiness", project.id] });
-          return updated;
-        },
-        mode === "manual"
-          ? "Manual mode: active work can finish; new automatic jobs will wait."
-          : mode === "automatic"
-            ? "Autopilot mode active. Click Start Autopilot if production hasn't started yet."
-            : "Production mode updated. Completed assets are preserved.",
+    if (!project) return;
+    const projectId = project.id;
+    modeTargetRef.current = { id: projectId, mode };
+    setProblem("");
+    cache.setQueryData<Project>(["project", projectId, connection.token], (old) =>
+      old ? { ...old, mode } : old,
+    );
+    if (modeRunningRef.current) return;
+    modeRunningRef.current = true;
+    try {
+      let lastMode = mode;
+      let latestRevision = project.revision;
+      let latestUpdated: Project | undefined;
+      while (modeTargetRef.current && modeTargetRef.current.id === projectId) {
+        const targetMode = modeTargetRef.current.mode;
+        modeTargetRef.current = null;
+        lastMode = targetMode;
+        const fresh = cache.getQueryData<Project>(["project", projectId, connection.token]);
+        if (fresh?.revision && fresh.revision > latestRevision) {
+          latestRevision = fresh.revision;
+        }
+        const updated = await request<Project>(
+          "/api/projects/" + projectId,
+          { revision: latestRevision, mode: targetMode },
+          "PATCH",
+        );
+        latestRevision = updated.revision;
+        latestUpdated = updated;
+        const queuedNext = modeTargetRef.current as { id: string; mode: Mode } | null;
+        const newerPending =
+          queuedNext && queuedNext.id === projectId
+            ? queuedNext.mode
+            : null;
+        cache.setQueryData<Project>(
+          ["project", projectId, connection.token],
+          newerPending ? { ...updated, mode: newerPending } : updated,
+        );
+      }
+      await Promise.allSettled([
+        cache.invalidateQueries({ queryKey: ["performance", projectId] }),
+        cache.invalidateQueries({ queryKey: ["autopilot-readiness", projectId] }),
+        cache.invalidateQueries({ queryKey: ["bootstrap"] }),
+      ]);
+      const hasBusyJobs = jobs.some(
+        (j) =>
+          j.project_id === projectId &&
+          ["queued", "running", "submitted", "reconciling"].includes(j.status),
       );
+      const needsWork =
+        !!latestUpdated &&
+        (!latestUpdated.scenes.length
+          ? !!latestUpdated.brief.trim()
+          : latestUpdated.scenes.some(
+              (s) =>
+                !s.body?.disabled &&
+                (!s.selected_video_id || s.video_current === false || !s.selected_image_id || s.image_current === false),
+            ) || !latestUpdated.timeline?.clips?.length);
+      if (lastMode === "automatic" && !hasBusyJobs && needsWork) {
+        void launchAutopilotStart(projectId);
+      } else {
+        notify(
+          lastMode === "manual"
+            ? "Manual mode: active work can finish; new automatic jobs will wait."
+            : lastMode === "automatic"
+              ? "Autopilot mode active."
+              : "Production mode updated. Completed assets are preserved.",
+        );
+      }
+    } catch (e) {
+      await refresh();
+      setProblem((e as Error).message);
+    } finally {
+      modeRunningRef.current = false;
+    }
   }
   function addScene(){
     if(!project)return;
@@ -738,7 +838,7 @@ function Studio() {
     if (scope === "all" && !project.scenes.length) {
       if (project.mode === "automatic") {
         await act(
-          () => request(`/api/projects/${project.id}/autopilot/start`, {}),
+          () => request(`/api/projects/${project.id}/autopilot/start`, { auto_prepare: true }),
           "Autopilot started. Follow progress in Activity.",
         );
         return;
@@ -753,7 +853,7 @@ function Studio() {
       await act(
         () =>
           request(`/api/projects/${project.id}/plan`, {
-            model: project.settings.llm,
+            model: project.settings.llm || "auto",
             scene_count: project.settings.scene_count || 4,
             auto_apply: false,
             auto_continue: false,
@@ -935,7 +1035,14 @@ function Studio() {
               ) : page === "Overview" ? (
                 <>
                   <StudioHome returning={!!savedProjects.length||!!shows.length} progress={tutorialProgress!}
-                    onTutorial={() => go(TUTORIAL_PAGE)} onCreate={openNewProject} onShot={openFirstShot}>
+                    onTutorial={() => go(TUTORIAL_PAGE)} onCreate={openNewProject} onShot={openFirstShot}
+                    onQuickAutopilot={(brief, shape, length) =>
+                      connected
+                        ? quickAutopilot(brief, shape, length)
+                        : withStudio(() => void quickAutopilot(brief, shape, length))
+                    }
+                    quickDisabled={!connected}
+                    quickBusy={busy || !!autopilotLaunchingId}>
                   {data && <section className="home-library" aria-labelledby="saved-projects-heading">
                     <div className="home-library-head">
                       <h2 id="saved-projects-heading">Saved projects <span>{savedProjects.length+shows.length}</span></h2>
@@ -1169,7 +1276,76 @@ function Studio() {
                       ))}
                     </div>
                   </div>
-                  <ProjectStatus project={project} jobs={jobs} act={act} />
+                  <ProjectStatus
+                    project={project}
+                    jobs={jobs}
+                    act={act}
+                    preparing={autopilotLaunchingId === project.id}
+                    page={page}
+                    go={go}
+                    busy={busy}
+                    canPlan={!!data?.services.ollama.connected && data.services.ollama.models.some(m=>!m.remote_host)}
+                    openScene={(sceneId, targetPage, assetId) => {
+                      choose(project.id, targetPage, {
+                        page: targetPage,
+                        label: "Review scene",
+                        sceneId,
+                        assetId,
+                      });
+                    }}
+                    exportPreview={(() => {
+                      if (project.mode !== "automatic" || !data?.assets?.length) return undefined;
+                      const latestExport = data.assets
+                        .filter(
+                          (a: any) =>
+                            a.project_id === project.id &&
+                            a.kind === "export" &&
+                            !a.metadata?.is_editing_preview &&
+                            (!a.metadata?.timeline_revision ||
+                              a.metadata.timeline_revision === project.timeline?.revision),
+                        )
+                        .sort((a: any, b: any) => (b.created || 0) - (a.created || 0))[0];
+                      if (!latestExport) return undefined;
+                      return (
+                        <div className="autopilot-export-hero">
+                          <Media asset={latestExport} controls />
+                          <div className="button-row">
+                            <button
+                              type="button"
+                              className="button primary"
+                              disabled={busy}
+                              onClick={() =>
+                                act(async () => {
+                                  const r = await request(`/api/assets/${latestExport.id}/download-ticket`, {});
+                                  const link = document.createElement("a");
+                                  link.href = connection.url + r.url;
+                                  link.referrerPolicy = "no-referrer";
+                                  document.body.append(link);
+                                  link.click();
+                                  link.remove();
+                                }, "Download requested.")
+                              }
+                            >
+                              Download MP4
+                            </button>
+                            <button
+                              type="button"
+                              className="button"
+                              disabled={busy}
+                              onClick={() =>
+                                act(
+                                  () => request(`/api/assets/${latestExport.id}/reveal`, {}),
+                                  "Opened the saved video in its folder.",
+                                )
+                              }
+                            >
+                              Show in folder
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  />
                   <ProductionNavigator projectId={project.id} choose={choose}/>
                   <ProjectSteps project={project} page={page} go={go} />
                   {page === "Timeline" && (
@@ -1204,6 +1380,7 @@ function Studio() {
                     go={go}
                     act={act}
                     busy={busy}
+                    preparing={autopilotLaunchingId === project.id}
                   />
                   {page === "Storyboard" && (
                     <StoryGuide project={project} go={go} act={act} />
@@ -1254,7 +1431,9 @@ function Studio() {
                             <p>
                               {page === "Storyboard"
                                 ? "Shape the story. Refine every frame."
-                                : "Create photos or clips, compare their versions, and choose what to use."}
+                                : page === "Image Studio"
+                                  ? "Create or choose a starting photo for each scene."
+                                  : "Animate your chosen starting photos into moving clips."}
                             </p>
                           </div>
                           <Button onClick={addScene} disabled={busy}>
@@ -1272,108 +1451,183 @@ function Studio() {
                               const video = s.assets.find(
                                 (a) => a.id === s.selected_video_id,
                               );
-                              const job = jobs.find(
+                              const activeJob = jobs.find(
                                 (j) =>
                                   j.scene_id === s.id &&
-                                  !["superseded", "cancelled"].includes(
-                                    j.status,
-                                  ),
+                                  ["queued", "running", "submitted", "reconciling"].includes(j.status),
                               );
+                              const job =
+                                activeJob ||
+                                jobs.find(
+                                  (j) =>
+                                    j.scene_id === s.id &&
+                                    !["superseded", "cancelled"].includes(
+                                      j.status,
+                                    ),
+                                );
+                              const liveJobLabel = activeJob
+                                ? `${activeJob.kind === "image" ? "Photo" : activeJob.kind === "video" ? "Clip" : activeJob.kind === "qa" ? "QA" : "Task"} ${
+                                    activeJob.status === "queued"
+                                      ? "queued"
+                                      : activeJob.progress > 0
+                                        ? `${Math.round(activeJob.progress * 100)}%`
+                                        : short(activeJob.status).toLowerCase()
+                                  }`
+                                : null;
+                              const activePct =
+                                activeJob && activeJob.status !== "queued"
+                                  ? Math.min(100, Math.max(4, Math.round((activeJob.progress || 0) * 100)))
+                                  : 0;
                               return (
-                                <button
+                                <article
                                   className={`scene-card ${selected === s.id ? "selected" : ""}`}
                                   key={s.id}
-                                  onClick={() => { setTaskTarget(undefined); setSelected(s.id); }}
                                 >
-                                  <div className="scene-poster">
-                                    {page === "Video Studio" && video ? (
-                                      <Media asset={video} />
-                                    ) : image ? (
-                                      <Media asset={image} />
-                                    ) : (
-                                      <div
-                                        className={`scene-sketch sketch-${index % 4}`}
-                                      >
-                                        <span>
-                                          SCENE{" "}
-                                          {String(index + 1).padStart(2, "0")}
-                                        </span>
-                                        <Clapperboard size={31} />
-                                        <div className="sketch-orb" />
-                                      </div>
-                                    )}
-                                    <span className="scene-number">
-                                      {String(index + 1).padStart(2, "0")}
-                                    </span>
-                                    <span className="scene-duration">
-                                      <Clock size={11} />
-                                      {s.body.duration || 3}s
-                                    </span>
-                                    <div className="scene-overlay">
-                                      <span>
-                                        <Edit3 size={14} />
-                                        Direct scene
+                                  <button
+                                    type="button"
+                                    className="scene-card-select"
+                                    onClick={() => { setTaskTarget(undefined); setSelected(s.id); }}
+                                  >
+                                    <div className="scene-poster">
+                                      {page === "Video Studio" && video ? (
+                                        <Media asset={video} />
+                                      ) : image ? (
+                                        <Media asset={image} />
+                                      ) : (
+                                        <div
+                                          className={`scene-sketch sketch-${index % 4}`}
+                                        >
+                                          <span>
+                                            SCENE{" "}
+                                            {String(index + 1).padStart(2, "0")}
+                                          </span>
+                                          <Clapperboard size={31} />
+                                          <div className="sketch-orb" />
+                                        </div>
+                                      )}
+                                      <span className="scene-number">
+                                        {String(index + 1).padStart(2, "0")}
                                       </span>
+                                      <span className="scene-duration">
+                                        <Clock size={11} />
+                                        {s.body.duration || 3}s
+                                      </span>
+                                      <div className="scene-overlay">
+                                        <span>
+                                          <Edit3 size={14} />
+                                          Direct scene
+                                        </span>
+                                      </div>
+                                      {activeJob && (
+                                        <div className="scene-progress-track" aria-hidden="true">
+                                          <div
+                                            className={"scene-progress-fill" + (activeJob.status === "queued" ? " queued" : "")}
+                                            style={{ width: activeJob.status === "queued" ? "100%" : `${activePct}%` }}
+                                          />
+                                        </div>
+                                      )}
                                     </div>
-                                  </div>
-                                  <div className="scene-card-body">
-                                    <div className="scene-title-row">
-                                      <h3>{s.title}</h3>
-                                      <ChevronRight size={17} />
-                                    </div>
-                                    <p>
-                                      {s.body.summary ||
-                                        "A new scene, waiting for your direction."}
-                                    </p>
-                                    <div className="scene-card-footer">
-                                      <Badge
-                                        tone={
-                                          video
-                                            ? "green"
-                                            : image
+                                    <div className="scene-card-body">
+                                      <div className="scene-title-row">
+                                        <h3>{s.title}</h3>
+                                        <ChevronRight size={17} />
+                                      </div>
+                                      <p>
+                                        {s.body.summary ||
+                                          "A new scene, waiting for your direction."}
+                                      </p>
+                                      <div className="scene-card-footer">
+                                        <Badge
+                                          tone={
+                                            activeJob
                                               ? "cyan"
-                                              : job?.status === "failed"
-                                                ? "red"
-                                                : ""
+                                              : video
+                                                ? "green"
+                                                : image
+                                                  ? "cyan"
+                                                  : job?.status === "failed"
+                                                    ? "red"
+                                                    : ""
+                                          }
+                                        >
+                                          {liveJobLabel
+                                            ? liveJobLabel
+                                            : s.body.disabled
+                                              ? "Excluded"
+                                              : video
+                                                ? s.selected_video_id &&
+                                                  s.video_current === false
+                                                  ? "Clip needs updating"
+                                                  : video.approved
+                                                    ? "Clip ready"
+                                                    : "Review clip"
+                                                : image
+                                                  ? s.selected_image_id &&
+                                                    s.image_current === false
+                                                    ? "Photo needs updating"
+                                                    : image.approved
+                                                      ? "Photo ready"
+                                                      : "Choose a photo"
+                                                  : job
+                                                    ? short(job.status)
+                                                    : "Not started"}
+                                        </Badge>
+                                        <span>
+                                          {
+                                            s.assets.filter(
+                                              (a) => a.kind === "image",
+                                            ).length
+                                          }{" "}
+                                          photos ·{" "}
+                                          {
+                                            s.assets.filter(
+                                              (a) => a.kind === "video",
+                                            ).length
+                                          }{" "}
+                                          clips
+                                        </span>
+                                      </div>
+                                    </div>
+                                  </button>
+                                  <div className="scene-card-actions">
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        act(
+                                          () =>
+                                            request(`/api/scenes/${s.id}`, {
+                                              revision: s.revision,
+                                              body: { ...s.body, disabled: !s.body.disabled },
+                                            }, "PATCH"),
+                                          s.body.disabled ? `${s.title} included in video.` : `${s.title} excluded from video.`,
+                                        )
+                                      }
+                                    >
+                                      {s.body.disabled ? "Include" : "Exclude"}
+                                    </button>
+                                    {!activeJob && job?.status === "failed" && (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          act(
+                                            () =>
+                                              request(
+                                                `/api/jobs/${job.id}/retry`,
+                                                project.mode === "automatic" ? { continue_autopilot: true } : {},
+                                              ),
+                                            project.mode === "automatic"
+                                              ? `Retrying ${s.title} and continuing Autopilot.`
+                                              : `Retrying ${s.title}.`,
+                                          )
                                         }
                                       >
-                                        {s.body.disabled
-                                          ? "Excluded"
-                                          : video
-                                            ? s.selected_video_id &&
-                                              s.video_current === false
-                                              ? "Clip needs updating"
-                                              : video.approved
-                                                ? "Clip ready"
-                                                : "Review clip"
-                                            : image
-                                              ? s.selected_image_id &&
-                                                s.image_current === false
-                                                ? "Photo needs updating"
-                                                : image.approved
-                                                  ? "Photo ready"
-                                                  : "Choose a photo"
-                                              : job
-                                                ? short(job.status)
-                                                : "Not started"}
-                                      </Badge>
-                                      <span>
-                                        {
-                                          s.assets.filter(
-                                            (a) => a.kind === "image",
-                                          ).length
-                                        }{" "}
-                                        photos ·{" "}
-                                        {
-                                          s.assets.filter(
-                                            (a) => a.kind === "video",
-                                          ).length
-                                        }{" "}
-                                        clips
-                                      </span>
-                                    </div>
+                                        Retry
+                                      </button>
+                                    )}
                                   </div>
-                                </button>
+                                </article>
                               );
                             })}
                           </div>
@@ -1442,16 +1696,20 @@ function Studio() {
         {toast && (
           <motion.div
             className="toast"
-            role="status"
+            role={toast.tone === "warning" || toast.tone === "error" ? "alert" : "status"}
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
           >
-            <Check size={17} />
-            <span>{toast}</span>
+            {toast.tone === "warning" || toast.tone === "error" ? (
+              <CircleAlert size={17} aria-hidden="true" />
+            ) : (
+              <Check size={17} aria-hidden="true" />
+            )}
+            <span>{toast.text}</span>
             <button
               aria-label="Dismiss notification"
-              onClick={() => setToast("")}
+              onClick={() => setToast(null)}
             >
               <X size={15} />
             </button>
@@ -2137,7 +2395,7 @@ function DirectorPage({
   }, [project.mode, project.scenes.length]);
   const [allowOperations, setAllowOperations] = useState(false);
   const [model, setModel] = useState(
-    project.settings.llm || models.find((m) => !m.remote_host)?.name || "",
+    project.settings.llm || "auto",
   );
   const [count, setCount] = useState(project.settings.scene_count || 4);
   const canAutoContinue =
@@ -2243,8 +2501,8 @@ function DirectorPage({
               value={model}
               onChange={(e) => setModel(e.target.value)}
             >
-              <option value="">Select an installed model</option>
-              {models.map((m) => (
+              <option value="auto">Auto — most efficient fit</option>
+              {models.filter((m) => !m.remote_host && !m.remote_model).map((m) => (
                 <option key={m.name} value={m.name}>
                   {m.name}
                 </option>
@@ -2254,7 +2512,7 @@ function DirectorPage({
               type="submit"
               aria-label="Send to Director"
               primary
-              disabled={featurePhase < 3 || !model || !text}
+              disabled={featurePhase < 3 || (!model && !models.length) || !text}
             >
               <ArrowUp size={17} />
             </Button>
@@ -2283,17 +2541,18 @@ function DirectorPage({
         </label>
         <Button
           primary
-          disabled={featurePhase < 3 || !model}
+          disabled={featurePhase < 3 || (!model && !models.length)}
           onClick={() =>
             act(
               () =>
                 canAutoContinue
                   ? request(`/api/projects/${project.id}/autopilot/start`, {
-                      model,
+                      model: model || "auto",
                       scene_count: count,
+                      auto_prepare: true,
                     })
                   : request(`/api/projects/${project.id}/plan`, {
-                      model,
+                      model: model || "auto",
                       scene_count: count,
                       auto_apply: false,
                       auto_continue: false,

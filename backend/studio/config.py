@@ -19,6 +19,13 @@ DEFAULTS = {
     'vram_reserve_mb': 1800, 'memory_profile': 'conservative', 'disk_reserve_gb': 5,
     'pages_url': 'https://rorrimaesu.github.io/sceneflow-ai-studio/',
     'desktop_notifications': False,
+    'default_mode': 'hybrid',
+    'default_llm': 'auto',
+    'default_image_workflow': 'auto',
+    'default_video_workflow': 'auto',
+    'default_qa_model': 'auto',
+    'default_qa_enabled': False,
+    'default_voice': 'Ryan',
 }
 SETTINGS_FILE = ROOT / 'config' / 'settings.json'
 settings = {**DEFAULTS, **(json.loads(SETTINGS_FILE.read_text(encoding='utf-8-sig')) if SETTINGS_FILE.exists() else {})}

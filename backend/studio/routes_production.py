@@ -26,6 +26,11 @@ class ProductionInput(BaseModel):
 class AutopilotStartInput(BaseModel):
     model:str|None=Field(default=None,min_length=1,max_length=200)
     scene_count:int|None=Field(default=None,ge=1,le=40)
+    auto_prepare:bool=False
+
+
+class AutopilotRecoverInput(BaseModel):
+    step_down:bool=False
 
 
 @router.get('/autopilot/readiness')
@@ -61,7 +66,79 @@ async def autopilot_start(identifier:str,body:AutopilotStartInput|None=None,sess
         identifier,
         model=body.model if body else None,
         scene_count=body.scene_count if body else None,
+        auto_prepare=body.auto_prepare if body else False,
     )
+
+
+@router.post('/projects/{identifier}/autopilot/retry-failed')
+async def autopilot_retry_failed(identifier:str,body:AutopilotRecoverInput|None=None,session=Depends(require_session)):
+    from .autopilot import apply_step_down_preset,clear_run_reason,start_autopilot,unresolved_scene_issues
+    from .exports import queue_export
+    project=db.project(identifier)
+    if project['mode']!='automatic':
+        raise ValueError('Switch this project to Autopilot mode before retrying automatically.')
+    stepped=apply_step_down_preset(identifier) if (body and body.step_down) else None
+    clear_run_reason(identifier)
+    retried=[]
+    if not project['scenes']:
+        failed_plan=db.one("SELECT id FROM jobs WHERE project_id=? AND kind='plan' AND status='failed' ORDER BY created DESC LIMIT 1",(identifier,))
+        if failed_plan:
+            return await start_autopilot(identifier,auto_prepare=True)
+    failed_scenes,_=unresolved_scene_issues(identifier)
+    if stepped:
+        for item in failed_scenes:
+            latest=db.one("SELECT id FROM jobs WHERE project_id=? AND scene_id=? AND status='failed' AND kind IN ('image','video','qa') ORDER BY created DESC LIMIT 1",(identifier,item['scene_id']))
+            if latest:
+                update_job(latest['id'],'superseded',error='Replaced with lighter resolution retry.',finished=now())
+    else:
+        for item in failed_scenes:
+            latest=db.one("SELECT * FROM jobs WHERE project_id=? AND scene_id=? AND status='failed' AND kind IN ('image','video','qa') ORDER BY created DESC LIMIT 1",(identifier,item['scene_id']))
+            if latest:
+                frozen=json.loads(latest['snapshot']);frozen.update(manual_override=True,manual_requested_at=now())
+                queued=queue_snapshot(latest['kind'],frozen,automatic=latest['kind']!='qa',force=True,priority=20)
+                retried.append(queued['id'])
+    failed_export=db.one("SELECT * FROM jobs WHERE project_id=? AND kind='export' AND status='failed' ORDER BY created DESC LIMIT 1",(identifier,))
+    if failed_export and not db.one("SELECT 1 FROM jobs WHERE project_id=? AND kind='export' AND status IN ('queued','running','completed') AND created>?",(identifier,failed_export['created'])):
+        queued=queue_export(identifier,automatic=True)
+        retried.append(queued['id'])
+    started=await start_autopilot(identifier,auto_prepare=True)
+    return {'retried':retried,'stepped_down':stepped,**started}
+
+
+@router.post('/projects/{identifier}/autopilot/restart-comfy')
+async def autopilot_restart_comfy(identifier:str,body:AutopilotRecoverInput|None=None,session=Depends(require_session)):
+    from .autopilot import restart_comfy_and_resume
+    return await restart_comfy_and_resume(identifier,step_down=bool(body and body.step_down))
+
+
+@router.post('/studio/free-gpu')
+async def free_studio_gpu(session=Depends(require_session)):
+    from .resources import resources
+    active_gpu=db.one("SELECT id,kind FROM jobs WHERE kind IN ('image','video','plan','director','qa','outline','script') AND status IN ('running','submitted','reconciling') LIMIT 1")
+    if active_gpu:
+        raise HTTPException(409,'Wait for the active Studio AI task to finish before clearing cached GPU weights.')
+    freed_comfy=False
+    busy_comfy=False
+    resident_ollama=[]
+    async with httpx.AsyncClient(timeout=6,trust_env=False) as client:
+        try:
+            q=await client.get(settings['comfy_url']+'/queue')
+            if q.status_code==200:
+                qdata=q.json()
+                if qdata.get('queue_running') or qdata.get('queue_pending'):
+                    busy_comfy=True
+                else:
+                    r=await client.post(settings['comfy_url']+'/free',json={'unload_models':True,'free_memory':True})
+                    freed_comfy=r.status_code==200
+        except httpx.HTTPError:
+            pass
+        try:
+            ps=await client.get(settings['ollama_url']+'/api/ps')
+            if ps.status_code==200:
+                resident_ollama=[m.get('name') for m in ps.json().get('models',[]) if m.get('name')]
+        except httpx.HTTPError:
+            pass
+    return {'freed_comfy':freed_comfy,'busy_comfy':busy_comfy,'resident_ollama':resident_ollama,'gpu':resources().get('gpu')}
 
 
 @router.get('/workflows')
@@ -152,10 +229,18 @@ async def retry(identifier:str,values:dict|None=None,session=Depends(require_ses
         raise HTTPException(409,'The original submission is uncertain. Review backend queue/history and explicitly confirm before retrying.')
     if job['status'] not in ['failed','cancelled','needs_attention']:
         raise HTTPException(409,'Only failed, cancelled, or explicitly reviewed uncertain jobs can be retried.')
-    from .autopilot import clear_run_reason
+    from .autopilot import clear_run_reason, start_autopilot
     clear_run_reason(job['project_id'])
     frozen=json.loads(job['snapshot']);frozen.update(manual_override=True,manual_requested_at=now())
-    return queue_snapshot(job['kind'],frozen,force=True,priority=30)
+    project=db.project(job['project_id'])
+    want_auto=bool((values or {}).get('continue_autopilot') and project['mode']=='automatic')
+    if want_auto and job['kind']=='plan' and not project['scenes']:
+        return await start_autopilot(project['id'],auto_prepare=True)
+    queued=queue_snapshot(job['kind'],frozen,automatic=want_auto and job['kind'] in ('image','video','export'),force=True,priority=30)
+    if want_auto:
+        pause(project['id'],False)
+        db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?',(project['id'],))
+    return queued
 
 
 @router.post('/jobs/{identifier}/cancel')
