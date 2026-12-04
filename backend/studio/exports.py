@@ -22,7 +22,9 @@ def rebuild_timeline(project_id,partial=False,preview=False):
         if not asset:
             raise ValueError('A selected take no longer belongs to its scene.')
         metadata=json.loads(asset['metadata'])
-        clips.append({'id':uid(),'scene_id':scene['id'],'asset_id':asset['id'],'trim_in':0,'trim_out':metadata['duration'],'speed':1,'volume':1,'mute':False,'transition':'inherit'})
+        scene_trans=scene['body'].get('transition')
+        clip_trans=scene_trans if scene_trans in ('fade','fade_black','dissolve') else 'inherit'
+        clips.append({'id':uid(),'scene_id':scene['id'],'asset_id':asset['id'],'trim_in':0,'trim_out':metadata['duration'],'speed':1,'volume':1,'mute':False,'transition':clip_trans})
         if not metadata.get('audio_streams') and asset['job_id']:
             audio=db.one("SELECT id FROM assets WHERE job_id=? AND scene_id=? AND kind='audio' ORDER BY created LIMIT 1",(asset['job_id'],scene['id']))
             if audio:clips[-1]['audio_asset_id']=audio['id']
@@ -35,7 +37,7 @@ def rebuild_timeline(project_id,partial=False,preview=False):
     return save_timeline(project_id,timeline['revision'],clips,timeline.get('audio',[]),settings,automatic=True)
 
 
-def save_timeline(project_id,revision,clips,audio,settings,automatic=False,on_save=None):
+def save_timeline(project_id,revision,clips,audio,settings,automatic=False,on_save=None,keep_manual_edit=False):
     if not 0 < len(clips) <= 200:
         raise ValueError('A timeline needs between one and 200 clips.')
     if len({c.get('id') for c in clips})!=len(clips) or any(not isinstance(c.get('id'),str) for c in clips):
@@ -94,12 +96,60 @@ def save_timeline(project_id,revision,clips,audio,settings,automatic=False,on_sa
         con.execute('CREATE TABLE IF NOT EXISTS timeline_revisions(project_id TEXT,revision INTEGER,body TEXT,created REAL,PRIMARY KEY(project_id,revision))')
         previous=con.execute('SELECT body FROM timelines WHERE project_id=?',(project_id,)).fetchone()
         old=json.loads(previous['body'])
-        body['settings']={**settings,'manual_edit':False if automatic else bool(old['settings'].get('manual_edit') or old['clips']!=clips)}
+        if keep_manual_edit:
+            body['settings']={**settings,'manual_edit':bool(old['settings'].get('manual_edit',False))}
+        else:
+            body['settings']={**settings,'manual_edit':False if automatic else bool(old['settings'].get('manual_edit') or old['clips']!=clips)}
         con.execute('INSERT OR IGNORE INTO timeline_revisions VALUES(?,?,?,?)',(project_id,revision,previous['body'],now()))
         con.execute('INSERT INTO timeline_revisions VALUES(?,?,?,?)',(project_id,revision+1,encode(body),now()))
         con.execute('UPDATE timelines SET revision=revision+1,body=?,updated=? WHERE project_id=?',(encode(body),now(),project_id))
     db.event('timeline.updated',{'project_id':project_id,'revision':revision+1})
     return {**body,'revision':revision+1}
+
+
+def sync_timeline_clips(project_id):
+    """Replace stale scene video takes inside a manually customized timeline without discarding user edits."""
+    project=db.project(project_id)
+    timeline=project['timeline']
+    scenes_by_id={s['id']:s for s in project['scenes'] if not s['body'].get('disabled') and s['selected_video_id']}
+    updated=[]
+    seen_scenes=set()
+    changed=False
+    for clip in timeline.get('clips',[]):
+        scene=scenes_by_id.get(clip.get('scene_id'))
+        if not scene:
+            updated.append(clip)
+            continue
+        seen_scenes.add(scene['id'])
+        target_id=scene['selected_video_id']
+        if clip.get('asset_id')!=target_id:
+            asset=db.one("SELECT * FROM assets WHERE id=? AND scene_id=? AND kind='video'",(target_id,scene['id']))
+            if asset:
+                meta=json.loads(asset['metadata'])
+                new_dur=float(meta.get('duration',3))
+                old_span=float(clip.get('trim_out',new_dur))-float(clip.get('trim_in',0))
+                next_clip={**clip,'asset_id':asset['id'],'trim_in':0,'trim_out':min(new_dur,max(0.1,old_span))}
+                if not meta.get('audio_streams') and asset['job_id']:
+                    sidecar=db.one("SELECT id FROM assets WHERE job_id=? AND scene_id=? AND kind='audio' ORDER BY created LIMIT 1",(asset['job_id'],scene['id']))
+                    if sidecar:next_clip['audio_asset_id']=sidecar['id']
+                    else:next_clip.pop('audio_asset_id',None)
+                else:
+                    next_clip.pop('audio_asset_id',None)
+                updated.append(next_clip)
+                changed=True
+                continue
+        updated.append(clip)
+    for scene in project['scenes']:
+        if scene['id'] in scenes_by_id and scene['id'] not in seen_scenes:
+            asset=db.one("SELECT * FROM assets WHERE id=? AND scene_id=? AND kind='video'",(scene['selected_video_id'],scene['id']))
+            if asset:
+                meta=json.loads(asset['metadata'])
+                trans=scene['body'].get('transition')
+                updated.append({'id':uid(),'scene_id':scene['id'],'asset_id':asset['id'],'trim_in':0,'trim_out':meta['duration'],'speed':1,'volume':1,'mute':False,'transition':trans if trans in ('fade','fade_black','dissolve') else 'inherit'})
+                changed=True
+    if not changed:
+        return timeline
+    return save_timeline(project_id,timeline['revision'],updated,timeline.get('audio',[]),{**timeline['settings'],'partial':False},keep_manual_edit=True)
 
 
 def saved_export_edit(project_id, store, *, include_media=False):

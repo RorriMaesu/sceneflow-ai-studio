@@ -19,8 +19,16 @@ export interface NewVideoOptions {
   plan: boolean;
   chain_style_reference?: boolean;
   auto_audio?: boolean;
+  auto_captions?: boolean;
   reference?: File;
+  references?: File[];
 }
+
+const BRIEF_TEMPLATES = [
+  { label: "Rainy midnight pier", brief: "A glowing brass lantern sways on a quiet wooden pier during gentle midnight rain, mist drifting over dark harbor reflections." },
+  { label: "Cozy coffee morning", brief: "Golden sunrise spills across a quiet oak cafe counter as warm steam spirals above a fresh cup of espresso." },
+  { label: "Minimalist showcase", brief: "Studio-lit sleek wireless headphones rotating on dark brushed slate with subtle rim lighting and crisp shadows." },
+];
 
 type Model = { name: string; remote_host?: string; remote_model?: string };
 const formats: Record<string, string> = { landscape: "Wide", portrait: "Vertical", square: "Square" };
@@ -55,21 +63,39 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
   const recommendedLlm = defaultsData?.recommended?.llm || localModels[0]?.name || "";
   const completionModels: Model[] = defaultsData?.choices?.llm?.length ? defaultsData.choices.llm : localModels;
   const audioQualified = !!(defaultsData?.audio_packs?.["voices-small"]?.qualified || defaultsData?.audio_packs?.music?.qualified);
+  const voicesQualified = !!defaultsData?.audio_packs?.["voices-small"]?.qualified;
   const defaultConfiguredLlm = defaultsData?.settings?.default_llm || "auto";
   const defaultConfiguredMode: Mode = defaultsData?.settings?.default_mode || "hybrid";
+  const defaultChainStyle = !!defaultsData?.settings?.default_chain_style_reference;
+  const defaultAutoAudio = defaultsData?.settings?.default_auto_audio !== false;
+  const defaultAutoCaptions = defaultsData?.settings?.default_auto_captions !== false;
   const empty: NewVideoOptions = {
     purpose: "short", title: "", brief: "", length: 15, shape: "landscape",
     mode: defaultConfiguredMode, model: defaultConfiguredLlm, plan: true,
+    chain_style_reference: defaultChainStyle,
+    auto_audio: defaultAutoAudio,
+    auto_captions: defaultAutoCaptions,
   };
   const draft = useRecoverableDraft("new-video", empty, 0, v =>
     typeof v?.title === "string" && typeof v?.brief === "string" && Object.hasOwn(modes, v.mode));
   const form = draft.value;
   useEffect(() => {
-    if (!defaultsData?.settings?.default_mode || draft.dirty || form.request_id) return;
-    if (form.mode !== defaultConfiguredMode) {
-      draft.adopt({ ...empty, mode: defaultConfiguredMode }, 0);
+    if (!defaultsData?.settings || draft.dirty || form.request_id) return;
+    if (
+      form.mode !== defaultConfiguredMode ||
+      form.chain_style_reference !== defaultChainStyle ||
+      form.auto_audio !== defaultAutoAudio ||
+      form.auto_captions !== defaultAutoCaptions
+    ) {
+      draft.adopt({
+        ...empty,
+        mode: defaultConfiguredMode,
+        chain_style_reference: defaultChainStyle,
+        auto_audio: defaultAutoAudio,
+        auto_captions: defaultAutoCaptions,
+      }, 0);
     }
-  }, [defaultConfiguredMode]);
+  }, [defaultConfiguredMode, defaultChainStyle, defaultAutoAudio, defaultAutoCaptions]);
   const short = !form.purpose || form.purpose === "short";
   const hasAnyModel = completionModels.length > 0;
   const model =
@@ -83,6 +109,7 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
   const readiness = useQuery<{
     ready: boolean;
     comfy_can_start?: boolean;
+    models_download_bytes?: number | null;
     storage_can_recommend?: boolean;
     blockers: { id: string; label: string; detail: string }[];
     warnings: { id: string; label: string; detail: string }[];
@@ -102,7 +129,7 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
     refetchOnWindowFocus: false,
   });
   const briefLimit = short ? 29000 : 12000;
-  const [reference, setReference] = useState<File>();
+  const [references, setReferences] = useState<File[]>([]);
   const fileField = useRef<HTMLInputElement>(null);
   const [error, setError] = useState("");
   const [failed, setFailed] = useState(false);
@@ -133,7 +160,7 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
   function change<K extends keyof NewVideoOptions>(key: K, value: NewVideoOptions[K]) {
     setError("");
     setFailed(false);
-    if (key === "purpose") setReference(undefined);
+    if (key === "purpose") setReferences([]);
     draft.setValue(previous => ({ ...previous, request_id: previous.request_id || crypto.randomUUID(), [key]: value }));
   }
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -153,7 +180,9 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
     try {
       const result = await create({
         ...form, request_id: requestId, title: resolvedTitle, brief: form.brief.trim(),
-        model, plan: planning, reference: short ? reference : undefined,
+        model, plan: planning,
+        reference: short ? references[0] : undefined,
+        references: short && references.length ? references : undefined,
       });
       if (!result) {
         setFailed(true);
@@ -188,6 +217,15 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
             <textarea rows={3} required={planning} maxLength={briefLimit} value={form.brief} onChange={e => change("brief", e.target.value)}
               placeholder="A train arrives at an empty platform just before midnight." />
           </label>
+          {short && (
+            <div className="quick-starters" aria-label="Sample prompts">
+              {BRIEF_TEMPLATES.map(tpl => (
+                <button key={tpl.label} type="button" className="quick-starter-chip" onClick={() => change("brief", tpl.brief)}>
+                  {tpl.label}
+                </button>
+              ))}
+            </div>
+          )}
           {short ? <>
             <div className="entry-modes">
               <span className="entry-mode-label">Production workflow</span>
@@ -208,8 +246,52 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
               </div>
               <small id="entry-mode-hint">{modeHints[form.mode]}</small>
             </div>
+            {isAutopilot && (
+              <div className="entry-autopilot-toggles">
+                <label className="check-label entry-wide">
+                  <input
+                    type="checkbox"
+                    checked={!!form.chain_style_reference}
+                    onChange={e => change("chain_style_reference", e.target.checked)}
+                  />
+                  <span>
+                    Keep consistent look across scenes
+                    <small>Uses Scene 1&apos;s generated photo as reference for scenes 2+ (when no custom picture is chosen).</small>
+                  </span>
+                </label>
+                <label className="check-label entry-wide">
+                  <input
+                    type="checkbox"
+                    disabled={!audioQualified}
+                    checked={audioQualified && form.auto_audio !== false}
+                    onChange={e => change("auto_audio", e.target.checked)}
+                  />
+                  <span>
+                    Include AI narration &amp; music automatically
+                    <small>
+                      {audioQualified
+                        ? "Queues voiceover lines and ducked background music from your qualified audio packs."
+                        : "Set up Voices or Music in Setup & downloads first to unlock automatic audio."}
+                    </small>
+                  </span>
+                </label>
+                {voicesQualified && form.auto_audio !== false && (
+                  <label className="check-label entry-wide">
+                    <input
+                      type="checkbox"
+                      checked={form.auto_captions !== false}
+                      onChange={e => change("auto_captions", e.target.checked)}
+                    />
+                    <span>
+                      Include synced MP4 subtitles
+                      <small>Builds subtitle timings automatically from generated voiceover lines.</small>
+                    </span>
+                  </label>
+                )}
+              </div>
+            )}
             <details className="entry-options">
-              <summary><Settings2 size={17} aria-hidden="true" /><span>Format and options<small>{formats[form.shape]} · {form.length} seconds{resolvedModelName ? ` · ${model === "auto" ? `Auto (${resolvedModelName})` : model}` : ""}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
+              <summary><Settings2 size={17} aria-hidden="true" /><span>Format and options<small>{formats[form.shape]} · {form.length} seconds{resolvedModelName ? ` · ${model === "auto" ? `Auto (${resolvedModelName})` : model}` : ""}{references.length ? ` · ${references.length} ref photo${references.length > 1 ? "s" : ""}` : ""}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
               <div className="entry-fields">
                 <label>Planning length
                   <select value={form.length} onChange={e => change("length", Number(e.target.value))}>
@@ -221,9 +303,9 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
                     {Object.entries(formats).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
                   </select>
                 </label>
-                <label className="entry-wide">Reference picture <small>(optional)</small>
-                  <input ref={fileField} type="file" accept="image/png,image/jpeg,image/webp" onChange={e => setReference(e.target.files?.[0])} />
-                  <small>Choose the file again if you close this form.</small>
+                <label className="entry-wide">Reference pictures <small>(optional · up to 3)</small>
+                  <input ref={fileField} type="file" multiple accept="image/png,image/jpeg,image/webp" onChange={e => setReferences(Array.from(e.target.files || []).slice(0, 3))} />
+                  <small>{references.length ? `${references.map(f => f.name).join(", ")}` : "Choose images again if you close this form."}</small>
                 </label>
                 {hasAnyModel && <label className="entry-wide">Story planning model
                   <select value={model} onChange={e => change("model", e.target.value)}>
@@ -234,37 +316,6 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
                   </select>
                   <small>Image, video, QA, and voice defaults can be customized anytime in Settings.</small>
                 </label>}
-                {isAutopilot && (
-                  <>
-                    <label className="check-label entry-wide">
-                      <input
-                        type="checkbox"
-                        checked={!!form.chain_style_reference}
-                        onChange={e => change("chain_style_reference", e.target.checked)}
-                      />
-                      <span>
-                        Keep consistent look across scenes
-                        <small>Uses Scene 1&apos;s generated photo as reference for scenes 2+ (when no custom picture is chosen).</small>
-                      </span>
-                    </label>
-                    <label className="check-label entry-wide">
-                      <input
-                        type="checkbox"
-                        disabled={!audioQualified}
-                        checked={audioQualified && !!form.auto_audio}
-                        onChange={e => change("auto_audio", e.target.checked)}
-                      />
-                      <span>
-                        Include AI narration &amp; music automatically
-                        <small>
-                          {audioQualified
-                            ? "Queues voiceover lines and background score from your qualified audio packs."
-                            : "Run a quick Voice or Music sample test in Setup first to unlock automatic audio."}
-                        </small>
-                      </span>
-                    </label>
-                  </>
-                )}
               </div>
             </details>
             {hasAnyModel ? <label className="check-label entry-plan">
@@ -292,6 +343,7 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
               const autoStartable =
                 !readiness.data.ready &&
                 readiness.data.comfy_can_start &&
+                !(readiness.data.models_download_bytes && readiness.data.models_download_bytes > 0) &&
                 readiness.data.blockers.every(b => b.id === "engine" || b.id === "models");
               return (
                 <div className={"entry-readiness " + (readiness.data.ready || autoStartable ? "ready" : "blocked")} role={readiness.data.ready || autoStartable ? "status" : "alert"}>
@@ -305,11 +357,6 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
                 </div>
               );
             })()}
-            {isAutopilot && (
-              <p className="entry-note">
-                Autopilot assembles finished clips into an MP4 automatically. To include AI narration or background music, open <strong>Voices, music &amp; sound</strong> on Story after sound tools are enabled in Setup.
-              </p>
-            )}
           </> : <p className="entry-note">{form.purpose === "music_video" ? "You’ll open an edit where you can add your song. Sequences inside it can use Assisted or Autopilot mode." : "You’ll start with a production plan and add episodes or chapters as you go. Each sequence can run in Autopilot or Assisted mode."}</p>}
           {(error || failed) && <p className="entry-error" role="alert">{error || problem || "Studio could not create this production. Your draft is still here."}</p>}
           <div className="entry-submit">
@@ -336,7 +383,7 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
         </div>}
         {draft.dirty && <button type="button" className="entry-reset" disabled={locked} onClick={() => {
           draft.discard();
-          setReference(undefined);
+          setReferences([]);
           if (fileField.current) fileField.current.value = "";
           setConfirmClose(false);
           setError("");

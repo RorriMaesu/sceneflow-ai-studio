@@ -1,4 +1,5 @@
 """Optional local vision review. Scores are advisory, not calibrated probabilities."""
+from contextlib import suppress
 import asyncio
 import base64
 import copy
@@ -382,7 +383,8 @@ async def execute(job,snapshot):
             result=consistent_review(result,snapshot['qa_policy'])
             db.execute('INSERT INTO qa VALUES(?,?,?,?,?)',(uid(),asset['id'],snapshot['model'],encode(result),now()))
         finally:
-            await unload(client,snapshot['model'])
+            with suppress(Exception):
+                await unload(client,snapshot['model'])
         update_job(job['id'],'completed',progress=1,finished=now(),error=None)
         await apply_result(asset,job,snapshot,result)
         db.event('qa.completed',{'project_id':asset['project_id'],'asset_id':asset['id']})

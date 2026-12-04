@@ -270,7 +270,12 @@ async def model_defaults_summary():
             'default_qa_model': settings.get('default_qa_model', 'auto'),
             'default_qa_enabled': bool(settings.get('default_qa_enabled', False)),
             'default_voice': settings.get('default_voice', 'Ryan'),
+            'default_chain_style_reference': bool(settings.get('default_chain_style_reference', False)),
+            'default_auto_audio': bool(settings.get('default_auto_audio', True)),
+            'default_auto_captions': bool(settings.get('default_auto_captions', True)),
+            'default_step_down_on_oom': bool(settings.get('default_step_down_on_oom', True)),
         },
+        'reference_workflow_ready': any(w.get('id') == 'qwen-image-21-reference' and w.get('status') == 'ready' for w in img_wfs),
         'recommended': {
             'llm': best_llm['name'] if best_llm else None,
             'image_workflow': best_img['id'] if best_img else 'qwen-image-21',

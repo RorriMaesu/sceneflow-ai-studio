@@ -6,7 +6,7 @@ import "./comfy-setup.css";
 type FileChoice = { name: string; group: string; bytes: number; path: string; on_disk: boolean; incomplete?: boolean; installed: boolean | null; url: string };
 type Engine = {
   connected: boolean; address: string; version?: string; installation: string | null; model_folder: string | null;
-  can_start: boolean; folder_unavailable?: boolean; models: FileChoice[]; download_bytes: number | null;
+  can_start: boolean; folder_unavailable?: boolean; models: FileChoice[]; download_bytes: number | null; disk_download_bytes?: number | null;
   catalog_bytes: number; free_bytes: number | null; portable_guide: string;
 };
 const gb = (n: number) => (n / 1e9).toLocaleString(undefined, { maximumFractionDigits: 1 }) + " GB";
@@ -82,9 +82,9 @@ export function ComfySetup({ initial, onChange, allowModelDownload = true }: { i
         <button type="submit" className="button" disabled={!!busy}>Connect</button>
       </form>
     </details>
-    <details open={allowModelDownload && data.connected && missing.length > 0 || undefined}>
+    <details open={allowModelDownload && ((data.connected && missing.length > 0) || (data.disk_download_bytes || 0) > 0) || undefined}>
       <summary>{data.connected && missing.length === 0 ? "View the installed model files" : "Find model files for this shot"}</summary>
-      {data.download_bytes === null ? <p>The full set is {gb(data.catalog_bytes)}. Connect ComfyUI to check which files it can already use.</p>
+      {data.download_bytes === null ? <p>{(data.disk_download_bytes || 0) > 0 ? <>About <strong>{gb(data.disk_download_bytes!)}</strong> of required model files are missing on disk. </> : <>The full set is {gb(data.catalog_bytes)}. </>}Connect ComfyUI to verify which files it can load.</p>
         : data.download_bytes > 0 ? <p>Missing from this setup: <strong>{gb(data.download_bytes)}</strong>. {allowModelDownload ? "Each link opens the publisher’s file page." : "These files require a supported graphics card."}</p>
         : <p>{missing.length ? "The files appear to be on this drive. Refresh ComfyUI after any running jobs finish, then check again." : "ComfyUI lists every model file used by this shot."}</p>}
       {data.model_folder && <p>Model folder <strong>{data.model_folder}</strong>{data.free_bytes !== null && <> · {gb(data.free_bytes)} free</>}</p>}

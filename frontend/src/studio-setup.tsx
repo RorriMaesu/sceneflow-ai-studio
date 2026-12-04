@@ -1,15 +1,22 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { request, useConnection } from "./api";
 import "./setup.css";
 import { AppUpdates } from "./app-updates";
+import { ComfySetup } from "./comfy-setup";
 
 const size = (n: number) => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.ceil(n / 1e6)} MB`;
 const labels: Record<string, string> = { models: "Creation tools", cache: "Temporary files", images: "Pictures", videos: "Video clips", music: "Music", speech: "Speech", effects: "Sound effects", exports: "Finished videos", backups: "Backups" };
 const states: Record<string, string> = { needs_download: "1 · Download files", needs_runtime: "2 · Finish program setup", needs_test: "3 · Run a sample", setup_required: "Setup required", storage_missing: "Reconnect drive", ready: "Ready on this PC" };
 
 export function StudioSetup({ act, done, onFirstShot, returnToShot }: { act: any; done?: () => void; onFirstShot: () => void; returnToShot: boolean }) {
+  const cache = useQueryClient();
   const query = useQuery({ queryKey: ["studio-setup"], queryFn: () => request("/api/setup"), refetchInterval: 3000 });
+  const pullQuery = useQuery<{ status: string; model: string; detail: string; progress: number; completed: number; total: number; error: string | null }>({
+    queryKey: ["ollama-pull"],
+    queryFn: () => request("/api/language-models/pull"),
+    refetchInterval: q => q.state.data?.status === "downloading" ? 1500 : false,
+  });
   const [busy, setBusy] = useState(false);
   const [toolQuote,setToolQuote]=useState<any>();
   const [quote, setQuote] = useState<any>();
@@ -91,11 +98,49 @@ export function StudioSetup({ act, done, onFirstShot, returnToShot }: { act: any
       <div><h3>Original AI footage</h3><p>Check this PC’s graphics card and models, then generate a short shot you can edit.</p></div>
       <button type="button" className="button" onClick={onFirstShot}>Make an AI shot</button>
     </section>
-    <details className="panel settings-panel">
-      <summary>AI tools on this computer (optional)</summary>
-      <p>You can learn, edit and export the practice film with the Windows installation. Connect these tools when you want to create original material.</p>
-      <p><strong>ComfyUI</strong> for images and motion · {data.services.comfy.connected ? "Connected" : "Offline"}</p>
-      <p><strong>Ollama</strong> for story suggestions · {data.services.ollama.connected ? "Connected" : "Offline"}</p>
+    <details className="panel settings-panel" open={!data.services.comfy.connected || !data.services.ollama.connected || !data.services.ollama.models?.length || undefined}>
+      <summary>AI engines &amp; models (ComfyUI + Ollama)</summary>
+      <p>Connect ComfyUI for images and motion, and Ollama for automatic scene planning. Both stay 100% local on your computer.</p>
+      <ComfySetup onChange={() => { void query.refetch(); void cache.invalidateQueries({ queryKey: ["autopilot-readiness"] }); void cache.invalidateQueries({ queryKey: ["models"] }); }} />
+      <div className="setup-tool">
+        <div>
+          <h4>Ollama story planner &amp; quality helper</h4>
+          <span className="badge">{data.services.ollama.connected ? `${data.services.ollama.models?.length || 0} installed` : "Offline"}</span>
+        </div>
+        <p>
+          {data.services.ollama.connected
+            ? (data.services.ollama.models?.length
+              ? `Ready with ${data.services.ollama.models.map((m: any) => m.name).slice(0, 4).join(", ")}.`
+              : "Ollama is running, but no local story model is installed yet.")
+            : "Start Ollama on this PC so Autopilot can turn your short prompt into scenes automatically."}
+        </p>
+        <div className="button-row">
+          {!data.services.ollama.connected && (
+            <button type="button" className="button primary" disabled={busy} onClick={() => run(async () => {
+              const res = await request("/api/setup/ollama/start", {});
+              await cache.invalidateQueries({ queryKey: ["bootstrap"] });
+              await cache.invalidateQueries({ queryKey: ["autopilot-readiness"] });
+              return res;
+            }, "Ollama start requested.")}>Start Ollama</button>
+          )}
+          {!data.services.ollama.models?.length && pullQuery.data?.status !== "downloading" && (
+            <button type="button" className="button primary" disabled={busy} onClick={() => run(async () => {
+              const res = await request("/api/language-models/pull", { model: "qwen3.5:4b" });
+              await pullQuery.refetch();
+              return res;
+            }, "Downloading recommended local planner (qwen3.5:4b)…")}>Download recommended planner (qwen3.5:4b)</button>
+          )}
+        </div>
+        {pullQuery.data && pullQuery.data.status !== "idle" && (
+          <div className="comfy-review">
+            <p role="status">{pullQuery.data.detail} {pullQuery.data.total > 0 ? `(${Math.round((pullQuery.data.progress || 0) * 100)}% · ${size(pullQuery.data.completed)} / ${size(pullQuery.data.total)})` : ""}</p>
+            {pullQuery.data.status === "downloading" && (
+              <progress value={pullQuery.data.progress || 0} max={1} aria-label="Ollama model download progress" />
+            )}
+            {pullQuery.data.error && <p role="alert">{pullQuery.data.error}</p>}
+          </div>
+        )}
+      </div>
       {data.memory_manager?.active && <p role="status">A creation task is using the graphics card. Other requests will wait for a safe turn.</p>}
     </details>
     <details className="panel settings-panel">

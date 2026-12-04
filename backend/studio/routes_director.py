@@ -1,14 +1,19 @@
+import asyncio
 import json
-
+import re
+import httpx
 from fastapi import APIRouter,Depends,HTTPException
 from pydantic import BaseModel,ConfigDict,Field
 
+from .config import settings
 from .director import apply_proposal,context,llm_models,migrate
 from .production import pause,produce,queue_snapshot
 from .security import require_session
 from .store import db,encode,now,uid
 
 router=APIRouter(prefix='/api')
+_pull_state={'status':'idle','model':'','detail':'','progress':0.0,'completed':0,'total':0,'error':None}
+_pull_task=None
 
 
 class RequestAI(BaseModel):
@@ -22,12 +27,69 @@ class RequestAI(BaseModel):
     allow_operations:bool=False
 
 
+class PullModelInput(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    model:str=Field(default='qwen3.5:4b',min_length=1,max_length=120)
+
+
 @router.get('/language-models')
 async def language_models(session=Depends(require_session)):
     try:
         return await llm_models()
     except Exception:
         raise HTTPException(503,'Ollama is unavailable. Start the local service and refresh the model list.')
+
+
+@router.post('/setup/ollama/start')
+async def start_ollama(session=Depends(require_session)):
+    from .autopilot import start_ollama_service
+    return await start_ollama_service()
+
+
+@router.get('/language-models/pull')
+async def pull_language_model_status(session=Depends(require_session)):
+    return dict(_pull_state)
+
+
+async def _run_pull(model:str):
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(3600,connect=15),trust_env=False) as client:
+            async with client.stream('POST',settings['ollama_url']+'/api/pull',json={'model':model,'stream':True}) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line:continue
+                    chunk=json.loads(line)
+                    total=int(chunk.get('total') or 0)
+                    done=int(chunk.get('completed') or 0)
+                    status_text=str(chunk.get('status') or 'Downloading...')
+                    _pull_state.update(
+                        detail=status_text,
+                        completed=done,
+                        total=total,
+                        progress=round(done/total,4) if total>0 else _pull_state['progress'],
+                    )
+        _pull_state.update(status='completed',progress=1.0,detail=f'Installed {model} on this PC.',error=None)
+    except Exception as exc:
+        _pull_state.update(status='failed',error=str(exc)[:300],detail='Could not install Ollama model.')
+
+
+@router.post('/language-models/pull')
+async def pull_language_model(body:PullModelInput|None=None,session=Depends(require_session)):
+    global _pull_task
+    from .autopilot import _local_ollama_base, _ollama_online, start_ollama_service
+    model=((body.model if body else '') or 'qwen3.5:4b').strip()
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}',model) or model.endswith('-cloud') or ':cloud' in model:
+        raise ValueError('Choose a local open-weight Ollama model tag (for example qwen3.5:4b). Cloud tags are disabled.')
+    if _pull_state['status']=='downloading' and _pull_task and not _pull_task.done():
+        if _pull_state['model']==model:
+            return dict(_pull_state)
+        raise ValueError(f"Already downloading {_pull_state['model']}. Wait for it to finish first.")
+    base=_local_ollama_base()
+    if base and not await _ollama_online(base):
+        await start_ollama_service(wait_seconds=6)
+    _pull_state.update(status='downloading',model=model,detail=f'Starting download of {model}…',progress=0.0,completed=0,total=0,error=None)
+    _pull_task=asyncio.create_task(_run_pull(model))
+    return dict(_pull_state)
 
 
 def queue_ai(identifier,body,kind,*,auto_model_fallback=False):

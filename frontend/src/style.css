@@ -3394,3 +3394,11 @@ input[type="checkbox"] {
 }
 .director-context p,.director-intro p,.director-answer p,.director-privacy,.scene-card-body p { font-size:14px; }
 .release-label { color:#a3a9ba; }
+.entry-autopilot-toggles {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid #35374a;
+  border-radius: 10px;
+  background: #171824;
+}

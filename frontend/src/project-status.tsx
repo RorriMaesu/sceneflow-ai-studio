@@ -139,14 +139,28 @@ export function ProjectStatus({
 
   const freeStudioGpu = () =>
     act(async () => {
-      const res = await request<{ freed_comfy?: boolean; resident_ollama?: string[]; gpu?: { free?: number } }>("/api/studio/free-gpu", {});
+      const res = await request<{ freed_comfy?: boolean; freed_ollama?: string[]; resident_ollama?: string[]; gpu?: { free?: number } }>("/api/studio/free-gpu", { include_ollama: true });
       await cache.invalidateQueries({ queryKey: ["autopilot-readiness", project.id] });
       return res;
-    }, "Requested idle Studio GPU cache cleanup.");
+    }, "Cleared idle Studio GPU memory.");
 
+  const stopAutopilot = () =>
+    act(async () => {
+      const res = await request<{ cancelled_queued?: number }>(`/api/projects/${project.id}/autopilot/stop`, {});
+      await Promise.allSettled([
+        cache.invalidateQueries({ queryKey: ["performance", project.id] }),
+        cache.invalidateQueries({ queryKey: ["autopilot-readiness", project.id] }),
+      ]);
+      return res;
+    }, "Autopilot stopped and queued tasks cleared.");
+
+  const projWidth = Number(project.settings?.width || 640);
+  const projHeight = Number(project.settings?.height || 352);
+  const lighterTargetLabel =
+    projWidth < projHeight ? "256×448 · 12 steps" : projWidth === projHeight ? "320×320 · 12 steps" : "512×288";
   const canStepDown =
-    Number(project.settings?.width || 640) > 512 ||
-    Number(project.settings?.height || 352) > 448 ||
+    projWidth > 512 ||
+    projHeight > 448 ||
     Number(project.settings?.image_steps || 20) > 12;
   const waitingOnGpu =
     isAutopilot &&
@@ -164,6 +178,29 @@ export function ProjectStatus({
       return res;
     }, "ComfyUI launch requested. Workflows will refresh when connected.");
 
+  const startOllama = () =>
+    act(async () => {
+      const res = await request("/api/setup/ollama/start", {});
+      await Promise.allSettled([
+        readiness.refetch(),
+        cache.invalidateQueries({ queryKey: ["bootstrap"] }),
+        cache.invalidateQueries({ queryKey: ["model-defaults"] }),
+      ]);
+      return res;
+    }, "Ollama startup requested.");
+
+  const pullStarterLlm = () =>
+    act(async () => {
+      const res = await request("/api/language-models/pull", { model: "qwen3.5:4b" });
+      await Promise.allSettled([
+        cache.invalidateQueries({ queryKey: ["ollama-pull"] }),
+        readiness.refetch(),
+        cache.invalidateQueries({ queryKey: ["bootstrap"] }),
+        cache.invalidateQueries({ queryKey: ["model-defaults"] }),
+      ]);
+      return res;
+    }, "Downloading local starter planner (qwen3.5:4b)…");
+
   const useRecommendedFolder = () =>
     act(async () => {
       await request("/api/setup/folders/recommended", {});
@@ -176,6 +213,7 @@ export function ProjectStatus({
     next.actionKind === "start_autopilot" &&
     readiness.data?.ready === false &&
     !!readiness.data?.comfy_can_start &&
+    !(readiness.data?.models_download_bytes && readiness.data.models_download_bytes > 0) &&
     !!readiness.data?.blockers?.length &&
     readiness.data.blockers.every((b) => b.id === "engine" || b.id === "models");
   const readinessLoading =
@@ -193,9 +231,27 @@ export function ProjectStatus({
     isAutopilot &&
     !state.active &&
     !state.comfyCrashed &&
+    !state.needsAttention &&
     !state.failedJob &&
     !state.qaIssue &&
     next.actionKind === "start_autopilot";
+  const showResumePause =
+    showButton &&
+    !showStartAutopilot &&
+    !state.failedJob &&
+    !state.comfyCrashed &&
+    !state.needsAttention;
+  const showStopAutopilot =
+    isAutopilot &&
+    (!!state.active || state.hasQueued || !!state.failedJob || !!state.comfyCrashed);
+  const activePhase = result.data?.active_phase?.phase as string | undefined;
+  const estRemainingSec = result.data?.estimated_remaining_seconds as number | null | undefined;
+  const etaLabel =
+    typeof estRemainingSec === "number" && estRemainingSec > 0
+      ? estRemainingSec >= 90
+        ? `~${Math.ceil(estRemainingSec / 60)} min left`
+        : `~${estRemainingSec}s left`
+      : null;
   const showReadinessDetails =
     showStartAutopilot &&
     !preparing &&
@@ -215,6 +271,8 @@ export function ProjectStatus({
         <div className="autopilot-status-head">
           <strong role="status">{state.label}</strong>
           {stage && <span className="autopilot-stage-pill">{stage.label}</span>}
+          {state.active && activePhase && <span className="autopilot-stage-pill">{activePhase}</span>}
+          {isAutopilot && etaLabel && !exportReady && <span className="autopilot-stage-pill">{etaLabel}</span>}
         </div>
         <p>{state.detail}</p>
         {result.isError && (
@@ -240,12 +298,28 @@ export function ProjectStatus({
                 disabled={busy}
                 onClick={() => restartComfy(true)}
               >
-                Restart lighter (512p)
+                Restart lighter ({lighterTargetLabel})
               </button>
             )}
           </>
         )}
-        {isAutopilot && !state.comfyCrashed && state.failedJob && (
+        {isAutopilot && !state.comfyCrashed && state.needsAttention && (
+          <>
+            <button
+              className="button primary"
+              disabled={busy}
+              onClick={() => retryFailed(false)}
+            >
+              Recover &amp; resume Autopilot
+            </button>
+            {go && (
+              <button className="button" disabled={busy} onClick={() => go("Generation Queue")}>
+                Open Activity
+              </button>
+            )}
+          </>
+        )}
+        {isAutopilot && !state.comfyCrashed && !state.needsAttention && state.failedJob && (
           <>
             <button
               className="button primary"
@@ -260,7 +334,7 @@ export function ProjectStatus({
                 disabled={busy}
                 onClick={() => retryFailed(true)}
               >
-                Retry lighter (512p)
+                Retry lighter ({lighterTargetLabel})
               </button>
             )}
           </>
@@ -320,7 +394,7 @@ export function ProjectStatus({
             Open Edit to save or discard
           </button>
         )}
-        {showButton && (
+        {showResumePause && (
           <button
             className="button"
             disabled={state.paused === null || result.isError || busy}
@@ -348,6 +422,16 @@ export function ProjectStatus({
                 ? "Resume Autopilot"
                 : "Resume production"
               : "Pause after current task"}
+          </button>
+        )}
+        {showStopAutopilot && (
+          <button
+            type="button"
+            className="button"
+            disabled={busy}
+            onClick={stopAutopilot}
+          >
+            Stop Autopilot
           </button>
         )}
         {isAutopilot && (
@@ -393,6 +477,14 @@ export function ProjectStatus({
                 {item.action === "start_comfy" ? (
                   <button type="button" className="button primary" disabled={busy} onClick={startComfy}>
                     Start ComfyUI
+                  </button>
+                ) : item.action === "start_ollama" ? (
+                  <button type="button" className="button primary" disabled={busy} onClick={startOllama}>
+                    Start Ollama
+                  </button>
+                ) : item.action === "models" && item.id === "planning" && readiness.data?.ollama_models_empty ? (
+                  <button type="button" className="button primary" disabled={busy} onClick={pullStarterLlm}>
+                    Download starter planner (qwen3.5:4b)
                   </button>
                 ) : item.action && go && ACTION_PAGES[item.action] && ACTION_PAGES[item.action] !== page ? (
                   <button type="button" className="button" onClick={() => go(ACTION_PAGES[item.action!])}>

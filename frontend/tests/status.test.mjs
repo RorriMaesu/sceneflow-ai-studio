@@ -59,4 +59,12 @@ test('autopilot status reports run reasons, wait reasons, unresolved failures ac
   const draftBlocked=productionState(clipReadyAuto,[],{paused:0,auto_run:1},null,null,false,'timeline');
   assert.equal(draftBlocked.label,'Saved edit changes waiting');
   assert.equal(draftBlocked.blockingDraft,'timeline');
+
+  // Needs attention flag, audio task labels, and offline missing model bytes are surfaced cleanly.
+  const attnState=productionState(auto,[{id:'na1',project_id:'p',status:'needs_attention',error:'Lost track'}],{paused:0,auto_run:1});
+  assert.equal(attnState.needsAttention,true);
+  const audioState=productionState(auto,[{id:'au1',project_id:'p',scene_id:'s1',kind:'music',status:'running',progress:0.4}],{paused:0,auto_run:1});
+  assert.equal(audioState.label,'Creating background score');
+  const weightsMissing=productionState({...auto,scenes:[],timeline:{clips:[]}},[],{paused:1,auto_run:0},null,{ready:false,comfy_can_start:true,models_download_bytes:5e9,blockers:[{id:'models',detail:'Missing weights.'}]});
+  assert.equal(weightsMissing.label,'Setup needed before Autopilot can run');
 });

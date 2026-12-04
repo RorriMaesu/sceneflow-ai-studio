@@ -1,6 +1,13 @@
-import { useState, type FormEvent, type ReactNode } from "react";
-import { ArrowRight, Clapperboard, GraduationCap, Play, Sparkles, WandSparkles } from "lucide-react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { ArrowRight, Clapperboard, GraduationCap, ImagePlus, Play, Sparkles, WandSparkles, X } from "lucide-react";
 import "./studio-home.css";
+
+const QUICK_STARTERS = [
+  { label: "Rainy pier lantern", text: "A warm brass lantern swaying on a quiet wooden pier during gentle midnight rain, soft reflections across dark ripples" },
+  { label: "Morning coffee studio", text: "Sunlight streaming across a wooden cafe table as steam curls up from a ceramic espresso cup in slow motion" },
+  { label: "Neon street runner", text: "A hooded courier pausing beneath glowing neon signs in a misty futuristic alley before stepping into motion" },
+  { label: "Cozy forest cottage", text: "Warm amber light glowing inside a moss-roofed storybook cottage surrounded by drifting fireflies at twilight" },
+];
 
 interface HomeProps {
   returning: boolean;
@@ -8,7 +15,9 @@ interface HomeProps {
   onTutorial: () => void;
   onShot: () => void;
   onCreate: () => void;
-  onQuickAutopilot?: (brief: string, shape: string, length: number) => unknown;
+  onSetup?: () => void;
+  setupWarning?: string;
+  onQuickAutopilot?: (brief: string, shape: string, length: number, references?: File[]) => unknown;
   quickDisabled?: boolean;
   quickBusy?: boolean;
   children: ReactNode;
@@ -20,6 +29,8 @@ export function StudioHome({
   onTutorial,
   onShot,
   onCreate,
+  onSetup,
+  setupWarning,
   onQuickAutopilot,
   quickDisabled,
   quickBusy,
@@ -28,6 +39,8 @@ export function StudioHome({
   const [quickBrief, setQuickBrief] = useState("");
   const [quickShape, setQuickShape] = useState("landscape");
   const [quickLength, setQuickLength] = useState(15);
+  const [quickRefs, setQuickRefs] = useState<File[]>([]);
+  const refInput = useRef<HTMLInputElement>(null);
   const inProgress = progress.started && !progress.completed;
   const tutorialAction = progress.completed ? "Open tutorial" : inProgress ? "Resume tutorial" : "Start tutorial";
 
@@ -35,15 +48,24 @@ export function StudioHome({
     event.preventDefault();
     const cleaned = quickBrief.trim();
     if (!cleaned || !onQuickAutopilot || quickDisabled || quickBusy) return;
-    const created = await onQuickAutopilot(cleaned, quickShape, quickLength);
-    if (created) setQuickBrief("");
+    const created = await onQuickAutopilot(cleaned, quickShape, quickLength, quickRefs.length ? quickRefs : undefined);
+    if (created) {
+      setQuickBrief("");
+      setQuickRefs([]);
+      if (refInput.current) refInput.current.value = "";
+    }
   }
 
   const quickAutopilot = onQuickAutopilot ? (
     <form className="panel quick-autopilot-bar" onSubmit={submitQuick} aria-label="Quick Autopilot">
       <div className="quick-autopilot-copy">
         <strong><Sparkles size={16} aria-hidden="true" /> Quick Autopilot</strong>
-        <span>Type an idea and let Studio plan scenes, render photos &amp; clips, and export an MP4 automatically.</span>
+        <span>Type an idea and let Studio plan scenes, render photos &amp; clips, add audio, and export an MP4 automatically.</span>
+        {setupWarning && onSetup && (
+          <button type="button" className="quick-setup-pill" onClick={onSetup}>
+            {setupWarning}
+          </button>
+        )}
       </div>
       <div className="quick-autopilot-controls">
         <input
@@ -73,7 +95,23 @@ export function StudioHome({
         >
           <option value={15}>15s</option>
           <option value={30}>30s</option>
+          <option value={60}>60s</option>
         </select>
+        <label className="button quick-ref-picker" title="Optional character or style reference photos (up to 3)">
+          <ImagePlus size={15} aria-hidden="true" />
+          <span>{quickRefs.length ? `${quickRefs.length} ref` : "Photo"}</span>
+          <input
+            ref={refInput}
+            type="file"
+            multiple
+            accept="image/png,image/jpeg,image/webp"
+            disabled={quickDisabled || quickBusy}
+            onChange={(e) => {
+              const chosen = Array.from(e.target.files || []).slice(0, 3);
+              setQuickRefs(chosen);
+            }}
+          />
+        </label>
         <button
           type="submit"
           className="button primary"
@@ -82,6 +120,32 @@ export function StudioHome({
           {quickBusy ? "Starting…" : "Make video"}
           <ArrowRight size={15} aria-hidden="true" />
         </button>
+      </div>
+      <div className="quick-starters" aria-label="Starter ideas">
+        {QUICK_STARTERS.map((starter) => (
+          <button
+            key={starter.label}
+            type="button"
+            className="quick-starter-chip"
+            disabled={quickDisabled || quickBusy}
+            onClick={() => setQuickBrief(starter.text)}
+          >
+            {starter.label}
+          </button>
+        ))}
+        {quickRefs.length > 0 && (
+          <button
+            type="button"
+            className="quick-starter-chip"
+            disabled={quickDisabled || quickBusy}
+            onClick={() => {
+              setQuickRefs([]);
+              if (refInput.current) refInput.current.value = "";
+            }}
+          >
+            <X size={12} aria-hidden="true" /> Clear {quickRefs.length} photo{quickRefs.length > 1 ? "s" : ""}
+          </button>
+        )}
       </div>
     </form>
   ) : null;

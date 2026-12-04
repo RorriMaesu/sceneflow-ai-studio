@@ -12,7 +12,7 @@ from fastapi import APIRouter,Depends
 from .config import ROOT
 from .media import asset_path,executable,run_tool
 from .security import require_session
-from .store import db,uid
+from .store import db, now, uid
 
 router=APIRouter(prefix='/api')
 
@@ -28,19 +28,33 @@ def performance(store,project_id):
     for key,values in groups.items():
         kind,workflow,width,height,count=key
         rows.append({'kind':kind,'workflow':workflow,'width':width,'height':height,'steps' if kind=='image' else 'frames':count,'samples':len(values),'median_seconds':round(statistics.median(values),1),'min_seconds':round(min(values),1),'max_seconds':round(max(values),1)})
-    ranges=[];unknown=0
-    for job in store.all("SELECT kind,snapshot FROM jobs WHERE project_id=? AND status='queued' AND kind IN ('image','video')",(project_id,)):
+    ranges=[];unknown=0;est_remaining=0.0;any_est=False
+    medians={k:statistics.median(v) for k,v in groups.items()}
+    for job in store.all("SELECT kind,snapshot,status,started FROM jobs WHERE project_id=? AND status IN ('queued','running','submitted','reconciling') AND kind IN ('image','video')",(project_id,)):
         s=json.loads(job['snapshot']);key=(job['kind'],s.get('workflow_id'),s.get('width'),s.get('height'),s.get('image_steps') if job['kind']=='image' else s.get('frames'))
-        if key in groups:ranges.append((min(groups[key]),max(groups[key])))
-        else:unknown+=1
-    return {'presets':rows,'queued_observed_range_seconds':[round(sum(v[0] for v in ranges)),round(sum(v[1] for v in ranges))] if ranges else None,'unknown_jobs':unknown,'note':'Measured job elapsed time includes loading and collection. Estimates exclude active jobs, unmeasured presets, AI reviews, pauses and external work. Hardware load and restarts can change timing.'}
+        if job['status']=='queued':
+            if key in groups:ranges.append((min(groups[key]),max(groups[key])))
+            else:unknown+=1
+        if key in medians:
+            any_est=True
+            elapsed=(now()-job['started']) if job['started'] and job['status']!='queued' else 0.0
+            est_remaining+=max(1.0,medians[key]-elapsed)
+    return {
+        'presets':rows,
+        'queued_observed_range_seconds':[round(sum(v[0] for v in ranges)),round(sum(v[1] for v in ranges))] if ranges else None,
+        'unknown_jobs':unknown,
+        'estimated_remaining_seconds':round(est_remaining) if any_est else None,
+        'note':'Measured job elapsed time includes loading and collection. Estimates exclude active jobs, unmeasured presets, AI reviews, pauses and external work. Hardware load and restarts can change timing.',
+    }
 
 
 @router.get('/projects/{identifier}/performance')
 async def performance_report(identifier:str,session=Depends(require_session)):
     db.project(identifier)
-    from .production import state
-    return {**performance(db,identifier),'production':state(identifier),'run':db.one('SELECT * FROM production_runs WHERE project_id=?',(identifier,))}
+    from .production import dispatcher, state
+    active=db.one("SELECT id FROM jobs WHERE project_id=? AND status IN ('running','submitted','reconciling') LIMIT 1",(identifier,))
+    active_phase=dispatcher.active_phases.get(active['id']) if active else None
+    return {**performance(db,identifier),'active_phase':active_phase,'production':state(identifier),'run':db.one('SELECT * FROM production_runs WHERE project_id=?',(identifier,))}
 
 
 def waveform(asset):

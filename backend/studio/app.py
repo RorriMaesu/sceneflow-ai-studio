@@ -127,6 +127,12 @@ class SceneEdit(Strict):
     body: dict | None = None
 
 
+class DuplicateProjectInput(Strict):
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    mode: str | None = Field(default=None, pattern='^(manual|hybrid|automatic)$')
+    start_autopilot: bool = False
+
+
 @app.get('/api/health')
 async def health():
     return {'service': 'SceneFlow Studio Agent', 'version': VERSION, 'phase': PHASE, 'pairing_required': True,
@@ -198,6 +204,38 @@ async def create_project(body: ProjectInput, session=Depends(require_session)):
     return db.project(db.create_once(body.request_id, 'project', signature, create))
 
 
+@app.post('/api/projects/{identifier}/duplicate')
+async def duplicate_project(identifier: str, body: DuplicateProjectInput | None = None, session=Depends(require_session)):
+    from .media import add_asset, asset_path
+    src = db.project(identifier)
+    title = ((body.title if body else None) or f"{src['title']} (Variation)")[:160]
+    mode = (body.mode if body and body.mode else src['mode']) or 'automatic'
+    cloned_settings = {
+        k: v for k, v in src['settings'].items()
+        if k not in ('planning_approved', 'reference_asset_ids', 'paused', 'production_root')
+    }
+    cloned_settings.setdefault('auto_export', True)
+    created = db.create_project(title, src['brief'], mode=mode, settings=cloned_settings)
+    new_refs = []
+    for ref_id in src['settings'].get('reference_asset_ids', [])[:3]:
+        try:
+            ref_path = asset_path(ref_id)
+            copied = add_asset(created['id'], None, None, 'image', ref_path, extra={'provenance': 'cloned_reference'})
+            new_refs.append(copied['id'])
+        except Exception:
+            pass
+    if new_refs:
+        created = db.update_project(created['id'], created['revision'], {'settings': {'reference_asset_ids': new_refs}})
+    started = None
+    if body and body.start_autopilot and mode == 'automatic' and src['brief'].strip():
+        from .autopilot import start_autopilot
+        try:
+            started = await start_autopilot(created['id'], auto_prepare=True)
+        except Exception as exc:
+            started = {'started': False, 'error': str(exc)[:300]}
+    return {**db.project(created['id']), 'autopilot': started}
+
+
 @app.get('/api/projects/{identifier}')
 async def project(identifier: str, session=Depends(require_session)):
     from .production import current_source,current_video
@@ -236,7 +274,7 @@ async def edit_project(identifier: str, body: ProjectEdit, session=Depends(requi
         pause(identifier,True)
     elif body.mode=='automatic':
         from .adapters import registry
-        from .autopilot import clear_run_reason,queue_missing_automatic_qa,set_run_reason
+        from .autopilot import clear_run_reason,queue_automatic_audio,queue_missing_automatic_qa,set_run_reason
         from .production import Dispatcher,pause,produce,state
         released=db.execute("UPDATE jobs SET status='queued',error=NULL WHERE project_id=? AND status='awaiting_review'",(identifier,))
         control=state(identifier)
@@ -252,6 +290,7 @@ async def edit_project(identifier: str, body: ProjectEdit, session=Depends(requi
                     dispatcher=Dispatcher()
                     await dispatcher.reuse_completed(identifier)
                     await queue_missing_automatic_qa(identifier)
+                    await queue_automatic_audio(identifier)
                     produce(identifier,'all')
                     await dispatcher.maybe_export(identifier)
                     await dispatcher.maybe_partial(identifier)
@@ -321,12 +360,14 @@ async def update_settings(values: dict, session=Depends(require_session)):
     allowed_keys = {
         'comfy_url','ollama_url','vram_reserve_mb','disk_reserve_gb','memory_profile','desktop_notifications',
         'default_mode','default_llm','default_image_workflow','default_video_workflow','default_qa_model','default_qa_enabled','default_voice',
+        'default_chain_style_reference','default_auto_audio','default_auto_captions','default_step_down_on_oom',
     }
     if set(values)-allowed_keys:
         raise HTTPException(422,'Executable and storage paths are controlled by the local installation configuration.')
-    if 'desktop_notifications' in values and type(values['desktop_notifications']) is not bool:raise ValueError('Desktop notifications must be on or off.')
+    for bool_key in ('desktop_notifications','default_qa_enabled','default_chain_style_reference','default_auto_audio','default_auto_captions','default_step_down_on_oom'):
+        if bool_key in values and type(values[bool_key]) is not bool:
+            raise ValueError(f'{bool_key} must be on or off.')
     if 'default_mode' in values and values['default_mode'] not in ('hybrid','automatic','manual'):raise ValueError('Choose a supported default workflow mode.')
-    if 'default_qa_enabled' in values and type(values['default_qa_enabled']) is not bool:raise ValueError('Default AI quality control must be on or off.')
     for key in ('default_llm','default_qa_model'):
         if key in values:
             val = values[key]

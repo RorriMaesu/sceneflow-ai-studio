@@ -1,8 +1,15 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { request, useConnection } from "./api";
-import { requestSavedExport, useExportDraft } from "./export-drafts";
+import { requestSavedExport, saveAndExport, useExportDraft } from "./export-drafts";
 import type { Project, Job, Asset } from "./types";
+
+const EXPORT_PRESETS = [
+  { id: "hd16x9", label: "HD 16:9 (YouTube · 1920×1080)", width: 1920, height: 1080, fit: "pad" },
+  { id: "shorts9x16", label: "Vertical 9:16 (Shorts/TikTok · crop)", width: 1080, height: 1920, fit: "crop" },
+  { id: "square1x1", label: "Square 1:1 (Social · crop)", width: 1080, height: 1080, fit: "crop" },
+] as const;
+
 export function SaveVideoPage({
   project,
   jobs,
@@ -26,6 +33,11 @@ export function SaveVideoPage({
     queryFn: () => request(`/api/projects/${project.id}/exports?page=${page}`),
     refetchInterval: 4000,
   });
+  const captionsQuery = useQuery<any>({
+    queryKey: ["captions", project.id],
+    queryFn: () => request(`/api/projects/${project.id}/captions`),
+    staleTime: 10000,
+  });
   const draft = useExportDraft(project.id);
   const exports = jobs.filter(
     (j) => j.project_id === project.id && j.kind === "export" && !j.snapshot?.is_editing_preview,
@@ -41,6 +53,25 @@ export function SaveVideoPage({
     !waiting &&
     !submitting &&
     !busy;
+  const exportWithPreset = (preset: typeof EXPORT_PRESETS[number]) =>
+    act(async () => {
+      setSubmitting(true);
+      try {
+        if (draft) await saveAndExport(project.id);
+        const tl = project.timeline;
+        await request(`/api/projects/${project.id}/timeline`, {
+          revision: tl.revision,
+          clips: tl.clips,
+          audio: tl.audio || [],
+          settings: { ...tl.settings, width: preset.width, height: preset.height, fit: preset.fit },
+        }, "PATCH");
+        const r = await request<{ job_id: string }>(`/api/projects/${project.id}/export`, {});
+        setRequested(r.job_id);
+        history.refetch();
+      } finally {
+        setSubmitting(false);
+      }
+    }, `${preset.label} export requested.`);
   return (
     <section className="save-video-page">
       <div className="section-heading">
@@ -55,11 +86,31 @@ export function SaveVideoPage({
       {draft ? (
         <div className="draft-warning panel">
           <p>
-            Save or discard your {draft === "captions" ? "caption" : "timeline"} changes in Edit before creating the finished video.
+            You have unsaved {draft === "captions" ? "caption" : "timeline"} changes in Edit. Save them now to export directly, or open Edit to inspect them first.
           </p>
-          <button className="button primary" onClick={() => go("Timeline")}>
-            Return to my edit
-          </button>
+          <div className="button-row">
+            <button
+              className="button primary"
+              disabled={busy || submitting}
+              onClick={() =>
+                act(async () => {
+                  setSubmitting(true);
+                  try {
+                    const r = await saveAndExport(project.id);
+                    setRequested(r.job_id);
+                    history.refetch();
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }, "Edits saved and finished video export requested.")
+              }
+            >
+              {submitting ? "Saving & exporting…" : "Save edits & export MP4"}
+            </button>
+            <button className="button" onClick={() => go("Timeline")}>
+              Return to my edit
+            </button>
+          </div>
         </div>
       ) : !project.timeline?.clips?.length ? (
         <div className="panel">
@@ -80,26 +131,63 @@ export function SaveVideoPage({
               ? "No sound in this saved edit. Add music or voice in Edit if you want it."
               : "Sound is included according to your saved edit."}
           </p>
-          <button
-            className="button primary"
-            disabled={!canSave}
-            onClick={() =>
-              act(async () => {
-                setSubmitting(true);
-                try {
-                  const r = await requestSavedExport(project.id);
-                  setRequested(r.job_id);
-                  history.refetch();
-                } finally {
-                  setSubmitting(false);
+          <div className="button-row">
+            <button
+              className="button primary"
+              disabled={!canSave}
+              onClick={() =>
+                act(async () => {
+                  setSubmitting(true);
+                  try {
+                    const r = await requestSavedExport(project.id);
+                    setRequested(r.job_id);
+                    history.refetch();
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }, "Finished video requested. It will appear below when ready.")
+              }
+            >
+              {active || waiting || submitting
+                ? "Creating your video…"
+                : "Create finished video"}
+            </button>
+            {!!captionsQuery.data?.items?.length && (
+              <button
+                type="button"
+                className="button"
+                disabled={busy}
+                onClick={() =>
+                  act(async () => {
+                    const value = await request<{ text: string; filename: string }>(`/api/projects/${project.id}/captions/text?format=srt`);
+                    const url = URL.createObjectURL(new Blob([value.text], { type: "text/plain;charset=utf-8" }));
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = value.filename;
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  }, "Subtitle file (.srt) downloaded.")
                 }
-              }, "Finished video requested. It will appear below when ready.")
-            }
-          >
-            {active || waiting || submitting
-              ? "Creating your video…"
-              : "Create finished video"}
-          </button>
+              >
+                Download SRT subtitles
+              </button>
+            )}
+          </div>
+          {!active && !waiting && !submitting && (
+            <div className="button-row">
+              {EXPORT_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className="button"
+                  disabled={!canSave}
+                  onClick={() => exportWithPreset(preset)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
       {jobs.some(j=>j.project_id===project.id && j.kind==="export" && j.snapshot?.is_editing_preview && ["queued","running","submitted","reconciling"].includes(j.status)) && <p role="status">An editing preview is in progress. {active||waiting?"Your finished video has also been requested.":"Choose Create finished video to queue a final MP4."}</p>}

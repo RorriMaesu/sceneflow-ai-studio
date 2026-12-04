@@ -45,6 +45,7 @@ class Outline(BaseModel):
     model_config=ConfigDict(extra='forbid')
     synopsis:str=Field(max_length=2000)
     style_guide:str=Field(max_length=3000)
+    music_prompt:str=Field(default='',max_length=500)
     scenes:list[OutlineScene]=Field(min_length=1,max_length=40)
 
 
@@ -315,6 +316,9 @@ def impact(proposal):
 async def _generate_plan(client, model, project, snapshot, job):
     creative = snapshot['context']
     system = 'You are a practical film director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts and image-to-video motion prompts. Preserve character identity and style. Use one or two readable actions per shot, a locked camera unless requested, no unsupported transformations or camera cuts. Each duration must be between 1 and 5 seconds. Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
+    target_sec = project['settings'].get('target_seconds')
+    if target_sec:
+        system += f' Aim for approximately {int(round(float(target_sec)))} seconds total across all {snapshot["scene_count"]} scenes.'
     if project['settings'].get('auto_audio'):
         system += ' Include a short spoken narration line per scene (fits the scene duration, max 12 words) in narration and a cohesive instrumental soundtrack cue in music_prompt.'
     music_section = (creative.get('music') or {}).get('section')
@@ -328,15 +332,18 @@ async def _generate_plan(client, model, project, snapshot, job):
         if len(outline.scenes) != snapshot['scene_count']:
             raise ValueError('The model returned the wrong outline count. Request planning again.')
         detailed = []
+        batch_music = ''
         for start in range(0, len(outline.scenes), 4):
             batch = outline.scenes[start:start + 4]
             request = {'creative_context': creative, 'synopsis': outline.synopsis, 'style_guide': outline.style_guide, 'requested_scenes': [s.model_dump() for s in batch]}
             part = await structured(client, model, [{'role': 'system', 'content': system + ' Detail only the supplied requested_scenes, in the same order.'}, {'role': 'user', 'content': encode(request)}], StoryPlan)
             if len(part.scenes) != len(batch):
                 raise ValueError('A planning batch returned the wrong count. No partial plan was applied.')
+            if not batch_music and part.music_prompt.strip():
+                batch_music = part.music_prompt.strip()
             detailed.extend(part.scenes)
             db.execute('UPDATE jobs SET progress=? WHERE id=?', (len(detailed) / snapshot['scene_count'] * .9, job['id']))
-        plan = StoryPlan(title=project['title'], synopsis=outline.synopsis, style_guide=outline.style_guide, scenes=detailed)
+        plan = StoryPlan(title=project['title'], synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=(outline.music_prompt.strip() or batch_music), scenes=detailed)
     if len(plan.scenes) != snapshot['scene_count']:
         raise ValueError('The model returned the wrong number of scenes. No plan was committed.')
     proposal = add_proposal(project, job['id'], 'plan', plan.model_dump(), snapshot)
@@ -401,7 +408,7 @@ async def execute_ai(job,snapshot):
             try:
                 from . import comfy_setup
                 if (not registry.list() or not registry.info) and comfy_setup.is_starting():
-                    for _ in range(25):
+                    for _ in range(45):
                         try:
                             if await comfy_setup.probe(comfy_setup.local_address(settings['comfy_url'])):
                                 break
@@ -411,7 +418,13 @@ async def execute_ai(job,snapshot):
                             break
                         await asyncio.sleep(1)
                 if not registry.list():
-                    await registry.discover()
+                    try:
+                        await registry.discover()
+                    except httpx.HTTPError:
+                        if comfy_setup.is_starting():
+                            set_run_reason(project['id'],'Scenes are planned. Waiting for ComfyUI to finish starting before rendering.')
+                            return
+                        raise
                 elif not registry.info:
                     try:
                         await registry.discover()

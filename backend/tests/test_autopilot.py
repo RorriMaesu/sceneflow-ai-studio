@@ -754,3 +754,168 @@ def test_autopilot_chain_style_reference_links_scene1_photo(connected, tmp_path,
     s2_img_job = store.one("SELECT * FROM jobs WHERE scene_id=? AND kind='image' AND status='queued'", (s2['id'],))
     assert s2_img_job is not None
     assert json.loads(s2_img_job['snapshot'])['workflow_id'] == 'qwen-image-21-reference'
+
+
+def test_comfy_disk_bytes_and_ollama_pull_validation(connected, tmp_path, monkeypatch):
+    import importlib
+    client, headers, _ = connected
+    setup = importlib.import_module('studio.comfy_setup')
+
+    fake_comfy = tmp_path / 'ComfyUI'
+    (fake_comfy / 'models').mkdir(parents=True)
+    (fake_comfy / 'comfy').mkdir()
+    (fake_comfy / 'main.py').touch()
+    (fake_comfy / 'folder_paths.py').touch()
+    monkeypatch.setattr(setup, 'find_installation', lambda: fake_comfy)
+    monkeypatch.setattr(setup, 'probe', lambda _a: asyncio.sleep(0, result=None))
+
+    eng = asyncio.run(setup.engine_status())
+    assert eng['download_bytes'] is None
+    assert eng['disk_download_bytes'] is not None and eng['disk_download_bytes'] > 0
+
+    bad_pull = client.post('/api/language-models/pull', json={'model': 'qwen3:8b:cloud'}, headers=headers)
+    assert bad_pull.status_code == 422
+
+
+def test_autopilot_audio_ducking_looping_captions_and_transitions(connected, tmp_path, monkeypatch):
+    import importlib
+    client, headers, store = connected
+    autopilot = importlib.import_module('studio.autopilot')
+    audio_engine = importlib.import_module('studio.audio_engine')
+    music_planning = importlib.import_module('studio.music_planning')
+    exports = importlib.import_module('studio.exports')
+    production = importlib.import_module('studio.production')
+    monkeypatch.setattr(importlib.import_module('studio.media'), 'ROOT', tmp_path)
+    monkeypatch.setattr(importlib.import_module('studio.script_audio'), 'db', store)
+    monkeypatch.setattr(music_planning, 'db', store)
+    (tmp_path / 'projects').mkdir(exist_ok=True)
+    _register_builtin_workflows(store)
+
+    p = store.create_project('Narrated Cut', mode='automatic', settings={'auto_audio': True, 'auto_captions': True, 'auto_export': False})
+    s1 = store.add_scene(p['id'], 'One', {'image_prompt': 'Sunrise dock', 'video_prompt': 'Gentle ripple', 'duration': 3, 'transition': 'fade', 'narration': 'Morning arrives on the quiet harbor.'})
+    s2 = store.add_scene(p['id'], 'Two', {'image_prompt': 'Lantern pier', 'video_prompt': 'Warm glow', 'duration': 3, 'transition': 'dissolve', 'narration': 'A brass lantern guides the ferry home.'})
+
+    for idx, s in enumerate((s1, s2), 1):
+        vid_id = uid()
+        rel = f"projects/{p['id']}/v{idx}.mp4"
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b'video')
+        store.execute('INSERT INTO assets(id,project_id,scene_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?,?)',
+                      (vid_id, p['id'], s['id'], 'video', rel, f'v{idx}', encode({'duration': 3.0, 'audio_streams': 0}), now() + idx))
+        store.execute('UPDATE scenes SET selected_video_id=? WHERE id=?', (vid_id, s['id']))
+
+    exports.rebuild_timeline(p['id'])
+    tl = store.project(p['id'])['timeline']
+    assert tl['clips'][0]['transition'] == 'fade' and tl['clips'][1]['transition'] == 'dissolve'
+
+    # Populate script lines, completed speech takes (1.2s each), and a short 2.5s music cue.
+    script_audio = importlib.import_module('studio.script_audio')
+    script_audio.migrate(store)
+    cast = script_audio.add_cast(p['id'], 'Narrator', voice='Ryan', language='English')
+    for idx, (s, text) in enumerate(((s1, 'Morning arrives.'), (s2, 'Lantern shines.')), 1):
+        line = script_audio.save_line(p['id'], {'scene_id': s['id'], 'cast_id': cast['id'], 'text': text})
+        sp_id = uid()
+        rel = f"projects/{p['id']}/s{idx}.wav"
+        (tmp_path / rel).write_bytes(b'wav')
+        store.execute('INSERT INTO assets(id,project_id,scene_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?,?)',
+                      (sp_id, p['id'], s['id'], 'audio', rel, f's{idx}', encode({'duration': 1.2, 'role': 'voiceover', 'script_line_id': line['id'], 'script_revision': 1}), now() + idx))
+        store.execute('UPDATE script_lines SET selected_asset_id=? WHERE id=?', (sp_id, line['id']))
+
+    mus_id = uid()
+    mrel = f"projects/{p['id']}/music.wav"
+    (tmp_path / mrel).write_bytes(b'wav')
+    store.execute('INSERT INTO assets(id,project_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?)',
+                  (mus_id, p['id'], 'audio', mrel, 'mus', encode({'duration': 2.5, 'role': 'music', 'pack_id': 'music'}), now()))
+
+    autopilot.apply_automatic_audio_to_timeline(p['id'])
+    updated_tl = store.project(p['id'])['timeline']
+    music_tracks = [t for t in updated_tl['audio'] if t.get('role') == 'music']
+    voice_tracks = [t for t in updated_tl['audio'] if t.get('role') == 'voiceover']
+    assert len(music_tracks) >= 2 and all(t.get('duck') is True for t in music_tracks)
+    assert abs(voice_tracks[0]['start'] - 0.0) < 0.01 and abs(voice_tracks[1]['start'] - 3.0) < 0.01
+
+    caps = music_planning.captions(p['id'])
+    assert len(caps['items']) == 2 and caps['source'].get('include_mp4') is True and caps['source'].get('kind') == 'autopilot_script'
+
+
+def test_auto_step_down_on_oom_manual_sync_reroll_stop_and_duplicate(connected, tmp_path, monkeypatch):
+    import importlib
+    client, headers, store = connected
+    production = importlib.import_module('studio.production')
+    exports = importlib.import_module('studio.exports')
+    routes_prod = importlib.import_module('studio.routes_production')
+    media = importlib.import_module('studio.media')
+    monkeypatch.setattr(media, 'ROOT', tmp_path)
+    (tmp_path / 'projects').mkdir(exist_ok=True)
+    _register_builtin_workflows(store)
+
+    p = store.create_project('Auto Recover', brief='Misty cliffside lighthouse', mode='automatic', settings={'width': 640, 'height': 352, 'image_steps': 20, 'auto_step_down_on_oom': True})
+    s1 = store.add_scene(p['id'], 'Cliff', {'image_prompt': 'Stone lighthouse over stormy ocean.', 'video_prompt': 'Waves crash below steadily.', 'duration': 3})
+    production.produce(p['id'], 'all')
+    img_job = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image'", (p['id'],))
+    snap = json.loads(img_job['snapshot'])
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(production.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})), **kw))
+    retried = asyncio.run(production.Dispatcher()._maybe_auto_retry_transient(img_job, snap, 'CUDA out of memory allocating tensor'))
+    assert retried is True
+    assert store.project(p['id'])['settings']['width'] == 512 and store.project(p['id'])['settings']['height'] == 288
+    queued = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image' AND status='queued' ORDER BY created DESC LIMIT 1", (p['id'],))
+    assert json.loads(queued['snapshot'])['width'] == 512 and json.loads(queued['snapshot'])['auto_stepped_down'] is True
+
+    # Test stop clears queued automatic jobs & pauses Autopilot cleanly.
+    stop_res = client.post(f"/api/projects/{p['id']}/autopilot/stop", json={}, headers=headers)
+    assert stop_res.status_code == 200 and stop_res.json()['stopped'] is True and stop_res.json()['cancelled_queued'] >= 1
+    assert production.state(p['id'])['paused'] == 1 and production.state(p['id'])['auto_run'] == 0
+
+    # Test scene reroll bumps seed and queues updated generation automatically.
+    reroll_res = client.post(f"/api/scenes/{s1['id']}/reroll", json={}, headers=headers)
+    assert reroll_res.status_code == 200 and reroll_res.json()['seed'] != s1['body']['seed']
+    assert store.one("SELECT COUNT(*) n FROM jobs WHERE scene_id=? AND status='queued'", (s1['id'],))['n'] >= 1
+
+    # Test manual timeline edits preserve order/trims when sync_timeline_clips swaps updated scene video.
+    (tmp_path / 'projects' / p['id']).mkdir(parents=True, exist_ok=True)
+    for idx, aid in enumerate(('v_old', 'v_new'), 1):
+        rel = f"projects/{p['id']}/v{idx}.mp4"
+        (tmp_path / rel).write_bytes(b'video')
+        store.execute('INSERT INTO assets(id,project_id,scene_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?,?)',
+                      (aid, p['id'], s1['id'], 'video', rel, aid, encode({'duration': 3.0, 'audio_streams': 0}), now() + idx))
+    store.execute('UPDATE scenes SET selected_video_id=? WHERE id=?', ('v_old', s1['id']))
+    tl1 = exports.rebuild_timeline(p['id'])
+    exports.save_timeline(p['id'], tl1['revision'], [{**tl1['clips'][0], 'transition': 'fade', 'trim_out': 2.5}], [], tl1['settings'])
+    assert store.project(p['id'])['timeline']['settings']['manual_edit'] is True
+    store.execute('UPDATE scenes SET selected_video_id=? WHERE id=?', ('v_new', s1['id']))
+    synced = exports.sync_timeline_clips(p['id'])
+    assert synced['clips'][0]['asset_id'] == 'v_new' and synced['clips'][0]['transition'] == 'fade' and synced['settings']['manual_edit'] is True
+
+    # Test project duplicate clones brief & settings (and references when present).
+    ref_img = tmp_path / 'ref_src.png'
+    Image.new('RGB', (64, 64), 'purple').save(ref_img)
+    ref_asset = media.add_asset(p['id'], None, None, 'image', ref_img, extra={'provenance': 'user_import'})
+    cur_p = store.project(p['id'])
+    store.update_project(p['id'], cur_p['revision'], {'settings': {'reference_asset_ids': [ref_asset['id']]}})
+    dup_res = client.post(f"/api/projects/{p['id']}/duplicate", json={'mode': 'automatic', 'start_autopilot': False}, headers=headers)
+    assert dup_res.status_code == 200
+    dup = dup_res.json()
+    assert dup['id'] != p['id'] and dup['brief'] == cur_p['brief']
+    assert len(dup['settings']['reference_asset_ids']) == 1 and dup['settings']['reference_asset_ids'][0] != ref_asset['id']
+
+    # Test free-gpu with include_ollama=True unloads resident Ollama model via /api/generate keep_alive=0.
+    ollama_unloads = []
+    def gpu_ollama_handler(request):
+        if request.url.path == '/queue':
+            return httpx.Response(200, json={'queue_running': [], 'queue_pending': []})
+        if request.url.path == '/free':
+            return httpx.Response(200, json={})
+        if request.url.path == '/api/ps':
+            return httpx.Response(200, json={'models': [{'name': 'qwen3.5:4b'}]})
+        if request.url.path == '/api/generate':
+            body = json.loads(request.content)
+            if body.get('keep_alive') == 0:
+                ollama_unloads.append(body.get('model'))
+            return httpx.Response(200, json={'done': True})
+        raise AssertionError('Unexpected ' + str(request.url))
+    monkeypatch.setattr(routes_prod.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(gpu_ollama_handler), **kw))
+    fg = client.post('/api/studio/free-gpu', json={'include_ollama': True}, headers=headers)
+    assert fg.status_code == 200 and fg.json()['freed_ollama'] == ['qwen3.5:4b'] and ollama_unloads == ['qwen3.5:4b']
+

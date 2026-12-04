@@ -43,10 +43,12 @@ def cast_scope(project_id,store=None):
     return member['root_project_id'] if member else project_id
 
 def _project(con,production,title,summary):
+    from .config import settings as global_settings
     identifier=uid()
     original=con.execute('SELECT settings FROM projects WHERE id=?',(production['root_project_id'],)).fetchone()
-    values={**json.loads(original['settings']),'production_root':False,'paused':True,'auto_export':False}
-    con.execute('INSERT INTO projects(id,title,brief,mode,settings,created,updated) VALUES(?,?,?,?,?,?,?)',(identifier,title,summary,'hybrid',encode(values),now(),now()))
+    default_mode=global_settings.get('default_mode','hybrid')
+    values={**json.loads(original['settings']),'production_root':False,'paused':True,'auto_export':default_mode=='automatic'}
+    con.execute('INSERT INTO projects(id,title,brief,mode,settings,created,updated) VALUES(?,?,?,?,?,?,?)',(identifier,title,summary,default_mode,encode(values),now(),now()))
     con.execute('INSERT INTO timelines VALUES(?,?,?,?)',(identifier,1,encode({'clips':[],'audio':[],'settings':{'width':1920,'height':1080,'fps':30,'codec':'h264','crf':18,'audio_mode':'silent','fit':'pad','transition':'cut','loop':'none','repeats':1}}),now()))
     return identifier
 

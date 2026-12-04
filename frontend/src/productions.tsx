@@ -82,7 +82,37 @@ export function ProductionsHub({act,choose,models,focusId,onFocusHandled,connect
       <MasterAssembly key={p.id} production={p} act={act}/><SharedGuide key={p.id} production={p} act={act} refresh={refresh}/>
       <details><summary>Plan {p.purpose==='series'?'a whole season':'the chapters'}</summary><p>The Director proposes an outline for review. It creates no pictures, video or sound.</p><label>{p.purpose==='series'?'Season':'Part'}<input type="number" min="1" max="100" value={season} onChange={e=>setSeason(Number(e.target.value))}/></label><label>{p.purpose==='series'?'Episodes':'Chapters'} in this outline<input type="number" min="1" max="24" value={count} onChange={e=>setCount(Number(e.target.value))}/></label><label>Story helper<select value={model||'auto'} onChange={e=>setModel(e.target.value)}><option value="auto">Auto{recommendedLlm?` · ${recommendedLlm}`:' · most efficient'}</option>{models.map(m=><option key={m.name} value={m.name}>{m.name}</option>)}</select></label><button className="button" disabled={!models.length||count<1||count>24} onClick={()=>act(()=>request(`/api/productions/${p.id}/outline`,{model:model||'auto',count,season}),'Outline queued. Review it here when Activity says it is ready.')}>Propose an outline</button></details>
       {p.outlines.map((o:any)=><article className="setup-tool" key={o.id}><h3>Review proposed outline</h3>{o.body.episodes.map((e:any,i:number)=><div key={i}><strong>{i+1}. {e.title}</strong><p>{e.summary}</p><details><summary>Continuity states</summary><p>Starts: {e.start_state}</p><p>Ends: {e.end_state}</p></details></div>)}<button className="button primary" onClick={()=>act(async()=>{await request(`/api/productions/${p.id}/outlines/${o.id}/apply`,{});refresh();},'Outline added. Each episode starts with an empty sequence; no footage was queued.')}>Use this outline</button></article>)}
-      {p.episodes.map((e:any)=><article className="setup-tool" key={e.id}><h3>{p.purpose==='series'?`Season ${e.season} · Episode ${e.number}`:`Part ${e.season} · Chapter ${e.number}`} · {e.title}</h3><p>{e.summary}</p><EpisodeEditor episode={e} productionId={p.id} act={act} refresh={refresh}/><details><summary>Episode continuity</summary><p>Starts: {e.start_state||'Not specified'}</p><p>Ends: {e.end_state||'Not specified'}</p></details><div className="button-row">{e.sequences.map((s:any)=><div key={s.id} className="button-row"><button className="button" onClick={()=>choose(s.project_id)}>Open {s.title}</button><button className="button primary" onClick={()=>act(async()=>{const seq=await request(`/api/projects/${s.project_id}`);if(seq.mode!=='automatic'){await request(`/api/projects/${s.project_id}`,{revision:seq.revision,mode:'automatic'},'PATCH');}choose(s.project_id,'Storyboard');},`Opened ${s.title} in Autopilot mode.`)}>Autopilot {s.title}</button></div>)}<button className="button" onClick={()=>act(async()=>{await request(`/api/productions/${p.id}/episodes/${e.id}/sequences`,{title:`Sequence ${e.sequences.length+1}`});refresh();},'Empty sequence added.')}>Add sequence</button></div></article>)}
+      {p.episodes.some((e:any)=>e.sequences?.length) && (
+        <div className="button-row">
+          <button
+            type="button"
+            className="button primary"
+            onClick={() =>
+              act(async () => {
+                let launched = 0;
+                for (const ep of p.episodes) {
+                  for (const seq of ep.sequences || []) {
+                    const pr = await request<any>(`/api/projects/${seq.project_id}`);
+                    if (pr.mode !== 'automatic') {
+                      await request(`/api/projects/${seq.project_id}`, { revision: pr.revision, mode: 'automatic' }, 'PATCH');
+                    }
+                    try {
+                      await request(`/api/projects/${seq.project_id}/autopilot/start`, { auto_prepare: launched === 0 });
+                      launched += 1;
+                    } catch {
+                      // Skip sequences that aren't ready yet without blocking other ready episodes.
+                    }
+                  }
+                }
+                refresh();
+              }, 'Started Autopilot across ready sequences.')
+            }
+          >
+            Autopilot all episodes
+          </button>
+        </div>
+      )}
+      {p.episodes.map((e:any)=><article className="setup-tool" key={e.id}><h3>{p.purpose==='series'?`Season ${e.season} · Episode ${e.number}`:`Part ${e.season} · Chapter ${e.number}`} · {e.title}</h3><p>{e.summary}</p><EpisodeEditor episode={e} productionId={p.id} act={act} refresh={refresh}/><details><summary>Episode continuity</summary><p>Starts: {e.start_state||'Not specified'}</p><p>Ends: {e.end_state||'Not specified'}</p></details><div className="button-row">{e.sequences.map((s:any)=><div key={s.id} className="button-row"><button className="button" onClick={()=>choose(s.project_id)}>Open {s.title}</button><button className="button primary" onClick={()=>act(async()=>{const seq=await request(`/api/projects/${s.project_id}`);if(seq.mode!=='automatic'){await request(`/api/projects/${s.project_id}`,{revision:seq.revision,mode:'automatic'},'PATCH');}await request(`/api/projects/${s.project_id}/autopilot/start`,{auto_prepare:true});choose(s.project_id,'Storyboard');},`Started Autopilot for ${s.title}.`)}>Autopilot {s.title}</button></div>)}<button className="button" onClick={()=>act(async()=>{await request(`/api/productions/${p.id}/episodes/${e.id}/sequences`,{title:`Sequence ${e.sequences.length+1}`});refresh();},'Empty sequence added.')}>Add sequence</button></div></article>)}
       <details><summary>Add an episode or chapter yourself</summary><label>Season or part<input type="number" min="1" max="100" value={season} onChange={e=>setSeason(Number(e.target.value))}/></label><label>Title<input value={episodeTitle} maxLength={160} onChange={e=>setEpisodeTitle(e.target.value)}/></label><button className="button" disabled={!episodeTitle.trim()} onClick={()=>act(async()=>{const number=Math.max(0,...p.episodes.filter((e:any)=>e.season===season).map((e:any)=>e.number))+1;await request(`/api/productions/${p.id}/episodes`,{season,number,title:episodeTitle});setEpisodeTitle('');refresh();},'Episode added with an empty sequence.')}>Add to {p.purpose==='series'?'season':'part'} {season}</button></details>
     </>}
     </div>

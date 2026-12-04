@@ -182,6 +182,7 @@ async def engine_status(info=None, connected=None, stats=None):
             'can_start': bool(private_python(root)) and not online, 'models': models, 'free_bytes': free,
             'process_state': 'running' if online else ('starting' if is_starting() else ('crashed' if exited_unexpectedly() is not None else 'idle')),
             'exit_code': exited_unexpectedly() if not online else None,
+            'disk_download_bytes': sum(m['bytes'] for m in models if not m['on_disk']) if model_folder is not None else None,
             'download_bytes': sum(m['bytes'] for m in models if m['installed'] is False and not m['on_disk']) if all(m['installed'] is not None for m in models) else None,
             'catalog_bytes': sum(m['bytes'] for m in models), 'portable_guide': PORTABLE_GUIDE}
 

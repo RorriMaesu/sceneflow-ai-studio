@@ -16,6 +16,10 @@ interface ModelDefaultsResponse {
     default_qa_model: string;
     default_qa_enabled: boolean;
     default_voice: string;
+    default_chain_style_reference?: boolean;
+    default_auto_audio?: boolean;
+    default_auto_captions?: boolean;
+    default_step_down_on_oom?: boolean;
   };
   recommended: {
     llm: string | null;
@@ -214,6 +218,38 @@ export function FriendlySettings({
                   onChange={(e) => saveDefaultSetting({ default_qa_enabled: e.target.checked }, "Default AI Quality Control preference saved.")}
                 />
                 Enable AI Quality Control automatically on new projects
+              </label>
+              <label className="check-label">
+                <input
+                  type="checkbox"
+                  checked={!!cfg?.default_chain_style_reference}
+                  onChange={(e) => saveDefaultSetting({ default_chain_style_reference: e.target.checked }, "Consistent look default saved.")}
+                />
+                Keep consistent look across scenes by default (chain Scene 1 photo to scenes 2+)
+              </label>
+              <label className="check-label">
+                <input
+                  type="checkbox"
+                  checked={cfg?.default_auto_audio !== false}
+                  onChange={(e) => saveDefaultSetting({ default_auto_audio: e.target.checked }, "Automatic narration & music default saved.")}
+                />
+                Include AI narration &amp; background music automatically when audio tools are ready
+              </label>
+              <label className="check-label">
+                <input
+                  type="checkbox"
+                  checked={cfg?.default_auto_captions !== false}
+                  onChange={(e) => saveDefaultSetting({ default_auto_captions: e.target.checked }, "Automatic subtitles default saved.")}
+                />
+                Include synced MP4 subtitles automatically for narrated Autopilot videos
+              </label>
+              <label className="check-label">
+                <input
+                  type="checkbox"
+                  checked={cfg?.default_step_down_on_oom !== false}
+                  onChange={(e) => saveDefaultSetting({ default_step_down_on_oom: e.target.checked }, "Automatic low-VRAM recovery preference saved.")}
+                />
+                Automatically retry lighter (512×288) if GPU memory runs out
               </label>
               <p className="muted">
                 Audio packs: Voices ({modelData.audio_packs["voices-small"]?.ready ? "ready" : "not set up"}) · Music ({modelData.audio_packs.music?.ready ? "ready" : "not set up"}) · Sound effects ({modelData.audio_packs.effects?.ready ? "ready" : "not set up"}).

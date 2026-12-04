@@ -87,6 +87,7 @@ import type { ActivityTarget } from "./activity-target";
 import { StudioSearch } from "./studio-search";
 import { FriendlySettings } from "./settings-page";
 import { StudioSetup } from "./studio-setup";
+import { ComfySetup } from "./comfy-setup";
 import { SoundStudio } from "./sound-studio";
 import { ProductionsHub,ProductionNavigator } from './productions';
 import { TimingCaptions } from './timing-captions';
@@ -624,7 +625,8 @@ function Studio() {
       setAutopilotLaunchingId((current) => (current === projectId ? "" : current));
     }
   }
-  async function quickAutopilot(brief: string, shape: string, length: number) {
+  async function quickAutopilot(brief: string, shape: string, length: number, references?: File[]) {
+    const defaults = cache.getQueryData<any>(["model-defaults"]);
     return newProject(titleFromBrief(brief), brief, false, {
       purpose: "short",
       title: titleFromBrief(brief),
@@ -634,6 +636,10 @@ function Studio() {
       mode: "automatic",
       model: "auto",
       plan: true,
+      chain_style_reference: defaults?.settings?.default_chain_style_reference ?? !!defaults?.reference_workflow_ready,
+      auto_audio: defaults?.settings?.default_auto_audio ?? true,
+      auto_captions: defaults?.settings?.default_auto_captions ?? true,
+      references,
     });
   }
   async function newProject(
@@ -662,14 +668,13 @@ function Studio() {
           request_id: requestId,
           starter: example ? "springfield_halloween" : undefined,
           title,
-          brief: options
-            ? brief + `\nPlanning target: about ${options.length} seconds.`
-            : brief,
+          brief,
           mode: options?.mode || "hybrid",
           settings: options
             ? {
                 llm: options.model || "auto",
                 video_shape: options.shape,
+                target_seconds: options.length,
                 scene_count: Math.ceil(options.length / 4),
                 width:
                   options.shape === "portrait"
@@ -684,8 +689,9 @@ function Studio() {
                       ? 384
                       : 352,
                 image_steps: 20,
-                ...(options.chain_style_reference ? { chain_style_reference: true } : {}),
-                ...(options.auto_audio ? { auto_audio: true } : {}),
+                ...(options.chain_style_reference !== undefined ? { chain_style_reference: options.chain_style_reference } : {}),
+                ...(options.auto_audio !== undefined ? { auto_audio: options.auto_audio } : {}),
+                ...(options.auto_captions !== undefined ? { auto_captions: options.auto_captions } : {}),
               }
             : {},
         });
@@ -693,16 +699,21 @@ function Studio() {
         let asyncAutopilotPayload: { model: string; scene_count: number } | null = null;
         try {
           if (options) {
-            if (options.reference) {
-              const imported = await upload(
-                `/api/projects/${p.id}/references/import`,
-                options.reference,
-              );
+            const refFiles = options.references?.length ? options.references : options.reference ? [options.reference] : [];
+            if (refFiles.length) {
+              const refIds: string[] = [];
+              for (const file of refFiles.slice(0, 3)) {
+                const imported = await upload(
+                  `/api/projects/${p.id}/references/import`,
+                  file,
+                );
+                refIds.push(imported.asset_id);
+              }
               p = await request(
                 `/api/projects/${p.id}`,
                 {
                   revision: p.revision,
-                  settings: { reference_asset_ids: [imported.asset_id] },
+                  settings: { reference_asset_ids: refIds },
                 },
                 "PATCH",
               );
@@ -1036,10 +1047,20 @@ function Studio() {
                 <>
                   <StudioHome returning={!!savedProjects.length||!!shows.length} progress={tutorialProgress!}
                     onTutorial={() => go(TUTORIAL_PAGE)} onCreate={openNewProject} onShot={openFirstShot}
-                    onQuickAutopilot={(brief, shape, length) =>
+                    onSetup={() => go("Setup")}
+                    setupWarning={
+                      data && (!data.settings.setup_complete || !data.services.comfy.connected || !data.services.ollama.connected || !data.services.ollama.models?.length)
+                        ? !data.services.comfy.connected
+                          ? "ComfyUI setup needed"
+                          : !data.services.ollama.connected || !data.services.ollama.models?.length
+                            ? "Planner model setup needed"
+                            : "Finish folder setup"
+                        : undefined
+                    }
+                    onQuickAutopilot={(brief, shape, length, references) =>
                       connected
-                        ? quickAutopilot(brief, shape, length)
-                        : withStudio(() => void quickAutopilot(brief, shape, length))
+                        ? quickAutopilot(brief, shape, length, references)
+                        : withStudio(() => void quickAutopilot(brief, shape, length, references))
                     }
                     quickDisabled={!connected}
                     quickBusy={busy || !!autopilotLaunchingId}>
@@ -1220,6 +1241,7 @@ function Studio() {
                   workflows={models.data || []}
                   data={data}
                   act={act}
+                  refresh={refresh}
                 />
               ) : active && connected && projectQuery.isLoading ? (
                 <section className="panel" role="status">Opening your saved project…</section>
@@ -1340,6 +1362,24 @@ function Studio() {
                               }
                             >
                               Show in folder
+                            </button>
+                            <button
+                              type="button"
+                              className="button"
+                              disabled={busy}
+                              onClick={() =>
+                                act(async () => {
+                                  const cloned = await request<Project & { autopilot?: { started?: boolean; error?: string } }>(
+                                    `/api/projects/${project.id}/duplicate`,
+                                    { mode: "automatic", start_autopilot: true },
+                                  );
+                                  await refresh();
+                                  choose(cloned.id, "Storyboard");
+                                  return cloned;
+                                }, "Started a fresh variation in Autopilot.")
+                              }
+                            >
+                              Make another like this
                             </button>
                           </div>
                         </div>
@@ -1606,6 +1646,22 @@ function Studio() {
                                     >
                                       {s.body.disabled ? "Include" : "Exclude"}
                                     </button>
+                                    {!activeJob && !s.body.disabled && (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          act(
+                                            () => request(`/api/scenes/${s.id}/reroll`, {}),
+                                            project.mode === "automatic"
+                                              ? `Re-rolling ${s.title} and updating MP4 automatically.`
+                                              : `Re-rolling photo for ${s.title}.`,
+                                          )
+                                        }
+                                      >
+                                        Re-roll
+                                      </button>
+                                    )}
                                     {!activeJob && job?.status === "failed" && (
                                       <button
                                         type="button"
@@ -2595,11 +2651,19 @@ function ModelsPage({
   workflows,
   data,
   act,
+  refresh,
 }: {
   workflows: Workflow[];
   data?: Bootstrap;
   act: any;
+  refresh: () => void;
 }) {
+  const pullQuery = useQuery<{ status: string; model: string; detail: string; progress: number; completed: number; total: number; error: string | null }>({
+    queryKey: ["ollama-pull"],
+    queryFn: () => request("/api/language-models/pull"),
+    refetchInterval: q => q.state.data?.status === "downloading" ? 1500 : false,
+  });
+  const missingWorkflow = !workflows.length || workflows.some(w => w.status !== "ready");
   return (
     <section>
       {featurePhase >= 4 && <WorkflowImporter act={act} />}
@@ -2608,8 +2672,7 @@ function ModelsPage({
           <span className="eyebrow">YOUR CREATIVE TOOLKIT</span>
           <h1>Model library</h1>
           <p>
-            Installed files are only the beginning. A workflow must be
-            compatible before it can create.
+            Manage your ComfyUI image &amp; video workflows and local Ollama story/vision models.
           </p>
         </div>
         <Button
@@ -2625,6 +2688,11 @@ function ModelsPage({
           Check available tools
         </Button>
       </div>
+      {missingWorkflow && (
+        <section className="panel section">
+          <ComfySetup onChange={() => void refresh()} />
+        </section>
+      )}
       {workflows.length ? (
         <div className="model-grid">
           {workflows.map((w) => (
@@ -2661,21 +2729,79 @@ function ModelsPage({
           description={
             featurePhase < 2
               ? "Workflow discovery is scheduled for the next build phase."
-              : "Start ComfyUI and refresh discovery to verify installed models and required nodes."
+              : "Start ComfyUI above and click Check available tools to verify installed models and required nodes."
           }
         />
       )}
       <section className="panel section">
-        <h3>Local language models</h3>
+        <h3>Local language models (Ollama)</h3>
         <p>
-          Planning and optional AI checking can use different installed tools.
-          Nothing is downloaded automatically.
+          Story planning and optional AI checking run locally via Ollama. Cloud inference is disabled.
         </p>
         <div className="model-capabilities">
-          {data?.services.ollama.models.map((m) => (
-            <Badge key={m.name}>{m.name}</Badge>
-          )) || <span className="muted">Ollama is not connected.</span>}
+          {data?.services.ollama.connected
+            ? (data.services.ollama.models.length
+              ? data.services.ollama.models.map((m) => (
+                  <Badge key={m.name}>{m.name}</Badge>
+                ))
+              : <span className="muted">No local Ollama models installed yet.</span>)
+            : <span className="muted">Ollama is not connected.</span>}
         </div>
+        <div className="button-row">
+          {!data?.services.ollama.connected && (
+            <Button
+              primary
+              onClick={() =>
+                act(async () => {
+                  const res = await request("/api/setup/ollama/start", {});
+                  refresh();
+                  return res;
+                }, "Ollama startup requested.")
+              }
+            >
+              Start Ollama
+            </Button>
+          )}
+          <Button
+            primary={!!data?.services.ollama.connected && !data?.services.ollama.models.length}
+            disabled={pullQuery.data?.status === "downloading"}
+            onClick={() =>
+              act(async () => {
+                const res = await request("/api/language-models/pull", { model: "qwen3.5:4b" });
+                await pullQuery.refetch();
+                return res;
+              }, "Downloading qwen3.5:4b planner model…")
+            }
+          >
+            {data?.services.ollama.models?.some((m) => m.name.startsWith("qwen3.5:4b"))
+              ? "Re-check qwen3.5:4b"
+              : "Download efficient planner (qwen3.5:4b)"}
+          </Button>
+          <Button
+            disabled={pullQuery.data?.status === "downloading"}
+            onClick={() =>
+              act(async () => {
+                const res = await request("/api/language-models/pull", { model: "qwen2.5vl:7b" });
+                await pullQuery.refetch();
+                return res;
+              }, "Downloading qwen2.5vl:7b vision QA model…")
+            }
+          >
+            Download vision QA (qwen2.5vl:7b)
+          </Button>
+        </div>
+        {pullQuery.data && pullQuery.data.status !== "idle" && (
+          <div className="comfy-review">
+            <p role="status">
+              {pullQuery.data.model}: {pullQuery.data.detail}
+              {pullQuery.data.total > 0 ? ` (${Math.round((pullQuery.data.progress || 0) * 100)}%)` : ""}
+            </p>
+            {pullQuery.data.status === "downloading" && (
+              <progress value={pullQuery.data.progress || 0} max={1} aria-label="Ollama model download progress" />
+            )}
+            {pullQuery.data.error && <p role="alert">{pullQuery.data.error}</p>}
+          </div>
+        )}
       </section>
     </section>
   );

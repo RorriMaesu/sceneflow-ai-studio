@@ -1,8 +1,11 @@
 """Autopilot readiness checks, preflight validation, and stage settlement helpers."""
 import asyncio
 import json
+import os
 import shutil
+import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -11,7 +14,7 @@ from .adapters import BUILTINS, registry
 from .config import settings
 from .media import executable
 from .resources import resources, services
-from .store import encode, now
+from .store import encode, now, uid
 
 def _db():
     from . import production
@@ -256,6 +259,9 @@ async def readiness(
             installed_llms = await llm_models()
         except Exception:
             installed_llms = []
+    ollama_exe = None if ollama_connected else await asyncio.to_thread(_ollama_executable)
+    completion_llms = [m for m in installed_llms if 'completion' in m.get('capabilities', []) and not m.get('remote_host')]
+    ollama_models_empty = ollama_connected and not completion_llms
 
     checks = []
 
@@ -373,8 +379,20 @@ async def readiness(
         incomplete = [m['name'] for m in engine.get('models', []) if m.get('incomplete')]
         missing_wfs = [wid for wid in sorted(required_wfs) if by_id.get(wid, {}).get('status') != 'ready']
         reasons = [r for wid in missing_wfs for r in by_id.get(wid, {}).get('reasons', [])]
-        if not comfy_connected and comfy_starting:
-            add('models', 'Image and video workflows', 'warning', 'Workflow checks will complete automatically once ComfyUI finishes starting.')
+        disk_dl = engine.get('disk_download_bytes') or 0
+        if not comfy_connected and disk_dl > 0 and not comfy_starting:
+            add(
+                'models',
+                'Image and video workflows',
+                'blocked',
+                f"Missing ~{disk_dl / GIB:.1f} GiB of ComfyUI model weights on disk. Download them in Setup before starting Autopilot.",
+                'setup',
+            )
+        elif not comfy_connected and comfy_starting:
+            note = 'Workflow checks will complete automatically once ComfyUI finishes starting.'
+            if disk_dl > 0:
+                note += f" Note: ~{disk_dl / GIB:.1f} GiB of model weights appear missing in ComfyUI's models folder."
+            add('models', 'Image and video workflows', 'warning', note)
         elif not comfy_connected:
             add('models', 'Image and video workflows', 'blocked', 'Connect ComfyUI to verify image and video workflows.', None if engine.get('can_start') else 'setup')
         elif discovery_error:
@@ -396,11 +414,17 @@ async def readiness(
         if project and not project['brief'].strip():
             add('planning', 'Story brief & planner', 'blocked', 'Add a story description (or add scenes manually) before starting Autopilot.', 'storyboard')
         elif not ollama_connected:
-            add('planning', 'Story brief & planner', 'blocked', 'Start Ollama with a local story model so Autopilot can plan your scenes.', 'director')
+            add(
+                'planning',
+                'Story brief & planner',
+                'blocked',
+                'Start Ollama with a local story model so Autopilot can plan your scenes.',
+                'start_ollama' if ollama_exe else 'setup',
+            )
         else:
-            installed = [m for m in installed_llms if 'completion' in m.get('capabilities', []) and not m.get('remote_host')]
+            installed = completion_llms
             if not installed:
-                add('planning', 'Story brief & planner', 'blocked', 'No local text-generation Ollama model is installed.', 'models')
+                add('planning', 'Story brief & planner', 'blocked', 'No local text-generation Ollama model is installed. Install one in Setup or Model Library.', 'models')
             elif chosen_llm and chosen_llm != 'auto':
                 try:
                     info = await model_details(chosen_llm)
@@ -488,6 +512,7 @@ async def readiness(
 
     blockers = [c for c in checks if c['state'] == 'blocked']
     warnings = [c for c in checks if c['state'] == 'warning']
+    models_dl = engine.get('download_bytes') if engine.get('download_bytes') is not None else engine.get('disk_download_bytes')
     return {
         'ready': not blockers,
         'checks': checks,
@@ -498,7 +523,10 @@ async def readiness(
         'comfy_can_start': bool(engine.get('can_start')) and not comfy_starting,
         'comfy_crashed': bool(not comfy_connected and engine.get('process_state') == 'crashed'),
         'comfy_installation': engine.get('installation'),
-        'models_download_bytes': engine.get('download_bytes'),
+        'models_download_bytes': models_dl,
+        'ollama_connected': ollama_connected,
+        'ollama_can_start': bool(ollama_exe),
+        'ollama_models_empty': ollama_models_empty,
         'storage_can_recommend': not folders['routes'],
         'recommended_folder': folders.get('recommended_path'),
         'resolved_models': {
@@ -510,12 +538,89 @@ async def readiness(
     }
 
 
+def _ollama_executable():
+    found = shutil.which('ollama')
+    if found and Path(found).is_file():
+        return Path(found)
+    if os.name == 'nt':
+        candidate = Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'Ollama' / 'ollama.exe'
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _local_ollama_base():
+    url = str(settings.get('ollama_url', 'http://127.0.0.1:11434')).strip().rstrip('/')
+    parsed = urlsplit(url)
+    if parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', 'localhost'):
+        return None
+    return url
+
+
+async def _ollama_online(base_url):
+    try:
+        async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+            r = await client.get(base_url + '/api/tags')
+            return r.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+async def start_ollama_service(wait_seconds: int = 8, *, check_online: bool = True):
+    base = _local_ollama_base()
+    if not base:
+        raise ValueError('Configure a local Ollama URL (http://127.0.0.1:11434) before starting Ollama from Studio.')
+    if check_online and await _ollama_online(base):
+        return {'state': 'connected', 'message': 'Ollama is already running on this PC.'}
+    exe = await asyncio.to_thread(_ollama_executable)
+    if not exe:
+        raise ValueError('Ollama is not installed on this PC yet.')
+    root = _root()
+    model_root = Path(settings.get('ollama_models', 'M:/AiStudio/OllamaModels'))
+    if not model_root.exists():
+        model_root = root / 'models' / 'ollama'
+        model_root.mkdir(parents=True, exist_ok=True)
+    host_port = urlsplit(base).netloc or '127.0.0.1:11434'
+    env = {
+        **os.environ,
+        'OLLAMA_HOST': host_port,
+        'OLLAMA_MODELS': str(model_root),
+        'OLLAMA_KEEP_ALIVE': '5m',
+        'OLLAMA_NO_CLOUD': '1',
+    }
+    log_path = root / 'logs' / 'ollama.log'
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open('ab') as stream:
+        subprocess.Popen(
+            [str(exe), 'serve'],
+            cwd=root,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    for _ in range(max(0, wait_seconds)):
+        await asyncio.sleep(1)
+        if await _ollama_online(base):
+            return {'state': 'connected', 'message': 'Ollama started on this PC.'}
+    return {'state': 'starting', 'message': 'Ollama startup requested. Check Setup or Model library in a moment.'}
+
+
 async def _ensure_autopilot_prerequisites(wait_for_comfy: bool = False):
-    """Initialize recommended local storage and launch ComfyUI automatically when installed."""
+    """Initialize recommended local storage and launch ComfyUI/Ollama automatically when installed."""
     from .config import save_settings
     if not storage.status()['routes']:
         await asyncio.to_thread(storage.recommended, fill_missing=True)
         save_settings({'setup_complete': True})
+    svc = await services(True)
+    base_ollama = _local_ollama_base()
+    if base_ollama and settings.get('auto_start_ollama', True) and not (svc.get('ollama') or {}).get('connected'):
+        if await asyncio.to_thread(_ollama_executable):
+            try:
+                await start_ollama_service(wait_seconds=0 if wait_for_comfy else 6, check_online=False)
+            except Exception:
+                pass
     try:
         address = comfy_setup.local_address(settings['comfy_url'])
     except ValueError:
@@ -741,7 +846,7 @@ async def queue_automatic_audio(project_id):
 
     voices_qual = audio_engine.qualification('voices-small')
     if voices_qual:
-        script_audio.migrate()
+        script_audio.migrate(db)
         voice = config.get('voice') or settings.get('default_voice', 'Ryan')
         if voice not in audio_engine.VOICES:
             voice = 'Ryan'
@@ -764,6 +869,12 @@ async def queue_automatic_audio(project_id):
                         project_id,
                         {'scene_id': scene['id'], 'cast_id': cast_row['id'], 'text': line_text},
                     )
+                elif existing_line['text'] != line_text:
+                    existing_line = script_audio.save_line(
+                        project_id,
+                        {'scene_id': scene['id'], 'cast_id': existing_line['cast_id'] or cast_row['id'], 'text': line_text},
+                        identifier=existing_line['id'],
+                    )
                 if not existing_line['selected_asset_id']:
                     pending_speech = db.one(
                         "SELECT 1 FROM jobs WHERE project_id=? AND kind='speech' AND json_extract(snapshot,'$.inputs.line_id')=? "
@@ -778,18 +889,23 @@ async def queue_automatic_audio(project_id):
 
     music_qual = audio_engine.qualification('music')
     if music_qual:
-        has_music = db.one(
-            "SELECT id FROM assets WHERE project_id=? AND kind='audio' AND json_extract(metadata,'$.pack_id')='music' LIMIT 1",
+        prompt = str(config.get('music_prompt') or '').strip() or f"Gentle cinematic instrumental soundtrack for {project['title']}"
+        existing_music = db.one(
+            "SELECT a.id, j.snapshot FROM assets a LEFT JOIN jobs j ON j.id=a.job_id "
+            "WHERE a.project_id=? AND a.kind='audio' AND json_extract(a.metadata,'$.pack_id')='music' ORDER BY a.created DESC LIMIT 1",
             (project_id,),
+        )
+        prompt_changed = bool(
+            existing_music and existing_music['snapshot'] and config.get('music_prompt')
+            and json.loads(existing_music['snapshot']).get('inputs', {}).get('prompt') != prompt[:500]
         )
         pending_music = db.one(
             "SELECT 1 FROM jobs WHERE project_id=? AND kind='music' AND status IN ('queued','running','submitted','reconciling') LIMIT 1",
             (project_id,),
         )
-        if not has_music and not pending_music:
+        if (not existing_music or prompt_changed) and not pending_music:
             tested = music_qual['body'].get('tested_lengths', {}).get('instrumental') or music_qual['body'].get('tested_seconds') or 15
             total_sec = max(5, min(int(tested), int(round(sum(float(s['body'].get('duration', 3)) for s in included)))))
-            prompt = str(config.get('music_prompt') or '').strip() or f"Gentle cinematic instrumental soundtrack for {project['title']}"
             try:
                 audio_engine.queue_sound(
                     project_id,
@@ -802,22 +918,55 @@ async def queue_automatic_audio(project_id):
 
 
 def apply_automatic_audio_to_timeline(project_id):
-    """Attach completed automatic narration and music tracks onto the timeline before MP4 export."""
-    from . import script_audio
+    """Attach completed automatic narration, music (with ducking/looping), and synced captions before MP4 export."""
+    from . import music_planning, script_audio
     from .exports import save_timeline
 
     db = _db()
     project = db.project(project_id)
     if project['mode'] != 'automatic' or not project['settings'].get('auto_audio'):
         return
-    script_audio.migrate()
-    placed_speech = db.one(
-        'SELECT 1 FROM script_lines WHERE project_id=? AND selected_asset_id IS NOT NULL LIMIT 1',
+    script_audio.migrate(db)
+    timeline = project['timeline']
+    total_video_dur = sum(
+        (float(c.get('trim_out', 3)) - float(c.get('trim_in', 0))) / float(c.get('speed', 1) or 1)
+        for c in timeline.get('clips', [])
+    )
+    scene_starts = {}
+    t_cursor = 0.0
+    for c in timeline.get('clips', []):
+        scene_starts.setdefault(c['scene_id'], t_cursor)
+        t_cursor += (float(c.get('trim_out', 3)) - float(c.get('trim_in', 0))) / float(c.get('speed', 1) or 1)
+
+    placed_rows = db.all(
+        'SELECT l.id, l.scene_id, l.auto_timing, l.start, a.metadata FROM script_lines l '
+        'LEFT JOIN assets a ON a.id=l.selected_asset_id AND a.project_id=l.project_id '
+        'WHERE l.project_id=? AND l.selected_asset_id IS NOT NULL ORDER BY l.created',
         (project_id,),
     )
-    if placed_speech:
+    if placed_rows:
+        line_cursor = 0.0
+        for row in placed_rows:
+            dur = float(json.loads(row['metadata']).get('duration', 1.5)) if row['metadata'] else 1.5
+            target_start = max(line_cursor, scene_starts[row['scene_id']]) if row['scene_id'] in scene_starts else line_cursor
+            if total_video_dur > 0.25:
+                target_start = min(target_start, max(0.0, total_video_dur - 0.15))
+            if abs((row['start'] or 0.0) - target_start) > 1e-4 or row['auto_timing']:
+                db.execute('UPDATE script_lines SET start=?, auto_timing=0 WHERE id=?', (target_start, row['id']))
+            line_cursor = target_start + dur + 0.15
         try:
             script_audio.place_script(project_id)
+            if project['settings'].get('auto_captions', True):
+                cur_caps = music_planning.captions(project_id)
+                kind = cur_caps.get('source', {}).get('kind')
+                if not cur_caps['items'] or kind in ('recorded_script', 'autopilot_script'):
+                    built = music_planning.script_captions(project_id, cur_caps['revision'])
+                    music_planning.save_captions(
+                        project_id,
+                        built['revision'],
+                        built['items'],
+                        {**built['source'], 'kind': 'autopilot_script', 'include_mp4': True},
+                    )
         except Exception:
             pass
 
@@ -832,23 +981,28 @@ def apply_automatic_audio_to_timeline(project_id):
     audio_tracks = list(timeline.get('audio', []))
     if any(t.get('role') == 'music' for t in audio_tracks):
         return
-    music_dur = float(json.loads(music_asset['metadata']).get('duration', 10))
-    total_video_dur = sum(
-        (float(c.get('trim_out', 3)) - float(c.get('trim_in', 0))) / float(c.get('speed', 1) or 1)
-        for c in timeline.get('clips', [])
-    )
-    clip_end = min(music_dur, max(1.0, total_video_dur))
-    audio_tracks.append({
-        'id': uid(),
-        'asset_id': music_asset['id'],
-        'role': 'music',
-        'start': 0,
-        'trim_in': 0,
-        'trim_out': clip_end,
-        'volume': 0.35,
-        'fade_in': min(0.4, clip_end * 0.1),
-        'fade_out': min(1.0, clip_end * 0.2),
-    })
+    music_dur = max(1.0, float(json.loads(music_asset['metadata']).get('duration', 10)))
+    target_dur = max(1.0, total_video_dur)
+    overlap = min(0.4, music_dur * 0.15)
+    pos = 0.0
+    segment_index = 0
+    while pos < target_dur - 0.05 and segment_index < 24:
+        seg_len = min(music_dur, target_dur - pos)
+        audio_tracks.append({
+            'id': uid(),
+            'asset_id': music_asset['id'],
+            'role': 'music',
+            'start': round(pos, 3),
+            'trim_in': 0,
+            'trim_out': round(seg_len, 3),
+            'volume': 0.35,
+            'duck': True,
+            'fade_in': round(min(0.4, seg_len * 0.15), 3),
+            'fade_out': round(min(1.0 if pos + seg_len >= target_dur - 0.05 else overlap, seg_len * 0.25), 3),
+        })
+        step = max(0.5, seg_len - (overlap if pos + seg_len < target_dur - 0.05 else 0.0))
+        pos += step
+        segment_index += 1
     save_timeline(
         project_id,
         timeline['revision'],

@@ -134,6 +134,7 @@ class ResourceBroker:
         self.monitor = None
         self.measurement = None
         self._model_sizes = {}
+        self._auto_started = set()
 
     async def prepare_backend(self, job):
         """Only release cached Studio-owned Comfy weights after checking it is idle."""
@@ -167,6 +168,13 @@ class ResourceBroker:
                     from . import comfy_setup
                     if comfy_setup.is_starting():
                         return 'ComfyUI is starting on this PC; this task will run automatically as soon as it is ready.'
+                    snap = json.loads(job['snapshot']) if isinstance(job['snapshot'], str) else job['snapshot']
+                    if snap.get('automatic') and settings.get('auto_start_comfy', True) and job['id'] not in self._auto_started:
+                        eng = await comfy_setup.engine_status(connected=False)
+                        if eng.get('can_start'):
+                            self._auto_started.add(job['id'])
+                            await comfy_setup.start_engine(wait_seconds=0)
+                            return 'ComfyUI is starting on this PC; this task will run automatically as soon as it is ready.'
                     return 'The local photo/video service is unavailable. Start it and this task can continue.'
             try:
                 response = await client.get(settings['ollama_url'] + '/api/ps')

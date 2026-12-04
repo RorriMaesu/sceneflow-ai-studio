@@ -25,7 +25,12 @@ DEFAULTS = {
     'default_video_workflow': 'auto',
     'default_qa_model': 'auto',
     'default_qa_enabled': False,
+    'default_qa_regenerate': True,
     'default_voice': 'Ryan',
+    'default_chain_style_reference': False,
+    'default_auto_audio': True,
+    'default_auto_captions': True,
+    'default_step_down_on_oom': True,
 }
 SETTINGS_FILE = ROOT / 'config' / 'settings.json'
 settings = {**DEFAULTS, **(json.loads(SETTINGS_FILE.read_text(encoding='utf-8-sig')) if SETTINGS_FILE.exists() else {})}

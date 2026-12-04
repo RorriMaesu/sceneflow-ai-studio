@@ -89,6 +89,9 @@ export interface ReadinessSummary {
   comfy_crashed?: boolean;
   comfy_installation?: string | null;
   models_download_bytes?: number | null;
+  ollama_connected?: boolean;
+  ollama_can_start?: boolean;
+  ollama_models_empty?: boolean;
   storage_can_recommend?: boolean;
   recommended_folder?: string | null;
   checks?: { id: string; label?: string; state?: string; detail: string; action?: string }[];
@@ -127,6 +130,7 @@ export interface ProductionStatusResult {
   failedJob?: Job;
   qaIssue?: ReturnType<typeof qaReviewIssue>;
   comfyCrashed?: boolean;
+  needsAttention?: boolean;
   preparing?: boolean;
   blockingDraft?: "timeline" | "captions" | "" | null;
 }
@@ -184,6 +188,11 @@ export function productionState(
           qa: "Checking a result",
           director: "Your Director is thinking",
           plan: "Planning your scenes",
+          speech: "Creating voiceover",
+          music: "Creating background score",
+          effects: "Creating sound effect",
+          transcribe: "Creating captions",
+          align: "Syncing word timings",
         } as any
       )[active.kind] || "Working";
     const pct =
@@ -220,6 +229,7 @@ export function productionState(
       autoRun,
       hasQueued,
       comfyCrashed,
+      needsAttention: true,
     };
   }
   const failed = unresolvedFailure(project, scoped);
@@ -241,6 +251,7 @@ export function productionState(
   const autoStartable =
     !!autoBlockedBySetup &&
     !!readiness?.comfy_can_start &&
+    !(readiness?.models_download_bytes && readiness.models_download_bytes > 0) &&
     !!readiness?.blockers?.length &&
     readiness.blockers.every((b) => b.id === "engine" || b.id === "models");
   const autopilotSetupState = () =>

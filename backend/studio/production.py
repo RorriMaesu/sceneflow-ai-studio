@@ -374,6 +374,8 @@ class Dispatcher:
         self.stopping = False
         self.last_family = None
         self.deferred = {}
+        self._auto_restarted_jobs = set()
+        self.active_phases = {}
 
     async def start(self):
         migrate()
@@ -406,14 +408,74 @@ class Dispatcher:
         from .resource_broker import broker
         await broker.release(stopping=True)
 
+    async def _resume_booting_autopilot(self):
+        waiting_rows=db.all("SELECT project_id, reason FROM production_runs WHERE reason LIKE 'Scenes are planned. Waiting for ComfyUI%'")
+        if not waiting_rows:
+            return
+        from . import comfy_setup
+        try:
+            addr=comfy_setup.local_address(settings['comfy_url'])
+        except ValueError:
+            return
+        if not await comfy_setup.probe(addr):
+            if not comfy_setup.is_starting():
+                for row in waiting_rows:
+                    pause(row['project_id'],True)
+                    db.execute('UPDATE production_runs SET reason=? WHERE project_id=?',('ComfyUI did not finish starting. Start ComfyUI and click Start Autopilot to render.',row['project_id']))
+            return
+        try:
+            await registry.discover()
+        except Exception:
+            return
+        from .autopilot import clear_run_reason, queue_automatic_audio, queue_missing_automatic_qa, set_run_reason
+        for row in waiting_rows:
+            pid=row['project_id']
+            project=db.one('SELECT mode FROM projects WHERE id=?',(pid,))
+            ctrl=state(pid)
+            if not project or project['mode']!='automatic' or ctrl['paused'] or not ctrl['auto_run']:
+                continue
+            try:
+                clear_run_reason(pid)
+                await self.reuse_completed(pid)
+                await queue_missing_automatic_qa(pid)
+                await queue_automatic_audio(pid)
+                produce(pid,'all')
+                await self.maybe_export(pid)
+                await self.maybe_partial(pid)
+                await self.check_autopilot_settled(pid)
+            except Exception as err:
+                log.exception('Deferred ComfyUI Autopilot handoff failed for %s',pid)
+                pause(pid,True)
+                set_run_reason(pid,'Autopilot could not start rendering after ComfyUI connected: '+str(err)[:400])
+                db.event('production.blocked',{'project_id':pid,'reason':str(err)[:400]})
+
     async def loop(self):
         from .resource_broker import broker
         while not self.stopping:
             try:
                 from .director import run_commands
                 await run_commands()
+                await self._resume_booting_autopilot()
                 active = db.one("SELECT * FROM jobs WHERE status IN ('submitted','reconciling','running') ORDER BY created LIMIT 1")
                 if active:
+                    if active['status'] == 'reconciling' and active['id'] not in self._auto_restarted_jobs:
+                        from . import comfy_setup
+                        if comfy_setup.exited_unexpectedly() is not None:
+                            snap = json.loads(active['snapshot'])
+                            proj = db.one('SELECT mode FROM projects WHERE id=?', (active['project_id'],))
+                            ctrl = state(active['project_id'])
+                            if proj and proj['mode'] == 'automatic' and snap.get('automatic') and ctrl['auto_run'] and not ctrl['paused']:
+                                eng = await comfy_setup.engine_status(connected=False)
+                                if eng.get('can_start'):
+                                    self._auto_restarted_jobs.add(active['id'])
+                                    await broker.release()
+                                    from .autopilot import restart_comfy_and_resume, set_run_reason
+                                    try:
+                                        await restart_comfy_and_resume(active['project_id'])
+                                    except Exception as exc:
+                                        set_run_reason(active['project_id'], 'ComfyUI closed unexpectedly; automatic restart failed: ' + str(exc)[:300])
+                                    await asyncio.sleep(2)
+                                    continue
                     reason=await broker.acquire(active,recovering=True)
                     if reason:
                         if active.get('error')!=reason:db.execute('UPDATE jobs SET error=? WHERE id=?',(reason,active['id']))
@@ -618,13 +680,27 @@ class Dispatcher:
                 await client.post(settings['comfy_url']+'/free',json={'unload_models':True,'free_memory':True})
         except Exception:
             pass
-        update_job(job['id'],'superseded',error='Transient GPU/backend error recovered cleanly; retrying automatically: '+err_text[:280],finished=now())
+        stepped = None
+        oom_tokens = ('out of memory', 'cuda', 'alloc', 'vram')
+        if any(tok in lowered for tok in oom_tokens) and project['settings'].get('auto_step_down_on_oom', True) and not snap.get('auto_stepped_down'):
+            from .autopilot import apply_step_down_preset
+            stepped = apply_step_down_preset(project['id'])
+        note = 'Low GPU memory recovered with lighter preset; retrying automatically: ' if stepped else 'Transient GPU/backend error recovered cleanly; retrying automatically: '
+        update_job(job['id'],'superseded',error=note+err_text[:280],finished=now())
         retry_snap=copy.deepcopy(snap)
         retry_snap['auto_error_retry']=int(snap.get('auto_error_retry',0))+1
+        if stepped:
+            retry_snap.update(stepped)
+            retry_snap['config']={**retry_snap.get('config',{}),**stepped}
+            retry_snap['auto_stepped_down']=True
         if 'seed' in retry_snap and isinstance(retry_snap['seed'],int):
             retry_snap['seed']=(retry_snap['seed']+7919)%(2**63)
         queue_snapshot(job['kind'],retry_snap,automatic=True,force=True)
-        db.event('production.auto_retry',{'project_id':project['id'],'scene_id':scene['id'],'job_id':job['id'],'kind':job['kind']})
+        if stepped:
+            for other in db.project(project['id'])['scenes']:
+                if other['id']!=scene['id']:
+                    supersede_pending(other['id'])
+        db.event('production.auto_retry',{'project_id':project['id'],'scene_id':scene['id'],'job_id':job['id'],'kind':job['kind'],'stepped_down':stepped})
         return True
 
     async def failure_policy(self,job):
@@ -645,6 +721,9 @@ class Dispatcher:
         elif job['kind'] in ['image','video','qa']:
             await self.on_stage_terminal(job)
             await self.maybe_partial(project['id'])
+            await self.check_autopilot_settled(project['id'])
+        elif job['kind'] in ['speech','music','effects']:
+            await self.maybe_export(project['id'])
             await self.check_autopilot_settled(project['id'])
 
     async def on_stage_terminal(self,job):
@@ -682,7 +761,12 @@ class Dispatcher:
         if config.get('failure_policy')!='partial' or not config.get('auto_export',True) or not state(project_id)['auto_run'] or project['mode']=='manual' or (project['mode']=='hybrid' and gates.get('timeline',True)):return
         if db.one("SELECT id FROM jobs WHERE project_id=? AND (kind IN ('image','video') OR (kind='qa' AND json_extract(snapshot,'$.automatic')=1)) AND status IN ('queued','running','submitted','reconciling','awaiting_review')",(project_id,)):return
         run=db.one('SELECT started FROM production_runs WHERE project_id=?',(project_id,))
-        if not db.one("SELECT id FROM jobs WHERE project_id=? AND kind IN ('image','video','qa') AND status='failed' AND created>=?",(project_id,run['started'] if run else 0)):return
+        has_failed_job=bool(db.one("SELECT id FROM jobs WHERE project_id=? AND kind IN ('image','video','qa') AND status='failed' AND created>=?",(project_id,run['started'] if run else 0)))
+        if not has_failed_job:
+            from .autopilot import unresolved_scene_issues
+            failed_scenes,review_scenes=unresolved_scene_issues(project_id)
+            if not (failed_scenes or review_scenes):
+                return
         clips=[]
         for scene in project['scenes']:
             asset=current_video(scene)
@@ -696,6 +780,16 @@ class Dispatcher:
 
     async def progress_listener(self,job):
         url=settings['comfy_url'].replace('http:','ws:')+'/ws?clientId=sceneflow-'+job['id']
+        graph={}
+        try:
+            graph=json.loads(job['snapshot']).get('workflow_definition',{}).get('graph',{}) or {}
+        except Exception:
+            graph={}
+        phase_names={
+            'UNETLoader':'Loading model','CLIPLoader':'Loading text encoder','VAELoader':'Loading VAE','LoraLoaderModelOnly':'Loading LoRA',
+            'LoadImage':'Preparing frame','KSampler':'Sampling frames','KSamplerAdvanced':'Sampling frames',
+            'VAEDecode':'Decoding output','SaveImage':'Saving photo','SaveVideo':'Saving clip','SaveWEBM':'Saving clip',
+        }
         try:
             # Version 15 introduced automatic proxy discovery. Studio's service URLs are loopback.
             direct = {'proxy': None} if int(websockets.__version__.split('.')[0]) >= 15 else {}
@@ -707,10 +801,19 @@ class Dispatcher:
                     data=message.get('data',{})
                     if data.get('prompt_id') not in [None,job['comfy_prompt_id']]:
                         continue
-                    if message.get('type')=='progress' and data.get('max',0):
+                    if message.get('type')=='executing':
+                        node_id=str(data.get('node') or '')
+                        cls=graph.get(node_id,{}).get('class_type','') if isinstance(graph,dict) else ''
+                        phase=phase_names.get(cls, 'Running stage' if cls else '')
+                        if phase:
+                            cur=self.active_phases.get(job['id'],{})
+                            self.active_phases[job['id']]={**cur,'node':cls,'phase':phase}
+                    elif message.get('type')=='progress' and data.get('max',0):
                         # Sampler progress may reset at a second stage; label it as stage progress.
+                        cur=self.active_phases.get(job['id'],{})
+                        self.active_phases[job['id']]={**cur,'step':int(data['value']),'max':int(data['max'])}
                         db.execute('UPDATE jobs SET progress=? WHERE id=? AND status IN (?,?)',(min(.94,max(.01,data['value']/data['max']*.9)),job['id'],'submitted','reconciling'))
-                        db.event('job.progress',{'job_id':job['id'],'project_id':job['project_id'],'stage_progress':data['value']/data['max']})
+                        db.event('job.progress',{'job_id':job['id'],'project_id':job['project_id'],'stage_progress':data['value']/data['max'],'phase':cur.get('phase')})
         except (OSError,websockets.WebSocketException,ValueError):
             return
 
@@ -740,6 +843,7 @@ class Dispatcher:
                         update_job(job['id'],'cancelled',finished=now(),error='This Studio-owned prompt was removed from the backend queue.');return
                 await asyncio.sleep(2)
         finally:
+            self.active_phases.pop(job['id'],None)
             listener.cancel()
             try:
                 await listener
@@ -894,13 +998,15 @@ class Dispatcher:
         selected=[current_video(s) for s in included]
         if can_export and project['settings'].get('auto_export',True) and state(project_id)['auto_run'] and included and all(v and v['approved'] for v in selected):
             from .autopilot import apply_automatic_audio_to_timeline,clear_run_reason
-            from .exports import rebuild_timeline, queue_export
+            from .exports import rebuild_timeline, queue_export, sync_timeline_clips
             clear_run_reason(project_id)
             timeline=project['timeline'];expected=[s['selected_video_id'] for s in included]
-            manual=timeline['settings'].get('manual_edit',timeline['revision']>2 and not timeline['settings'].get('partial'))
-            if not timeline['clips'] or (not manual and ([c['asset_id'] for c in timeline['clips']]!=expected or timeline['settings'].get('partial'))):rebuild_timeline(project_id)
-            if not manual:
-                apply_automatic_audio_to_timeline(project_id)
+            manual=bool(timeline['settings'].get('manual_edit',False))
+            if not timeline['clips'] or (not manual and ([c['asset_id'] for c in timeline['clips']]!=expected or timeline['settings'].get('partial'))):
+                rebuild_timeline(project_id)
+            elif manual and project['mode']=='automatic' and ([c['asset_id'] for c in timeline['clips']]!=expected or timeline['settings'].get('partial')):
+                sync_timeline_clips(project_id)
+            apply_automatic_audio_to_timeline(project_id)
             queue_export(project_id,automatic=True)
 
     async def reuse_completed(self,project_id):

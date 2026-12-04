@@ -31,6 +31,11 @@ class AutopilotStartInput(BaseModel):
 
 class AutopilotRecoverInput(BaseModel):
     step_down:bool=False
+    recover_uncertain:bool=True
+
+
+class FreeGpuInput(BaseModel):
+    include_ollama:bool=False
 
 
 @router.get('/autopilot/readiness')
@@ -97,6 +102,9 @@ async def autopilot_retry_failed(identifier:str,body:AutopilotRecoverInput|None=
                 frozen=json.loads(latest['snapshot']);frozen.update(manual_override=True,manual_requested_at=now())
                 queued=queue_snapshot(latest['kind'],frozen,automatic=latest['kind']!='qa',force=True,priority=20)
                 retried.append(queued['id'])
+    if not body or body.recover_uncertain:
+        for row in db.all("SELECT id FROM jobs WHERE project_id=? AND status='needs_attention' AND kind IN ('plan','image','video','qa','speech','music')",(identifier,)):
+            update_job(row['id'],'superseded',error='Cleared during Autopilot recovery.',finished=now())
     failed_export=db.one("SELECT * FROM jobs WHERE project_id=? AND kind='export' AND status='failed' ORDER BY created DESC LIMIT 1",(identifier,))
     if failed_export and not db.one("SELECT 1 FROM jobs WHERE project_id=? AND kind='export' AND status IN ('queued','running','completed') AND created>?",(identifier,failed_export['created'])):
         queued=queue_export(identifier,automatic=True)
@@ -111,8 +119,22 @@ async def autopilot_restart_comfy(identifier:str,body:AutopilotRecoverInput|None
     return await restart_comfy_and_resume(identifier,step_down=bool(body and body.step_down))
 
 
+@router.post('/projects/{identifier}/autopilot/stop')
+async def autopilot_stop(identifier:str,session=Depends(require_session)):
+    from .autopilot import clear_run_reason
+    db.project(identifier)
+    pause(identifier,True)
+    db.execute('UPDATE production_state SET auto_run=0 WHERE project_id=?',(identifier,))
+    clear_run_reason(identifier)
+    cancelled=0
+    for row in db.all("SELECT id FROM jobs WHERE project_id=? AND status IN ('queued','awaiting_review') AND json_extract(snapshot,'$.automatic')=1",(identifier,)):
+        update_job(row['id'],'cancelled',error='Autopilot run stopped by user.',finished=now())
+        cancelled+=1
+    return {'stopped':True,'cancelled_queued':cancelled}
+
+
 @router.post('/studio/free-gpu')
-async def free_studio_gpu(session=Depends(require_session)):
+async def free_studio_gpu(body:FreeGpuInput|None=None,session=Depends(require_session)):
     from .resources import resources
     active_gpu=db.one("SELECT id,kind FROM jobs WHERE kind IN ('image','video','plan','director','qa','outline','script') AND status IN ('running','submitted','reconciling') LIMIT 1")
     if active_gpu:
@@ -120,7 +142,8 @@ async def free_studio_gpu(session=Depends(require_session)):
     freed_comfy=False
     busy_comfy=False
     resident_ollama=[]
-    async with httpx.AsyncClient(timeout=6,trust_env=False) as client:
+    freed_ollama=[]
+    async with httpx.AsyncClient(timeout=8,trust_env=False) as client:
         try:
             q=await client.get(settings['comfy_url']+'/queue')
             if q.status_code==200:
@@ -136,9 +159,17 @@ async def free_studio_gpu(session=Depends(require_session)):
             ps=await client.get(settings['ollama_url']+'/api/ps')
             if ps.status_code==200:
                 resident_ollama=[m.get('name') for m in ps.json().get('models',[]) if m.get('name')]
+                if body and body.include_ollama and resident_ollama:
+                    for name in resident_ollama:
+                        try:
+                            resp=await client.post(settings['ollama_url']+'/api/generate',json={'model':name,'keep_alive':0,'stream':False})
+                            if resp.status_code==200:
+                                freed_ollama.append(name)
+                        except httpx.HTTPError:
+                            pass
         except httpx.HTTPError:
             pass
-    return {'freed_comfy':freed_comfy,'busy_comfy':busy_comfy,'resident_ollama':resident_ollama,'gpu':resources().get('gpu')}
+    return {'freed_comfy':freed_comfy,'busy_comfy':busy_comfy,'resident_ollama':resident_ollama,'freed_ollama':freed_ollama,'gpu':resources().get('gpu')}
 
 
 @router.get('/workflows')
@@ -158,13 +189,14 @@ async def discover(session=Depends(require_session)):
 async def production(identifier:str,body:ProductionInput,session=Depends(require_session)):
     if not registry.list():
         await registry.discover()
-    from .autopilot import clear_run_reason,queue_missing_automatic_qa
+    from .autopilot import clear_run_reason,queue_automatic_audio,queue_missing_automatic_qa
     from .production import Dispatcher
     dispatcher=Dispatcher()
     if body.scope=='all':
         clear_run_reason(identifier)
         await dispatcher.reuse_completed(identifier)
         await queue_missing_automatic_qa(identifier)
+        await queue_automatic_audio(identifier)
     result=produce(identifier,body.scope,body.scene_id,body.scene_ids)
     if body.scope=='all':
         await dispatcher.maybe_export(identifier)
@@ -183,7 +215,7 @@ async def resume_project(identifier:str,session=Depends(require_session)):
     project=db.project(identifier)
     if project['mode']!='automatic':
         return pause(identifier,False)
-    from .autopilot import clear_run_reason,queue_missing_automatic_qa,set_run_reason,start_autopilot
+    from .autopilot import clear_run_reason,queue_automatic_audio,queue_missing_automatic_qa,set_run_reason,start_autopilot
     from .production import Dispatcher
     pending=db.one(
         "SELECT id FROM jobs WHERE project_id=? AND status IN ('queued','running','submitted','reconciling') LIMIT 1",
@@ -208,6 +240,7 @@ async def resume_project(identifier:str,session=Depends(require_session)):
     dispatcher=Dispatcher()
     await dispatcher.reuse_completed(identifier)
     await queue_missing_automatic_qa(identifier)
+    await queue_automatic_audio(identifier)
     try:
         produce(identifier,'all')
     except ValueError as err:
@@ -404,3 +437,29 @@ async def export(identifier:str,session=Depends(require_session)):
 async def editing_preview(identifier:str,session=Depends(require_session)):
     job=queue_export(identifier,preview=True)
     return {'job_id':job['id']}
+
+
+@router.post('/scenes/{identifier}/reroll')
+async def reroll_scene(identifier:str,session=Depends(require_session)):
+    scene=db.scene(identifier)
+    project=db.project(scene['project_id'])
+    if scene['body'].get('disabled'):
+        raise ValueError('Include this scene before re-rolling it.')
+    new_seed=(int(scene['body'].get('seed',26102026))+7919)%(2**63)
+    updated=db.update_scene(identifier,scene['revision'],body={**scene['body'],'seed':new_seed})
+    supersede_pending(identifier)
+    if not registry.list():
+        try:
+            await registry.discover()
+        except Exception:
+            pass
+    if project['mode']=='automatic':
+        from .autopilot import clear_run_reason,queue_automatic_audio
+        clear_run_reason(project['id'])
+        pause(project['id'],False)
+        db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?',(project['id'],))
+        await queue_automatic_audio(project['id'])
+        res=produce(project['id'],'all')
+    else:
+        res=produce(project['id'],'selected_still',identifier)
+    return {'seed':new_seed,'scene':updated,**res}
