@@ -63,7 +63,8 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
   const defaultsData = defaultsQuery.data;
   const recommendedLlm = defaultsData?.recommended?.llm || localModels[0]?.name || "";
   const completionModels: Model[] = defaultsData?.choices?.llm?.length ? defaultsData.choices.llm : localModels;
-  const voicesQualified = !!(defaultsData?.audio_packs?.["voices-expressive"]?.qualified || defaultsData?.audio_packs?.["voices-small"]?.qualified);
+  const expressiveQualified = !!defaultsData?.audio_packs?.["voices-expressive"]?.qualified;
+  const voicesQualified = !!(expressiveQualified || defaultsData?.audio_packs?.["voices-small"]?.qualified);
   const audioQualified = !!(voicesQualified || defaultsData?.audio_packs?.music?.qualified);
   const defaultConfiguredLlm = defaultsData?.settings?.default_llm || "auto";
   const defaultConfiguredMode: Mode = defaultsData?.settings?.default_mode || "hybrid";
@@ -274,9 +275,11 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
                   <span>
                     Include AI dialogue, music &amp; SFX automatically
                     <small>
-                      {audioQualified
-                        ? "Plans a recurring character cast with distinct voices, ducked score, and sound effects."
-                        : "Set up Voices or Music in Setup & downloads first to unlock automatic audio."}
+                      {expressiveQualified
+                        ? "Plans a recurring character cast with expressive acting voices, ducked score, and sound effects."
+                        : audioQualified
+                          ? "Plans a recurring cast with preset voices, ducked score, and SFX. Add Expressive voices in Setup (one click) for acting cues."
+                          : "Open Setup & downloads → Set up TV audio (one click) to unlock automatic cast voices, music, and SFX."}
                     </small>
                   </span>
                 </label>

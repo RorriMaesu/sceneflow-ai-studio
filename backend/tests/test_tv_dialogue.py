@@ -306,3 +306,55 @@ def test_cast_patch_and_default_audio_style_endpoints(connected):
     assert ok.json()['default_audio_style'] == 'dialogue'
     bad = client.patch('/api/settings', json={'default_audio_style': 'opera'}, headers=headers)
     assert bad.status_code == 422
+
+
+def test_tv_audio_bundle_quote_and_start_skips_ready_packs(connected, tmp_path, monkeypatch):
+    from studio import storage, tool_setup
+    client, headers, _ = connected
+    root_path = tmp_path / 'bundle-root'
+    root_path.mkdir()
+    monkeypatch.setattr(storage, 'checked_root', lambda _rid: root_path)
+    monkeypatch.setattr(storage, 'role_folder', lambda _role: root_path)
+    monkeypatch.setattr(storage, 'require_space', lambda _p, _b: None)
+
+    monkeypatch.setattr(
+        model_library,
+        'list_packs',
+        lambda: [
+            {'id': 'voices-expressive', 'state': 'needs_download'},
+            {'id': 'music', 'state': 'ready'},
+            {'id': 'effects', 'state': 'needs_download'},
+        ],
+    )
+    quoted = []
+    def fake_quote(pack_id, session):
+        qid = f'q-{pack_id}'
+        quoted.append(pack_id)
+        return {
+            'id': qid,
+            'pack_id': pack_id,
+            'runtime_id': 'speech' if pack_id == 'voices-expressive' else 'effects',
+            'model_download_bytes': 1000,
+            'program_download_bytes_upper': 500,
+            'models': [{'pack_id': pack_id, 'root_id': 'r1', 'download_bytes': 1000}],
+            'program': {'root_id': 'r1', 'download_bytes_upper': 500},
+        }
+    started = []
+    monkeypatch.setattr(tool_setup, 'quote', fake_quote)
+    monkeypatch.setattr(tool_setup, 'start', lambda qid, session, confirm: started.append((qid, confirm)) or {'id': f's-{qid}', 'status': 'queued'})
+
+    r_quote = client.post('/api/setup/tools/bundle/tv-audio/quote', json={}, headers=headers)
+    assert r_quote.status_code == 200
+    body = r_quote.json()
+    assert body['already_ready'] is False
+    assert body['ready_packs'] == ['music']
+    assert quoted == ['voices-expressive', 'effects']
+    assert body['download_bytes_upper'] == 3000
+
+    r_reject = client.post('/api/setup/tools/bundle', json={'quote_id': body['id'], 'confirm': False}, headers=headers)
+    assert r_reject.status_code == 422
+
+    r_start = client.post('/api/setup/tools/bundle', json={'quote_id': body['id'], 'confirm': True}, headers=headers)
+    assert r_start.status_code == 200
+    assert started == [('q-voices-expressive', True), ('q-effects', True)]
+

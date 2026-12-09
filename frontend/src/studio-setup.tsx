@@ -19,6 +19,7 @@ export function StudioSetup({ act, done, onFirstShot, returnToShot }: { act: any
   });
   const [busy, setBusy] = useState(false);
   const [toolQuote,setToolQuote]=useState<any>();
+  const [bundleQuote,setBundleQuote]=useState<any>();
   const [quote, setQuote] = useState<any>();
   const [runtimeQuote, setRuntimeQuote] = useState<any>();
   const [sample, setSample] = useState("");
@@ -26,7 +27,7 @@ export function StudioSetup({ act, done, onFirstShot, returnToShot }: { act: any
   const [selectedRoot, setSelectedRoot] = useState("");
   const [stagedRoutes,setStagedRoutes]=useState<Record<string,string>>({});
   const data = query.data;
-  useEffect(() => { if (quote || runtimeQuote || toolQuote) { const review = document.getElementById("download-review"); review?.scrollIntoView({ block: "start" }); review?.focus({ preventScroll: true }); } }, [quote, runtimeQuote,toolQuote]);
+  useEffect(() => { if (quote || runtimeQuote || toolQuote || bundleQuote) { const review = document.getElementById("download-review"); review?.scrollIntoView({ block: "start" }); review?.focus({ preventScroll: true }); } }, [quote, runtimeQuote,toolQuote,bundleQuote]);
   async function run(action: () => Promise<any>, message = "Setup updated.") {
     if (busy) return;
     setBusy(true);
@@ -143,13 +144,80 @@ export function StudioSetup({ act, done, onFirstShot, returnToShot }: { act: any
       </div>
       {data.memory_manager?.active && <p role="status">A creation task is using the graphics card. Other requests will wait for a safe turn.</p>}
     </details>
+    {(() => {
+      const tvIds = ["voices-expressive", "music", "effects"];
+      const tvPacks = tvIds.map((id) => data.packs.find((p: any) => p.id === id)).filter(Boolean);
+      const tvMissing = tvPacks.filter((p: any) => p.state !== "ready");
+      const tvRunning = tvIds.some((id) => data.tool_setups?.some((j: any) => j.pack_id === id && ["queued", "downloading", "programs", "testing"].includes(j.status)));
+      return (
+        <section className="panel settings-panel">
+          <h3>TV-show audio (Expressive voices · Music · Sound effects)</h3>
+          <p>
+            One-click setup for multi-character acting voices, background score, and scene sound effects. All pinned files are verified automatically.
+          </p>
+          <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center" }}>
+            {tvPacks.map((p: any) => (
+              <span key={p.id} className="badge">
+                {p.name}: {p.state === "ready" ? "Ready" : states[p.state] || p.state}
+              </span>
+            ))}
+          </div>
+          {tvMissing.length > 0 ? (
+            <div className="button-row" style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                className="button primary"
+                disabled={busy || !hasFolders || tvRunning}
+                onClick={() => run(async () => {
+                  setQuote(undefined);
+                  setRuntimeQuote(undefined);
+                  setToolQuote(undefined);
+                  const res = await request("/api/setup/tools/bundle/tv-audio/quote", {});
+                  if (!res.already_ready) setBundleQuote(res);
+                  return res;
+                }, "TV audio bundle size and folders checked.")}
+              >
+                {tvRunning ? "Setting up TV audio…" : tvMissing.length === tvPacks.length ? "Set up TV audio (one click)" : `Finish TV audio (${tvMissing.map((p: any) => p.name).join(" + ")})`}
+              </button>
+            </div>
+          ) : (
+            <p className="muted" style={{ marginTop: 8 }}>Expressive voices, music, and sound effects are all ready on this PC.</p>
+          )}
+        </section>
+      );
+    })()}
+    {bundleQuote && (
+      <section className="panel settings-panel" id="download-review" tabIndex={-1} aria-label="Review TV audio bundle setup">
+        <h3>Install TV-show audio bundle</h3>
+        <p>
+          Setting up <strong>{bundleQuote.packs.map((p: any) => data.packs.find((x: any) => x.id === p.pack_id)?.name || p.pack_id).join(", ")}</strong>. Up to <strong>{size(bundleQuote.download_bytes_upper)}</strong> to download (cached files and already-installed runtimes are reused automatically).
+        </p>
+        {Object.entries(bundleQuote.working_bytes_by_volume || {}).map(([volume, bytes]) => (
+          <p key={volume}>{volume}: allow {size(Number(bytes))} of working space, plus the storage reserve.</p>
+        ))}
+        <p>{bundleQuote.note}</p>
+        <div className="button-row">
+          <button
+            className="button primary"
+            disabled={busy}
+            onClick={() => run(async () => {
+              await request("/api/setup/tools/bundle", { quote_id: bundleQuote.id, confirm: true });
+              setBundleQuote(undefined);
+            }, "TV audio setup started. SceneFlow will download, verify, and test each tool in order.")}
+          >
+            Install &amp; test TV audio
+          </button>
+          <button className="button" disabled={busy} onClick={() => setBundleQuote(undefined)}>Not now</button>
+        </div>
+      </section>
+    )}
     <details className="panel settings-panel">
       <summary>Add voices, music and other tools</summary>
       <p>You can finish setup using your existing tools. Speech, music and other additions are optional.</p>
       {!hasFolders && <p role="status">Choose your studio folders above before downloading or setting up add-on tools.</p>}
       <div className="setup-tools">
         {data.packs.map((p: any) => <article className="setup-tool" key={p.id}>
-          <div><h4>{p.name}</h4><span className="badge">{states[p.state] || p.state}</span></div>
+          <div><h4>{p.name}{p.id === "voices-expressive" ? " · Recommended" : ""}</h4><span className="badge">{states[p.state] || p.state}</span></div>
           <p>{p.reason}</p>
           <div className="button-row">
             {['voices-small','voices-expressive','music','effects','captions','alignment'].includes(p.id)&&p.state!=='ready'&&<button className="button primary" disabled={busy||!hasFolders||data.tool_setups?.some((j:any)=>j.pack_id===p.id&&['queued','downloading','programs','testing'].includes(j.status))} onClick={()=>run(async()=>{setQuote(undefined);setRuntimeQuote(undefined);setToolQuote(await request(`/api/setup/tools/${p.id}/quote`,{}));},'Complete setup size and folders checked.')}>Set up {p.name.toLowerCase()}</button>}

@@ -9,6 +9,7 @@ from .security import require_session
 
 router=APIRouter(prefix='/api/setup/tools')
 ALLOWED={'voices-small','voices-expressive','music','effects','captions','alignment'}
+BUNDLES={'tv-audio':['voices-expressive','music','effects']}
 ACTIVE={'queued','downloading','programs','testing'}
 lock=threading.RLock()
 def serialized(fn):
@@ -137,6 +138,72 @@ class Confirm(BaseModel):
 async def review(pack_id:str,session=Depends(require_session)):return await asyncio.to_thread(quote,pack_id,session)
 @router.post('')
 async def install(body:Confirm,session=Depends(require_session)):return await asyncio.to_thread(start,body.quote_id,session,body.confirm)
+
+
+def quote_bundle(bundle_id,session):
+    migrate()
+    if bundle_id not in BUNDLES:raise ValueError('Choose a supported Studio tool bundle.')
+    pack_states={p['id']:p for p in models.list_packs()}
+    target_packs=BUNDLES[bundle_id]
+    ready_packs=[pid for pid in target_packs if pack_states.get(pid,{}).get('state')=='ready']
+    active_packs=[pid for pid in target_packs if db.one("SELECT 1 FROM tool_setups WHERE pack_id=? AND status IN ('queued','downloading','programs','testing')",(pid,))]
+    missing=[pid for pid in target_packs if pid not in ready_packs and pid not in active_packs]
+    if not missing:
+        return {'id':None,'bundle_id':bundle_id,'already_ready':True,'packs':[],'ready_packs':ready_packs,'active_packs':active_packs,'download_bytes_upper':0,'model_download_bytes':0,'program_download_bytes_upper':0,'working_bytes_by_volume':{},'note':'Every tool in this TV audio bundle is already ready or setting up.'}
+    subquotes=[quote(pid,session) for pid in missing]
+    seen_runtimes=set()
+    program_bytes=0
+    needs={}
+    for sq in subquotes:
+        for m in sq['models']:
+            anchor=storage.checked_root(m['root_id']).anchor
+            needs[anchor]=needs.get(anchor,0)+m['download_bytes']
+        prog=sq.get('program')
+        if prog and sq['runtime_id'] not in seen_runtimes:
+            seen_runtimes.add(sq['runtime_id'])
+            program_bytes+=prog['download_bytes_upper']
+            anchor=storage.checked_root(prog['root_id']).anchor
+            needs[anchor]=needs.get(anchor,0)+12*1024**3
+            cache=storage.role_folder('cache')
+            needs[cache.anchor]=needs.get(cache.anchor,0)+prog['download_bytes_upper']
+    for anchor,required in needs.items():
+        storage.require_space(anchor,required)
+    model_bytes=sum(sq['model_download_bytes'] for sq in subquotes)
+    value={
+        'bundle_id':bundle_id,
+        'already_ready':False,
+        'packs':[{'pack_id':sq['pack_id'],'quote_id':sq['id'],'model_download_bytes':sq['model_download_bytes'],'program_download_bytes_upper':sq['program_download_bytes_upper'],'runtime_id':sq['runtime_id'],'models':sq['models'],'program':sq['program']} for sq in subquotes],
+        'ready_packs':ready_packs,
+        'active_packs':active_packs,
+        'model_download_bytes':model_bytes,
+        'program_download_bytes_upper':program_bytes,
+        'download_bytes_upper':model_bytes+program_bytes,
+        'working_bytes_by_volume':needs,
+        'note':'Downloads verified pinned models from HuggingFace, sets up isolated private runtimes if needed, and runs each short GPU sample test automatically.',
+    }
+    key=uid()
+    db.execute('INSERT INTO tool_setup_quotes VALUES(?,?,?,?)',(key,session['hash'],encode(value),now()+1800))
+    return {'id':key,**value}
+
+
+@serialized
+def start_bundle(quote_id,session,confirm):
+    migrate()
+    row=db.one('SELECT * FROM tool_setup_quotes WHERE id=? AND session=? AND expires>?',(quote_id,session['hash'],now()))
+    if not confirm or not row:raise ValueError('Review the complete bundle size and folders, then choose Install and test.')
+    value=json.loads(row['body'])
+    if 'bundle_id' not in value:raise ValueError('Choose a valid tool bundle review.')
+    started=[]
+    for item in value['packs']:
+        started.append(start(item['quote_id'],session,True))
+    db.execute('DELETE FROM tool_setup_quotes WHERE id=?',(quote_id,))
+    return {'bundle_id':value['bundle_id'],'started':started,'ready_packs':value.get('ready_packs',[])}
+
+
+@router.post('/bundle/{bundle_id}/quote')
+async def review_bundle(bundle_id:str,session=Depends(require_session)):return await asyncio.to_thread(quote_bundle,bundle_id,session)
+@router.post('/bundle')
+async def install_bundle(body:Confirm,session=Depends(require_session)):return await asyncio.to_thread(start_bundle,body.quote_id,session,body.confirm)
 @router.post('/{identifier}/continue')
 async def resume(identifier:str,session=Depends(require_session)):
     row=db.one('SELECT * FROM tool_setups WHERE id=?',(identifier,))

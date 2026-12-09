@@ -29,6 +29,12 @@ Choose **New production**, give it a name, and open **Story**. If you don’t ha
 
 To **generate original AI footage**, choose **Make an AI shot** on **My productions**. Studio checks your graphics card, models, and export folder before offering **Generate my shot**. The guided preset targets a 16 GB-class NVIDIA GPU and a 32 GB-class PC. A fresh full model download is about 55.3 GB. The editing tutorial and imported footage work separately. [AI setup and production guide](docs/PRODUCTION_GUIDE.md#generate-your-first-ai-shot)
 
+## TV-style multi-character cast, dialogue & expressive voices
+
+New Autopilot productions default to **TV Dialogue & Cast** mode: the Director plans a recurring cast bible with locked visual appearances and distinct voices, writes short scene-level character banter with acting cues, mixes LUFS-balanced dialogue/music/SFX with smooth sidechain ducking, and burns in speaker-labeled subtitles.
+
+To enable full TV audio with zero manual configuration, open **Setup & downloads** and select **Set up TV audio (one click)**. Studio automatically downloads the verified, SHA-256-pinned **Expressive voices** (`Qwen3-TTS-12Hz-1.7B-CustomVoice`), **Music**, and **Sound effects** packs, sets up isolated local runtimes, and runs each GPU sample test for you. (Model weight files are downloaded on demand rather than stored directly in Git due to GitHub's 100 MB file limit.)
+
 ## Bring a project from an older installation
 
 1. **In the old Studio**, open the project, expand **Video settings & advanced controls**, and select **Download project backup**. Older versions show **Back up** followed by **Download bundle**. For a whole show, select it in the production library and choose **Download whole production backup**.
