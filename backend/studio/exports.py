@@ -63,10 +63,10 @@ def save_timeline(project_id,revision,clips,audio,settings,automatic=False,on_sa
             raise ValueError('An audio track must belong to this project.')
         duration=json.loads(asset['metadata'])['duration']
         track.setdefault('trim_out',duration)
-        start=float(track.get('trim_in',0));end=float(track['trim_out'])
-        numbers=[start,end,float(track.get('start',0)),float(track.get('volume',1)),float(track.get('fade_in',0)),float(track.get('fade_out',0))]
-        if not all(math.isfinite(v) for v in numbers) or not 0<=start<end<=duration+.1 or not 0<=numbers[2]<=36000 or not 0<=numbers[3]<=4 or not 0<=min(numbers[4:])<=max(numbers[4:])<=3600 or track.get('role','music') not in ['music','voiceover','effects']:
-            raise ValueError('Audio trim, placement, volume, fade or role is invalid.')
+        start=float(track.get('trim_in',0));end=float(track['trim_out']);aspeed=float(track.get('speed',1))
+        numbers=[start,end,float(track.get('start',0)),float(track.get('volume',1)),float(track.get('fade_in',0)),float(track.get('fade_out',0)),aspeed]
+        if not all(math.isfinite(v) for v in numbers) or not 0<=start<end<=duration+.1 or not 0<=numbers[2]<=36000 or not 0<=numbers[3]<=4 or not 0<=min(numbers[4:6])<=max(numbers[4:6])<=3600 or not .5<=aspeed<=1.5 or track.get('role','music') not in ['music','voiceover','effects']:
+            raise ValueError('Audio trim, placement, volume, fade, speed or role is invalid.')
     width=int(settings.get('width',1920));height=int(settings.get('height',1080));fps=int(settings.get('fps',30))
     if not 64<=width<=3840 or not 64<=height<=2160 or width%2 or height%2 or not 1<=fps<=60:
         raise ValueError('Choose an even export size up to 3840×2160 and a frame rate from 1 to 60.')

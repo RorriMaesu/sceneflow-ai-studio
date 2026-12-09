@@ -537,7 +537,19 @@ class Dispatcher:
             await asyncio.sleep(2)
 
     def next_job(self):
-        jobs = db.all("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC,CASE kind WHEN 'plan' THEN 0 WHEN 'director' THEN 0 WHEN 'image' THEN 1 WHEN 'qa' THEN 2 WHEN 'video' THEN 3 ELSE 4 END,created")
+        jobs = db.all(
+            "SELECT j.* FROM jobs j "
+            "LEFT JOIN assets qa_a ON j.kind='qa' AND qa_a.id=json_extract(j.snapshot,'$.asset_id') "
+            "WHERE j.status='queued' "
+            "ORDER BY j.priority DESC, "
+            "CASE "
+            "WHEN j.kind IN ('plan','director') THEN 0 "
+            "WHEN j.kind='image' THEN 1 "
+            "WHEN j.kind='qa' AND COALESCE(json_extract(j.snapshot,'$.asset_kind'), qa_a.kind, 'image')='image' THEN 2 "
+            "WHEN j.kind='video' THEN 3 "
+            "WHEN j.kind='qa' THEN 4 "
+            "ELSE 5 END, j.created"
+        )
         for job in jobs:
             if self.deferred.get(job['id'],0)>time.monotonic():continue
             project = db.one('SELECT id,mode,archived,settings FROM projects WHERE id=?',(job['project_id'],))
@@ -938,6 +950,21 @@ class Dispatcher:
         update_job(job['id'],'completed',progress=1,finished=now(),error=None)
         registry.verified(snap['workflow_id'],{'job_id':job['id'],'asset_id':candidate['id'],'metadata':json.loads(candidate['metadata'])})
         if snap.get('edit_operation'):return
+        from .quality import technical_visual_check
+        tech_qa=await asyncio.to_thread(technical_visual_check,candidate)
+        if tech_qa:
+            meta=json.loads(candidate['metadata']) if isinstance(candidate['metadata'],str) else dict(candidate['metadata'])
+            meta['technical_qa']=tech_qa
+            db.execute('UPDATE assets SET metadata=? WHERE id=?',(encode(meta),candidate['id']))
+            candidate=db.one('SELECT * FROM assets WHERE id=?',(candidate['id'],))
+            if snap.get('automatic') and project['mode']=='automatic' and not tech_qa['passed'] and int(snap.get('technical_qa_retry',0))<1:
+                retry_snap=copy.deepcopy(snap)
+                retry_snap['technical_qa_retry']=int(snap.get('technical_qa_retry',0))+1
+                if isinstance(retry_snap.get('seed'),int):
+                    retry_snap['seed']=(retry_snap['seed']+2027)%(2**63)
+                queue_snapshot(job['kind'],retry_snap,automatic=True,force=True)
+                db.event('qa.technical_retry',{'project_id':project['id'],'scene_id':job['scene_id'],'job_id':job['id'],'asset_id':candidate['id'],'issues':tech_qa['issues']})
+                return
         mode=project['settings'].get('qa_'+job['kind']+'_mode','every')
         should_review=project['settings'].get('qa_enabled') and project['settings'].get('qa_auto',True) and mode!='off'
         if should_review and mode=='selected' and snap.get('candidate_index',0)>0 and not snap.get('quality_retry'):

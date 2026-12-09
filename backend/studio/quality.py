@@ -61,6 +61,30 @@ def samples(asset):
     return encoded,technical
 
 
+def technical_visual_check(asset):
+    """Zero-VRAM CPU check for black frames, static/frozen video motion, or abrupt flash glitches."""
+    try:
+        _,technical=samples(asset)
+    except Exception:
+        return None
+    issues=[]
+    if technical['dark_samples']>=max(1,technical['sample_count']//2):
+        issues.append({'code':'dark_frames','severity':'high','description':f"{technical['dark_samples']} of {technical['sample_count']} sampled frames are near-black."})
+    diffs=technical.get('sample_differences') or []
+    if asset['kind']=='video':
+        if diffs and max(diffs)<0.8:
+            issues.append({'code':'frozen_motion','severity':'high','description':f"Video motion appears static or frozen (max frame difference {max(diffs):.2f})."})
+        if technical.get('abrupt_sample_changes',0)>=3:
+            issues.append({'code':'abrupt_glitches','severity':'medium','description':f"Detected {technical['abrupt_sample_changes']} abrupt visual jumps across sampled frames."})
+    return {
+        'passed':not any(i['severity']=='high' for i in issues),
+        'dark_samples':technical['dark_samples'],
+        'max_frame_diff':round(max(diffs),3) if diffs else None,
+        'abrupt_sample_changes':technical['abrupt_sample_changes'],
+        'issues':issues,
+    }
+
+
 async def queue_review(asset_id,model=None,automatic=False):
     from .model_selection import resolve_qa_model
     from .production import pause,queue_snapshot
@@ -76,7 +100,7 @@ async def queue_review(asset_id,model=None,automatic=False):
         if 'vision' not in details['capabilities']:raise ValueError('The selected QA model does not advertise vision support.')
     scene=db.scene(asset['scene_id']);generation=db.one('SELECT snapshot FROM jobs WHERE id=?',(asset['job_id'],)) if asset['job_id'] else None
     frozen=json.loads(generation['snapshot']) if generation else {}
-    snapshot={'project_id':project['id'],'scene_id':scene['id'],'scene_title':scene['title'],'asset_id':asset_id,'asset_sha256':asset['sha256'],'model':model,'model_size':details.get('size'),'generation_job_id':asset['job_id'],'allow_actions':automatic,'scene_revision_id':json.loads(asset['metadata']).get('scene_revision_id',scene['revision_id']),'scene_brief':frozen.get('scene_brief',scene['body'].get('summary','')),'image_prompt':frozen.get('image_prompt',scene['body'].get('image_prompt','')),'video_prompt':frozen.get('video_prompt',scene['body'].get('video_prompt','')),'qa_policy':{k:copy.deepcopy(project['settings'].get(k)) for k in ['qa_rubric','qa_threshold','qa_regenerate','max_retries']}}
+    snapshot={'project_id':project['id'],'scene_id':scene['id'],'scene_title':scene['title'],'asset_id':asset_id,'asset_kind':asset['kind'],'asset_sha256':asset['sha256'],'model':model,'model_size':details.get('size'),'generation_job_id':asset['job_id'],'allow_actions':automatic,'scene_revision_id':json.loads(asset['metadata']).get('scene_revision_id',scene['revision_id']),'scene_brief':frozen.get('scene_brief',scene['body'].get('summary','')),'image_prompt':frozen.get('image_prompt',scene['body'].get('image_prompt','')),'video_prompt':frozen.get('video_prompt',scene['body'].get('video_prompt','')),'qa_policy':{k:copy.deepcopy(project['settings'].get(k)) for k in ['qa_rubric','qa_threshold','qa_regenerate','max_retries']}}
     from .continuity import owned_references
     reference_ids=frozen.get('reference_asset_ids',project['settings'].get('reference_asset_ids',[]))
     snapshot.update(reference_assets=owned_references(db,project['id'],reference_ids),visual_rules=frozen.get('visual_rules',project['settings'].get('visual_rules','')))

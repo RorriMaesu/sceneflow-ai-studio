@@ -285,7 +285,8 @@ def _sync_captions(con,project_id,changed):
     for key,(line,track) in changed.items():
         if key in linked:
             start=track['start']
-            replacements.append({'script_line_id':key,'start':start,'end':start+track['trim_out']-track['trim_in'],
+            speed=float(track.get('speed',1) or 1)
+            replacements.append({'script_line_id':key,'start':start,'end':start+(track['trim_out']-track['trim_in'])/max(.5,speed),
                                  'text':line['text']})
     if not replacements:return
     keys={c['script_line_id'] for c in replacements}

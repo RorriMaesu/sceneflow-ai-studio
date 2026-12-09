@@ -1002,8 +1002,60 @@ def _timeline_scene_spans(clips):
     return spans, cursor
 
 
+def _plan_voiceover_layout(placed_rows, scene_spans, total_video_dur):
+    """Place spoken lines aligned to scene boundaries with bounded pitch-safe atempo to prevent overlaps or end cutoffs."""
+    gap = 0.12
+    layout = []
+    cursor = 0.0
+    for idx, row in enumerate(placed_rows):
+        raw_dur = max(0.2, float(json.loads(row['metadata']).get('duration', 1.5)) if row['metadata'] else 1.5)
+        sid = row.get('scene_id')
+        anchor = scene_spans[sid][0] if sid in scene_spans else cursor
+        start = max(cursor, anchor)
+        next_anchor = total_video_dur
+        for nxt in placed_rows[idx + 1:]:
+            nsid = nxt.get('scene_id')
+            if nsid in scene_spans:
+                next_anchor = scene_spans[nsid][0]
+                break
+        if total_video_dur > 0.25:
+            avail = max(0.35, next_anchor - start - gap)
+            speed = round(min(1.22, raw_dur / avail), 3) if raw_dur > avail + 0.04 else 1.0
+        else:
+            speed = 1.0
+        eff_dur = raw_dur / speed
+        layout.append({'row': row, 'raw_dur': raw_dur, 'start': round(start, 3), 'speed': speed, 'eff_dur': eff_dur})
+        cursor = start + eff_dur + gap
+
+    # Global safety pass: ensure the final narration finishes cleanly inside total_video_dur without overlaps.
+    if total_video_dur > 0.5 and layout and layout[-1]['start'] + layout[-1]['eff_dur'] > total_video_dur - 0.06:
+        min_gap = 0.08
+        total_raw = sum(item['raw_dur'] for item in layout)
+        usable = max(0.5, total_video_dur - 0.08 - min_gap * max(0, len(layout) - 1))
+        if total_raw > usable:
+            global_speed = round(min(1.35, total_raw / usable), 3)
+            for item in layout:
+                if item['speed'] < global_speed:
+                    item['speed'] = global_speed
+                    item['eff_dur'] = item['raw_dur'] / global_speed
+        # Pack cleanly backwards from video end if still overflowing.
+        end_cursor = total_video_dur - 0.06
+        for item in reversed(layout):
+            latest_start = max(0.0, end_cursor - item['eff_dur'])
+            if item['start'] > latest_start:
+                item['start'] = round(latest_start, 3)
+            end_cursor = item['start'] - min_gap
+        # Forward sweep guarantees strictly non-overlapping starts.
+        fwd = 0.0
+        for item in layout:
+            if item['start'] < fwd:
+                item['start'] = round(fwd, 3)
+            fwd = item['start'] + item['eff_dur'] + min_gap
+    return layout
+
+
 def apply_automatic_audio_to_timeline(project_id):
-    """Attach completed automatic narration, music (with ducking/looping), and synced captions before MP4 export."""
+    """Attach completed automatic narration, calibrated music/SFX (with smooth ducking), and synced captions before MP4 export."""
     from . import music_planning, script_audio
     from .exports import save_timeline
 
@@ -1021,6 +1073,7 @@ def apply_automatic_audio_to_timeline(project_id):
     scene_starts = {sid: span[0] for sid, span in scene_spans.items()}
 
     placed_rows = []
+    voice_speeds = {}
     if want_audio:
         raw_placed = db.all(
             'SELECT l.id, l.scene_id, l.auto_timing, l.start, l.text, l.created, a.metadata FROM script_lines l '
@@ -1032,20 +1085,40 @@ def apply_automatic_audio_to_timeline(project_id):
         placed_rows.sort(key=lambda r: (scene_starts.get(r['scene_id'], float('inf')), r['created'] or 0.0))
 
     if want_audio and placed_rows:
-        line_cursor = 0.0
-        for row in placed_rows:
-            dur = float(json.loads(row['metadata']).get('duration', 1.5)) if row['metadata'] else 1.5
-            target_start = max(line_cursor, scene_starts[row['scene_id']]) if row['scene_id'] in scene_starts else line_cursor
-            if total_video_dur > 0.25:
-                target_start = min(target_start, max(0.0, total_video_dur - 0.15))
+        layout = _plan_voiceover_layout(placed_rows, scene_spans, total_video_dur)
+        for item in layout:
+            row = item['row']
+            target_start = item['start']
+            voice_speeds[row['id']] = item['speed']
             if abs((row['start'] or 0.0) - target_start) > 1e-4 or row['auto_timing']:
                 db.execute('UPDATE script_lines SET start=?, auto_timing=0 WHERE id=?', (target_start, row['id']))
                 row['start'] = target_start
-            line_cursor = target_start + dur + 0.15
+            row['_eff_dur'] = item['eff_dur']
         try:
             script_audio.place_script(project_id, only={r['id'] for r in placed_rows})
         except Exception:
             pass
+        # Persist calibrated speed and auto_level onto placed voiceover tracks before caption generation.
+        refreshed = db.project(project_id)['timeline']
+        vo_tracks = list(refreshed.get('audio', []))
+        vo_changed = False
+        for t in vo_tracks:
+            lid = t.get('script_line_id')
+            if lid in voice_speeds:
+                desired_speed = voice_speeds[lid]
+                if abs(float(t.get('speed', 1.0)) - desired_speed) > 1e-3 or not t.get('auto_level'):
+                    t['speed'] = desired_speed
+                    t['auto_level'] = True
+                    vo_changed = True
+        if vo_changed:
+            save_timeline(
+                project_id,
+                refreshed['revision'],
+                refreshed['clips'],
+                vo_tracks,
+                {**refreshed['settings'], 'audio_mode': 'mixed'},
+                automatic=True,
+            )
 
     if want_captions and clips and total_video_dur > 0.05:
         try:
@@ -1073,7 +1146,7 @@ def apply_automatic_audio_to_timeline(project_id):
                             continue
                         if scene['id'] in placed_by_scene:
                             for r in placed_by_scene[scene['id']]:
-                                rdur = float(json.loads(r['metadata']).get('duration', 1.5)) if r['metadata'] else 1.5
+                                rdur = float(r.get('_eff_dur') or (json.loads(r['metadata']).get('duration', 1.5) if r['metadata'] else 1.5))
                                 rst = float(r['start'] or 0.0)
                                 text = ' '.join(str(r['text']).split())[:1000]
                                 if text:
@@ -1084,7 +1157,7 @@ def apply_automatic_audio_to_timeline(project_id):
                                 st, en = scene_spans[scene['id']]
                                 built_items.append({'start': st, 'end': en, 'text': narr})
                     for r in placed_by_scene.get(None, []):
-                        rdur = float(json.loads(r['metadata']).get('duration', 1.5)) if r['metadata'] else 1.5
+                        rdur = float(r.get('_eff_dur') or (json.loads(r['metadata']).get('duration', 1.5) if r['metadata'] else 1.5))
                         rst = float(r['start'] or 0.0)
                         text = ' '.join(str(r['text']).split())[:1000]
                         if text:
@@ -1114,7 +1187,8 @@ def apply_automatic_audio_to_timeline(project_id):
     audio_changed = False
 
     music_asset = db.one(
-        "SELECT * FROM assets WHERE project_id=? AND kind='audio' AND json_extract(metadata,'$.pack_id')='music' ORDER BY created DESC LIMIT 1",
+        "SELECT * FROM assets WHERE project_id=? AND kind='audio' AND json_extract(metadata,'$.pack_id')='music' "
+        "ORDER BY COALESCE(json_extract(metadata,'$.audio_qa_rejected'),0) ASC, created DESC LIMIT 1",
         (project_id,),
     )
     if music_asset and not any(t.get('role') == 'music' for t in audio_tracks):
@@ -1132,8 +1206,9 @@ def apply_automatic_audio_to_timeline(project_id):
                 'start': round(pos, 3),
                 'trim_in': 0,
                 'trim_out': round(seg_len, 3),
-                'volume': 0.35,
+                'volume': 1.0,
                 'duck': True,
+                'auto_level': True,
                 'fade_in': round(min(0.4, seg_len * 0.15), 3),
                 'fade_out': round(min(1.0 if pos + seg_len >= target_dur - 0.05 else overlap, seg_len * 0.25), 3),
             })
@@ -1153,7 +1228,8 @@ def apply_automatic_audio_to_timeline(project_id):
             continue
         eff_asset = db.one(
             "SELECT * FROM assets WHERE project_id=? AND scene_id=? AND kind='audio' "
-            "AND json_extract(metadata,'$.pack_id')='effects' ORDER BY created DESC LIMIT 1",
+            "AND json_extract(metadata,'$.pack_id')='effects' "
+            "ORDER BY COALESCE(json_extract(metadata,'$.audio_qa_rejected'),0) ASC, created DESC LIMIT 1",
             (project_id, scene['id']),
         )
         if not eff_asset:
@@ -1169,7 +1245,9 @@ def apply_automatic_audio_to_timeline(project_id):
             'start': round(max(0.0, span_st), 3),
             'trim_in': 0,
             'trim_out': round(seg_len, 3),
-            'volume': 0.55,
+            'volume': 1.0,
+            'duck': True,
+            'auto_level': True,
             'fade_in': round(min(0.15, seg_len * 0.15), 3),
             'fade_out': round(min(0.25, seg_len * 0.2), 3),
         })

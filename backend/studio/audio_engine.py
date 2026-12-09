@@ -1,11 +1,12 @@
 """Typed local sound jobs, pack integrity and hardware-specific qualification."""
 import asyncio
 import ast
+import copy
 import hashlib
 import json
 from pathlib import Path
 
-from . import model_library, provider_workers, storage
+from . import audio_qa, model_library, provider_workers, storage
 from .config import settings
 from .resources import resources
 from .store import db, encode, now, uid
@@ -200,8 +201,14 @@ async def execute(job,snapshot):
     for item in files:
         path=work/item['name']
         if path.suffix.lower() not in {'.wav','.flac'}:raise ValueError('The sound tool returned an unsupported audio file.')
-        asset=await asyncio.to_thread(add_asset,job['project_id'],job['scene_id'],job['id'],'audio',path,None,
-                                     {'role':snapshot['role'],'pack_id':snapshot['pack_id'],'pack_revision':snapshot['pack_revision'],'runtime_hash':snapshot['runtime_hash'],'seed':snapshot['inputs'].get('seed'),'script_line_id':snapshot['inputs'].get('line_id'),'script_revision':snapshot['inputs'].get('line_revision'),'setup_sample':bool(snapshot['setup_probe'])})
+        expected_sec=snapshot['inputs'].get('seconds')
+        if expected_sec is None and job['scene_id'] and snapshot['role']=='voiceover':
+            sc=db.one('SELECT body FROM scenes WHERE id=?',(job['scene_id'],))
+            if sc:expected_sec=float(json.loads(sc['body']).get('duration',3))
+        qa=await asyncio.to_thread(audio_qa.inspect_file,path,snapshot['role'],expected_sec)
+        extra={'role':snapshot['role'],'pack_id':snapshot['pack_id'],'pack_revision':snapshot['pack_revision'],'runtime_hash':snapshot['runtime_hash'],'seed':snapshot['inputs'].get('seed'),'script_line_id':snapshot['inputs'].get('line_id'),'script_revision':snapshot['inputs'].get('line_revision'),'setup_sample':bool(snapshot['setup_probe'])}
+        if qa:extra['audio_qa']=qa
+        asset=await asyncio.to_thread(add_asset,job['project_id'],job['scene_id'],job['id'],'audio',path,None,extra)
         metadata=json.loads(asset['metadata'])
         if not .1<metadata['duration']<300 or metadata['audio_streams']!=1:raise ValueError('The generated sound did not pass the duration/audio-track check.')
         if snapshot['inputs'].get('seconds') and abs(metadata['duration']-snapshot['inputs']['seconds'])>.35:raise ValueError('The sound duration did not match the requested cue. The take is kept for review.')
@@ -231,6 +238,20 @@ async def execute(job,snapshot):
               'tested_seconds':min(lengths.values()) if lengths else None, 'note':'Technical sample passed on this PC. Listen to the sample; creative quality and other languages/durations are not certified by decoding.'}
         db.execute('INSERT OR REPLACE INTO audio_qualifications VALUES(?,?,?,?,?,?)',(snapshot['pack_id'],snapshot['pack_revision'],snapshot['runtime_hash'],snapshot['hardware'],encode(body),now()))
     else:
-        from .script_audio import apply_take
-        apply_take(job,snapshot,assets[0])
+        qa=json.loads(assets[0]['metadata']).get('audio_qa') if assets else None
+        retry_count=int(snapshot.get('audio_qa_retry',0))
+        if snapshot.get('automatic') and qa and not qa.get('passed',True) and retry_count<audio_qa.MAX_AUTO_RETRIES:
+            meta=json.loads(assets[0]['metadata']);meta['audio_qa_rejected']=True
+            db.execute('UPDATE assets SET metadata=? WHERE id=?',(encode(meta),assets[0]['id']))
+            retry_snap=copy.deepcopy(snapshot);retry_snap['audio_qa_retry']=retry_count+1
+            retry_inputs=dict(retry_snap.get('inputs',{}))
+            base_seed=retry_inputs.get('seed')
+            retry_inputs['seed']=((int(base_seed) if isinstance(base_seed,int) else 26102026)+1009*(retry_count+1))%(2**31-1)
+            retry_snap['inputs']=retry_inputs
+            from .production import queue_snapshot
+            queue_snapshot(job['kind'],retry_snap,automatic=True,force=True)
+            db.event('audio.qa_retry',{'project_id':job['project_id'],'job_id':job['id'],'asset_id':assets[0]['id'],'issues':qa.get('issues',[]),'attempt':retry_count+1})
+        else:
+            from .script_audio import apply_take
+            apply_take(job,snapshot,assets[0])
     update_job(job['id'],'completed',progress=1,finished=now(),error=None)

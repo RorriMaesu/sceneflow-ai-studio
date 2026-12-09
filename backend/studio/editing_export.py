@@ -6,6 +6,7 @@ import re
 import shutil
 from functools import lru_cache
 
+from . import audio_qa
 from .config import ROOT,settings as studio_settings
 from .media import add_asset,asset_path,executable,probe,run_tool
 from .store import db
@@ -87,6 +88,167 @@ def encode_options(settings):
 def filter_file_option(binary):
     match=re.search(r'version (?:n)?(\d+)',run_tool([binary,'-version']))
     return '-/filter_complex' if match and int(match[1])>=7 else '-filter_complex_script'
+
+
+def _asset_audio_metrics(track, source, qa_cache):
+    key = (track['asset_id'], track.get('source_sha256'))
+    if key in qa_cache:
+        return qa_cache[key]
+    row = db.one('SELECT metadata FROM assets WHERE id=?', (track['asset_id'],))
+    metrics = json.loads(row['metadata']).get('audio_qa') if row and row['metadata'] else None
+    if not metrics or audio_qa.effective_lufs(metrics) is None:
+        try:
+            metrics = audio_qa.analyze_audio(source)
+        except Exception:
+            metrics = None
+    qa_cache[key] = metrics
+    return metrics
+
+
+def _render_stem_bus(bus_tracks, role, expected, root, tag, source_for, qa_cache):
+    current = None
+    for offset in range(0, len(bus_tracks), 7):
+        batch = bus_tracks[offset:offset + 7]
+        if current is None:
+            args = ['-f', 'lavfi', '-t', str(expected), '-i', 'anullsrc=r=48000:cl=stereo']
+        else:
+            args = ['-i', str(current)]
+        filters = ['[0:a]anull[base]']
+        labels = ['[base]']
+        for index, track in enumerate(batch, 1):
+            source = source_for(track)
+            start = float(track.get('start', 0))
+            trim_in = float(track.get('trim_in', 0))
+            trim_out = float(track['trim_out'])
+            span = trim_out - trim_in
+            speed = float(track.get('speed', 1) or 1)
+            played_span = span / max(0.25, speed)
+            args += ['-protocol_whitelist', 'file,pipe', '-i', str(source)]
+            chain = f'[{index}:a]atrim=start={trim_in}:end={trim_out},asetpts=PTS-STARTPTS'
+            if abs(speed - 1.0) > 1e-3:
+                chain += ',' + tempo(speed)
+            chain += ',aresample=48000,aformat=channel_layouts=stereo'
+            if track.get('auto_level', True):
+                metrics = _asset_audio_metrics(track, source, qa_cache)
+                gain_db = audio_qa.gain_db_for_role(metrics, role)
+                if abs(gain_db) >= 0.1:
+                    chain += f',volume={gain_db}dB'
+            vol = float(track.get('volume', 1))
+            if abs(vol - 1.0) > 1e-4:
+                chain += f',volume={vol}'
+            if role in {'voiceover', 'effects'}:
+                chain += ',alimiter=limit=0.92:attack=5:release=40:level=0'
+            fade_in = min(float(track.get('fade_in', 0)), played_span)
+            fade_out = min(float(track.get('fade_out', 0)), played_span)
+            if fade_in > 0:
+                chain += f',afade=t=in:d={fade_in}'
+            if fade_out > 0:
+                chain += f',afade=t=out:st={max(0.0, played_span - fade_out)}:d={fade_out}'
+            chain += f',adelay={round(start * 48000)}S:all=1'
+            label = f't{index}'
+            filters.append(chain + f'[{label}]')
+            labels.append(f'[{label}]')
+        filters.append(''.join(labels) + f'amix=inputs={len(labels)}:duration=first:normalize=0[bus]')
+        output = root / f'bus-{tag}-{offset:04d}.wav'
+        script = root / f'bus-{tag}.filters'
+        script.write_text(';'.join(filters), encoding='utf-8')
+        ffmpeg(args + [filter_file_option(executable('ffmpeg')), str(script), '-map', '[bus]', '-t', str(expected), '-c:a', 'pcm_f32le', '-ar', '48000', '-ac', '2', str(output)], timeout=7200)
+        if current is not None:
+            current.unlink(missing_ok=True)
+        current = output
+    return current
+
+
+def _mix_calibrated_audio(movie, tracks, expected, root, source_for):
+    active = [t for t in tracks if not t.get('mute') and float(t.get('volume', 1)) > 0]
+    if not active:
+        return movie, False
+    grouped = {
+        'voice': ([t for t in active if t.get('role') == 'voiceover'], 'voiceover'),
+        'music_duck': ([t for t in active if t.get('role') == 'music' and t.get('duck')], 'music'),
+        'music_plain': ([t for t in active if t.get('role') == 'music' and not t.get('duck')], 'music'),
+        'effects_duck': ([t for t in active if t.get('role') == 'effects' and t.get('duck')], 'effects'),
+        'effects_plain': ([t for t in active if t.get('role') == 'effects' and not t.get('duck')], 'effects'),
+    }
+    qa_cache = {}
+    buses = {}
+    premaster = root / 'premaster.wav'
+    try:
+        for tag, (items, role) in grouped.items():
+            if items:
+                buses[tag] = _render_stem_bus(items, role, expected, root, tag, source_for, qa_cache)
+
+        args = ['-i', str(movie)]
+        filters = ['[0:a]aresample=48000,aformat=channel_layouts=stereo[base]']
+        mix_labels = ['[base]']
+        bus_index = {}
+        idx = 1
+        for tag in ('voice', 'music_duck', 'music_plain', 'effects_duck', 'effects_plain'):
+            if tag in buses:
+                args += ['-i', str(buses[tag])]
+                bus_index[tag] = idx
+                idx += 1
+
+        sc_labels = {}
+        if 'voice' in bus_index:
+            v_in = bus_index['voice']
+            duck_targets = [t for t in ('music_duck', 'effects_duck') if t in bus_index]
+            v_chain = f'[{v_in}:a]highpass=f=80,acompressor=threshold=0.1:ratio=2.2:attack=10:release=120:makeup=1.15'
+            if duck_targets:
+                split_outs = ['[v_mix]'] + [f'[v_sc_{t}]' for t in duck_targets]
+                for t in duck_targets:
+                    sc_labels[t] = f'[v_sc_{t}]'
+                filters.append(v_chain + f',asplit={len(split_outs)}' + ''.join(split_outs))
+            else:
+                filters.append(v_chain + '[v_mix]')
+            mix_labels.append('[v_mix]')
+
+        if 'music_duck' in bus_index:
+            m_in = bus_index['music_duck']
+            if 'music_duck' in sc_labels:
+                filters.append(f'[{m_in}:a]{sc_labels["music_duck"]}sidechaincompress=threshold=0.04:ratio=2.6:attack=40:release=350:makeup=1:knee=4:detection=rms[m_duck]')
+            else:
+                filters.append(f'[{m_in}:a]anull[m_duck]')
+            mix_labels.append('[m_duck]')
+
+        if 'music_plain' in bus_index:
+            filters.append(f'[{bus_index["music_plain"]}:a]anull[m_plain]')
+            mix_labels.append('[m_plain]')
+
+        if 'effects_duck' in bus_index:
+            e_in = bus_index['effects_duck']
+            if 'effects_duck' in sc_labels:
+                filters.append(f'[{e_in}:a]{sc_labels["effects_duck"]}sidechaincompress=threshold=0.045:ratio=2.2:attack=25:release=220:makeup=1:knee=3:detection=rms[e_duck]')
+            else:
+                filters.append(f'[{e_in}:a]anull[e_duck]')
+            mix_labels.append('[e_duck]')
+
+        if 'effects_plain' in bus_index:
+            filters.append(f'[{bus_index["effects_plain"]}:a]anull[e_plain]')
+            mix_labels.append('[e_plain]')
+
+        filters.append(''.join(mix_labels) + f'amix=inputs={len(mix_labels)}:duration=first:normalize=0[premix]')
+        master_script = root / 'master.filters'
+        master_script.write_text(';'.join(filters), encoding='utf-8')
+        ffmpeg(args + [filter_file_option(executable('ffmpeg')), str(master_script), '-map', '[premix]', '-t', str(expected), '-c:a', 'pcm_f32le', '-ar', '48000', '-ac', '2', str(premaster)], timeout=7200)
+
+        master_gain_db = 0.0
+        try:
+            pre_metrics = audio_qa.analyze_audio(premaster)
+            eff = audio_qa.effective_lufs(pre_metrics)
+            if eff is not None and eff > -50.0:
+                master_gain_db = max(-12.0, min(12.0, round(audio_qa.MASTER_TARGET_LUFS - eff, 2)))
+        except Exception:
+            master_gain_db = 0.0
+
+        output = root / 'mixed.mp4'
+        af = f'volume={master_gain_db}dB,alimiter=limit=0.891:attack=5:release=50:level=0'
+        ffmpeg(['-i', str(movie), '-i', str(premaster), '-map', '0:v:0', '-map', '1:a:0', '-t', str(expected), '-c:v', 'copy', '-af', af, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart', str(output)], timeout=7200)
+        return output, True
+    finally:
+        for path in buses.values():
+            path.unlink(missing_ok=True)
+        premaster.unlink(missing_ok=True)
 
 
 def execute(job,snapshot):
@@ -200,44 +362,46 @@ def render(job,snapshot):
     # Imported audio is mixed once after video assembly, so muxed clip audio is never doubled.
     tracks=timeline.get('audio',[]) if settings.get('audio_mode')=='mixed' else []
     if tracks:
-        voice_intervals=[]
-        for t in tracks:
-            if t.get('role')=='voiceover' and not t.get('mute'):
-                span=float(t['trim_out'])-float(t.get('trim_in',0));voice_intervals.append((float(t.get('start',0)),float(t.get('start',0))+span))
-        current_mix=movie
-        # At most seven new tracks plus the previous sum are opened together.
-        for offset in range(0,len(tracks),7):
-            batch=tracks[offset:offset+7];args=['-i',str(current_mix)];filters=['[0:a]anull[base]'];labels=['[base]']
-            for index,track in enumerate(batch,1):
-                source=source_for(track);start=float(track.get('start',0));span=float(track['trim_out'])-float(track.get('trim_in',0))
-                args+=['-protocol_whitelist','file,pipe','-i',str(source)]
-                volume=0 if track.get('mute') else float(track.get('volume',1))
-                chain=f"[{index}:a]atrim=start={float(track.get('trim_in',0))}:end={float(track['trim_out'])},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,volume={volume}"
-                fade_in=min(float(track.get('fade_in',0)),span);fade_out=min(float(track.get('fade_out',0)),span)
-                if fade_in:chain+=f',afade=t=in:d={fade_in}'
-                if fade_out:chain+=f',afade=t=out:st={span-fade_out}:d={fade_out}'
-                # The mix runs at 48 kHz. A 24 fps cut is 2,000 samples, rarely an integer millisecond.
-                chain+=f',adelay={round(start*48000)}S:all=1'
-                if track.get('duck') and track.get('role')=='music' and voice_intervals:
-                    track_end=start+span
-                    overlapping=[(a,b) for a,b in voice_intervals if b>=start-.05 and a<=track_end+.05]
-                    if overlapping:
-                        condition='+'.join(f'between(t\\,{a}\\,{b})' for a,b in overlapping)
-                        chain+=f",volume='if({condition}\\,0.3\\,1)':eval=frame"
-                label=f't{index}';filters.append(chain+f'[{label}]');labels.append(f'[{label}]')
-                has_audio=has_audio or not track.get('mute')
-            final=offset+len(batch)==len(tracks)
-            tail=',alimiter=limit=0.95' if final else ''
-            if final and settings.get('preserve_mix_timing'):
-                tail+=':level=0:latency=1'
-            filters.append(''.join(labels)+f'amix=inputs={len(labels)}:duration=first:normalize=0'+tail+'[mix]')
-            output=root/f'mix-{offset:04d}.wav';script=root/'audio.filters';script.write_text(';'.join(filters),encoding='utf-8')
-            ffmpeg(args+[filter_file_option(executable('ffmpeg')),str(script),'-map','[mix]','-t',str(expected),'-c:a','pcm_f32le','-ar','48000','-ac','2',str(output)],timeout=7200)
-            if current_mix!=movie:current_mix.unlink(missing_ok=True)
-            current_mix=output
-        output=root/'mixed.mp4'
-        ffmpeg(['-i',str(movie),'-i',str(current_mix),'-map','0:v:0','-map','1:a:0','-t',str(expected),'-c:v','copy','-c:a','aac','-ar','48000','-ac','2','-movflags','+faststart',str(output)],timeout=7200);movie=output
-        current_mix.unlink(missing_ok=True)
+        if settings.get('preserve_mix_timing'):
+            voice_intervals=[]
+            for t in tracks:
+                if t.get('role')=='voiceover' and not t.get('mute'):
+                    span=(float(t['trim_out'])-float(t.get('trim_in',0)))/max(.25,float(t.get('speed',1) or 1));voice_intervals.append((float(t.get('start',0)),float(t.get('start',0))+span))
+            current_mix=movie
+            # At most seven new tracks plus the previous sum are opened together.
+            for offset in range(0,len(tracks),7):
+                batch=tracks[offset:offset+7];args=['-i',str(current_mix)];filters=['[0:a]anull[base]'];labels=['[base]']
+                for index,track in enumerate(batch,1):
+                    source=source_for(track);start=float(track.get('start',0));span=float(track['trim_out'])-float(track.get('trim_in',0))
+                    args+=['-protocol_whitelist','file,pipe','-i',str(source)]
+                    volume=0 if track.get('mute') else float(track.get('volume',1))
+                    chain=f"[{index}:a]atrim=start={float(track.get('trim_in',0))}:end={float(track['trim_out'])},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,volume={volume}"
+                    fade_in=min(float(track.get('fade_in',0)),span);fade_out=min(float(track.get('fade_out',0)),span)
+                    if fade_in:chain+=f',afade=t=in:d={fade_in}'
+                    if fade_out:chain+=f',afade=t=out:st={span-fade_out}:d={fade_out}'
+                    # The mix runs at 48 kHz. A 24 fps cut is 2,000 samples, rarely an integer millisecond.
+                    chain+=f',adelay={round(start*48000)}S:all=1'
+                    if track.get('duck') and track.get('role')=='music' and voice_intervals:
+                        track_end=start+span
+                        overlapping=[(a,b) for a,b in voice_intervals if b>=start-.05 and a<=track_end+.05]
+                        if overlapping:
+                            condition='+'.join(f'between(t\\,{a}\\,{b})' for a,b in overlapping)
+                            chain+=f",volume='if({condition}\\,0.3\\,1)':eval=frame"
+                    label=f't{index}';filters.append(chain+f'[{label}]');labels.append(f'[{label}]')
+                    has_audio=has_audio or not track.get('mute')
+                final=offset+len(batch)==len(tracks)
+                tail=',alimiter=limit=0.95:level=0:latency=1' if final else ''
+                filters.append(''.join(labels)+f'amix=inputs={len(labels)}:duration=first:normalize=0'+tail+'[mix]')
+                output=root/f'mix-{offset:04d}.wav';script=root/'audio.filters';script.write_text(';'.join(filters),encoding='utf-8')
+                ffmpeg(args+[filter_file_option(executable('ffmpeg')),str(script),'-map','[mix]','-t',str(expected),'-c:a','pcm_f32le','-ar','48000','-ac','2',str(output)],timeout=7200)
+                if current_mix!=movie:current_mix.unlink(missing_ok=True)
+                current_mix=output
+            output=root/'mixed.mp4'
+            ffmpeg(['-i',str(movie),'-i',str(current_mix),'-map','0:v:0','-map','1:a:0','-t',str(expected),'-c:v','copy','-c:a','aac','-ar','48000','-ac','2','-movflags','+faststart',str(output)],timeout=7200);movie=output
+            current_mix.unlink(missing_ok=True)
+        else:
+            movie,mixed_active=_mix_calibrated_audio(movie,tracks,expected,root,source_for)
+            has_audio=has_audio or mixed_active
     # Convert lossless intermediate audio exactly once for delivery.
     if not tracks:
         output=root/'delivery.mp4';ffmpeg(['-i',str(movie),'-map','0:v:0','-map','0:a:0','-c:v','copy','-c:a','aac','-ar','48000','-ac','2','-movflags','+faststart',str(output)],timeout=7200);movie=output
@@ -270,4 +434,5 @@ def render(job,snapshot):
     if validation['width']!=width or validation['height']!=height or abs(validation['fps']-fps)>.02 or abs(validation['duration']-expected)>max(.25,len(clips)/fps) or validation['audio_streams']!=(0 if silent else 1):
         raise ValueError(f'Export validation failed: observed {validation}; expected {width}x{height}, {fps} fps, {expected:.6f} seconds, {0 if silent else 1} audio tracks.')
     partial=bool(settings.get('partial'))
-    add_asset(job['project_id'],None,job['id'],'export',movie,extra={'title':('Partial preview · ' if partial else '')+snapshot['title'],'partial':partial,'is_editing_preview':snapshot.get('is_editing_preview',False),'timeline_revision':snapshot['timeline_revision'],'caption_revision':snapshot.get('caption_revision',0),'source_asset_ids':[c['asset_id'] for c in clips],'validation':'decoded_and_probed','expected_duration':expected,'export_settings':settings,'loop_note':'Crossfade blends the boundary; it cannot guarantee matching scene content.','audio_tracks':len(tracks),'render_cache':cache.stats,'master_sequences':snapshot.get('master_sequences',[])})
+    qa_report=audio_qa.audit_export_audio(movie,tracks,expected,silent=silent)
+    add_asset(job['project_id'],None,job['id'],'export',movie,extra={'title':('Partial preview · ' if partial else '')+snapshot['title'],'partial':partial,'is_editing_preview':snapshot.get('is_editing_preview',False),'timeline_revision':snapshot['timeline_revision'],'caption_revision':snapshot.get('caption_revision',0),'source_asset_ids':[c['asset_id'] for c in clips],'validation':'decoded_and_probed','expected_duration':expected,'export_settings':settings,'loop_note':'Crossfade blends the boundary; it cannot guarantee matching scene content.','audio_tracks':len(tracks),'qa_report':qa_report,'render_cache':cache.stats,'master_sequences':snapshot.get('master_sequences',[])})

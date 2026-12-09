@@ -165,10 +165,14 @@ def save_captions(project_id,revision,items,source=None):
 def script_captions(project_id,revision):
     from .script_audio import view
     rows=view(project_id)['lines'];items=[]
+    placed={t['script_line_id']:t for t in db.project(project_id)['timeline'].get('audio',[]) if t.get('script_line_id')}
     for line in rows:
         asset=db.one("SELECT metadata,sha256 FROM assets WHERE id=? AND project_id=? AND kind='audio'",(line['selected_asset_id'],project_id)) if line['selected_asset_id'] else None
         if not asset:raise ValueError('Record each current script line before using its timing for captions.')
-        items.append({'start':line['start'],'end':line['start']+json.loads(asset['metadata'])['duration'],
+        track=placed.get(line['id']) or {}
+        speed=float(track.get('speed',1) or 1)
+        dur=json.loads(asset['metadata'])['duration']/max(.5,speed)
+        items.append({'start':line['start'],'end':line['start']+dur,
                       'text':line['text'],'script_line_id':line['id']})
     if not items:raise ValueError('Add and record some script lines first.')
     return save_captions(project_id,revision,items,{'kind':'recorded_script','note':'Line timing uses real recording lengths. Word-level timing has not been inferred.'})

@@ -369,11 +369,12 @@ async def _generate_plan(client, model, project, snapshot, job):
     total_count = int(snapshot['scene_count'])
     system = 'You are a practical film director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts (image_prompt) and lively image-to-video motion prompts (video_prompt). Preserve character identity, palette, and art style across all scenes. For EVERY scene video_prompt, describe concrete, energetic real-time physical motion (character actions, expressions, splashing liquids, spinning props, wind, cloth, or smooth single-take camera movement); NEVER write "static", "no motion", "still", or "remains motionless". Use 1 or 2 crisp actions per shot with no cuts or morphs. Each duration must be between 1 and 5 seconds (prefer snappy 3 or 4 second shots unless slow dramatic pacing is requested). Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
     target_sec = project['settings'].get('target_seconds')
+    per_scene = min(5.0, max(1.0, float(target_sec) / max(1, total_count))) if target_sec else 3.5
     if target_sec:
-        per_scene = min(5.0, max(1.0, float(target_sec) / max(1, total_count)))
         system += f' Aim for approximately {int(round(float(target_sec)))} seconds total across all {total_count} scenes (~{per_scene:.1f}s per scene; set duration to {int(round(per_scene))} seconds unless a beat needs brief variation).'
     if project['settings'].get('auto_audio'):
-        system += ' Put ONLY concise plain spoken dialogue without outer quotation marks (max 10 words, NO sound-effect descriptions, NO stage directions) in narration, a crisp 8-18 word physical sound description (action SFX + ambience, without disclaimers) in sound_effect, and the cohesive instrumental soundtrack cue strictly in music_prompt.'
+        max_words = max(5, min(10, int(round(per_scene * 2.1))))
+        system += f' Put ONLY concise plain spoken dialogue without outer quotation marks (strictly at most {max_words} words so it finishes inside the {per_scene:.1f}s shot without spilling over, NO sound-effect descriptions, NO stage directions) in narration, a crisp 8-16 word physical sound description (action SFX + ambience, without disclaimers) in sound_effect, and the cohesive instrumental soundtrack cue strictly in music_prompt.'
     music_section = (creative.get('music') or {}).get('section')
     if music_section:
         system += ' Cover at least ' + str(music_section['target_seconds']) + ' seconds across the requested shots. Follow the selected song section and visual theme. Extra visuals can be trimmed; never stretch or regenerate the locked song.'
