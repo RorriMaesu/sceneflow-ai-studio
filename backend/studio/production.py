@@ -1036,7 +1036,7 @@ class Dispatcher:
 
     async def maybe_export(self,project_id):
         project=db.project(project_id)
-        if db.one("SELECT id FROM jobs WHERE project_id=? AND (kind IN ('image','video') OR (kind IN ('qa','speech','music') AND json_extract(snapshot,'$.automatic')=1)) AND status IN ('queued','running','submitted','reconciling','awaiting_review')",(project_id,)):return
+        if db.one("SELECT id FROM jobs WHERE project_id=? AND (kind IN ('image','video') OR (kind IN ('qa','speech','music','effects') AND json_extract(snapshot,'$.automatic')=1)) AND status IN ('queued','running','submitted','reconciling','awaiting_review')",(project_id,)):return
         gates=project['settings'].get('gates',{})
         can_export=project['mode']=='automatic' or (project['mode']=='hybrid' and not gates.get('timeline',True))
         included=[s for s in project['scenes'] if not s['body'].get('disabled')]

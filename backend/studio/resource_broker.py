@@ -190,6 +190,15 @@ class ResourceBroker:
                                     )
                                     unload_resp.raise_for_status()
                                     await self._wait_for_headroom(job, target_profile, max_wait=3.0)
+                if job['kind'] not in {'image', 'video'}:
+                    try:
+                        non_comfy_profile = profile or required(job)
+                    except ValueError:
+                        non_comfy_profile = None
+                    if non_comfy_profile and admission(non_comfy_profile, resources()):
+                        from . import comfy_setup
+                        if comfy_setup.is_starting():
+                            await asyncio.to_thread(comfy_setup.stop_managed)
             except (httpx.HTTPError, ValueError):
                 if job['kind'] in {'image', 'video'}:
                     from . import comfy_setup

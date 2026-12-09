@@ -211,8 +211,13 @@ async def execute(job,snapshot):
         broker.sample()
         observed=broker.measurement or {}
         profile={**snapshot['resource_profile'],'basis':'Minimum free memory includes the conservative floor and sampled setup growth with 10% allowance; the display reserve is additional.'}
+        spec=PROVIDERS[snapshot['pack_id']]
         for key,peak,initial in [('gpu_free','gpu_used_peak','gpu_used_start'),('ram_free','ram_used_peak','ram_used_start')]:
-            if initial in observed:profile[key]=max(profile[key],int(max(0,observed[peak]-observed[initial])*1.1))
+            if initial in observed:
+                growth=int(max(0,observed[peak]-observed[initial])*1.1)
+                if key=='ram_free':
+                    growth=min(spec['ram_free']+3*GIB,growth)
+                profile[key]=max(profile[key],growth)
         previous=qualification(snapshot['pack_id'])
         capabilities=set((previous or {}).get('body',{}).get('capabilities',[]))
         capabilities.add('vocal' if snapshot['pack_id']=='music' and not snapshot['inputs'].get('instrumental',True) else 'instrumental' if snapshot['pack_id']=='music' else snapshot['pack_id'])

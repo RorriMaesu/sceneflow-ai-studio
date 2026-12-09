@@ -946,6 +946,46 @@ async def queue_automatic_audio(project_id):
             except ValueError:
                 pass
 
+    effects_qual = audio_engine.qualification('effects')
+    if effects_qual:
+        tested_sfx = effects_qual['body'].get('tested_seconds') or 3
+        for idx, scene in enumerate(included):
+            sfx_prompt = str(scene['body'].get('sound_effect') or '').strip()
+            if not sfx_prompt:
+                continue
+            cue_sec = max(1, min(10, int(tested_sfx), int(round(float(scene['body'].get('duration', 3))))))
+            existing_sfx = db.one(
+                "SELECT a.id, j.snapshot FROM assets a LEFT JOIN jobs j ON j.id=a.job_id "
+                "WHERE a.project_id=? AND a.scene_id=? AND a.kind='audio' "
+                "AND json_extract(a.metadata,'$.pack_id')='effects' ORDER BY a.created DESC LIMIT 1",
+                (project_id, scene['id']),
+            )
+            sfx_changed = bool(
+                existing_sfx and existing_sfx['snapshot']
+                and (
+                    json.loads(existing_sfx['snapshot']).get('inputs', {}).get('prompt') != sfx_prompt[:500]
+                    or json.loads(existing_sfx['snapshot']).get('inputs', {}).get('seconds') != cue_sec
+                )
+            )
+            pending_sfx = db.one(
+                "SELECT 1 FROM jobs WHERE project_id=? AND scene_id=? AND kind='effects' "
+                "AND status IN ('queued','running','submitted','reconciling') LIMIT 1",
+                (project_id, scene['id']),
+            )
+            if (not existing_sfx or sfx_changed) and not pending_sfx:
+                try:
+                    seed = scene['body'].get('seed')
+                    cue_seed = ((int(seed) + idx + 101) % (2**31 - 1)) if isinstance(seed, int) else (26102026 + idx)
+                    audio_engine.queue_sound(
+                        project_id,
+                        'effects',
+                        {'prompt': sfx_prompt[:500], 'seconds': cue_sec, 'seed': cue_seed},
+                        scene_id=scene['id'],
+                        automatic=True,
+                    )
+                except ValueError:
+                    pass
+
 
 def _timeline_scene_spans(clips):
     """Map each scene_id on the timeline to [first_start, last_end] and return total duration."""
@@ -1068,44 +1108,79 @@ def apply_automatic_audio_to_timeline(project_id):
 
     if not want_audio:
         return
+    project = db.project(project_id)
+    timeline = project['timeline']
+    audio_tracks = list(timeline.get('audio', []))
+    audio_changed = False
+
     music_asset = db.one(
         "SELECT * FROM assets WHERE project_id=? AND kind='audio' AND json_extract(metadata,'$.pack_id')='music' ORDER BY created DESC LIMIT 1",
         (project_id,),
     )
-    if not music_asset:
-        return
-    project = db.project(project_id)
-    timeline = project['timeline']
-    audio_tracks = list(timeline.get('audio', []))
-    if any(t.get('role') == 'music' for t in audio_tracks):
-        return
-    music_dur = max(1.0, float(json.loads(music_asset['metadata']).get('duration', 10)))
-    target_dur = max(1.0, total_video_dur)
-    overlap = min(0.4, music_dur * 0.15)
-    pos = 0.0
-    segment_index = 0
-    while pos < target_dur - 0.05 and segment_index < 300:
-        seg_len = min(music_dur, target_dur - pos)
+    if music_asset and not any(t.get('role') == 'music' for t in audio_tracks):
+        music_dur = max(1.0, float(json.loads(music_asset['metadata']).get('duration', 10)))
+        target_dur = max(1.0, total_video_dur)
+        overlap = min(0.4, music_dur * 0.15)
+        pos = 0.0
+        segment_index = 0
+        while pos < target_dur - 0.05 and segment_index < 300:
+            seg_len = min(music_dur, target_dur - pos)
+            audio_tracks.append({
+                'id': uid(),
+                'asset_id': music_asset['id'],
+                'role': 'music',
+                'start': round(pos, 3),
+                'trim_in': 0,
+                'trim_out': round(seg_len, 3),
+                'volume': 0.35,
+                'duck': True,
+                'fade_in': round(min(0.4, seg_len * 0.15), 3),
+                'fade_out': round(min(1.0 if pos + seg_len >= target_dur - 0.05 else overlap, seg_len * 0.25), 3),
+            })
+            step = max(0.5, seg_len - (overlap if pos + seg_len < target_dur - 0.05 else 0.0))
+            pos += step
+            segment_index += 1
+        audio_changed = True
+
+    existing_effect_scenes = {
+        t.get('scene_id') for t in audio_tracks if t.get('role') == 'effects' and t.get('scene_id')
+    }
+    has_effects_tracks = any(t.get('role') == 'effects' for t in audio_tracks)
+    for scene in project['scenes']:
+        if scene['body'].get('disabled') or scene['id'] not in scene_spans:
+            continue
+        if scene['id'] in existing_effect_scenes or (has_effects_tracks and not existing_effect_scenes):
+            continue
+        eff_asset = db.one(
+            "SELECT * FROM assets WHERE project_id=? AND scene_id=? AND kind='audio' "
+            "AND json_extract(metadata,'$.pack_id')='effects' ORDER BY created DESC LIMIT 1",
+            (project_id, scene['id']),
+        )
+        if not eff_asset:
+            continue
+        span_st, span_en = scene_spans[scene['id']]
+        eff_dur = max(0.25, float(json.loads(eff_asset['metadata']).get('duration', 3)))
+        seg_len = min(eff_dur, max(0.25, span_en - span_st))
         audio_tracks.append({
             'id': uid(),
-            'asset_id': music_asset['id'],
-            'role': 'music',
-            'start': round(pos, 3),
+            'asset_id': eff_asset['id'],
+            'scene_id': scene['id'],
+            'role': 'effects',
+            'start': round(max(0.0, span_st), 3),
             'trim_in': 0,
             'trim_out': round(seg_len, 3),
-            'volume': 0.35,
-            'duck': True,
-            'fade_in': round(min(0.4, seg_len * 0.15), 3),
-            'fade_out': round(min(1.0 if pos + seg_len >= target_dur - 0.05 else overlap, seg_len * 0.25), 3),
+            'volume': 0.55,
+            'fade_in': round(min(0.15, seg_len * 0.15), 3),
+            'fade_out': round(min(0.25, seg_len * 0.2), 3),
         })
-        step = max(0.5, seg_len - (overlap if pos + seg_len < target_dur - 0.05 else 0.0))
-        pos += step
-        segment_index += 1
-    save_timeline(
-        project_id,
-        timeline['revision'],
-        timeline['clips'],
-        audio_tracks,
-        {**timeline['settings'], 'audio_mode': 'mixed'},
-        automatic=True,
-    )
+        audio_changed = True
+
+    if audio_changed:
+        save_timeline(
+            project_id,
+            timeline['revision'],
+            timeline['clips'],
+            audio_tracks,
+            {**timeline['settings'], 'audio_mode': 'mixed'},
+            automatic=True,
+        )

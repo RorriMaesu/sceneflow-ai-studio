@@ -1279,3 +1279,112 @@ def test_autopilot_qa_recovery_clears_errors_and_preserves_automatic_retries(con
     final_meta = json.loads(store.one('SELECT metadata FROM assets WHERE id=?', (asset['id'],))['metadata'])
     assert 'qa_needs_review' not in final_meta and 'qa_error' not in final_meta
 
+
+def test_autopilot_sound_effects_queuing_mixing_and_export_gate(connected, tmp_path, monkeypatch):
+    client, headers, store = connected
+    autopilot = importlib.import_module('studio.autopilot')
+    audio_engine = importlib.import_module('studio.audio_engine')
+    director = importlib.import_module('studio.director')
+    exports = importlib.import_module('studio.exports')
+    production = importlib.import_module('studio.production')
+    validation = importlib.import_module('studio.validation')
+    media = importlib.import_module('studio.media')
+    monkeypatch.setattr(media, 'ROOT', tmp_path)
+    monkeypatch.setattr(exports, 'db', store)
+    (tmp_path / 'projects').mkdir(exist_ok=True)
+    _register_builtin_workflows(store)
+
+    # 1. Validation & PlannedScene preserve sound_effect, strip outer narration quotes, and normalize target_seconds overshoots.
+    validation.scene_body({'sound_effect': 'Espresso steamer hisses sharply against glass'})
+    with pytest.raises(ValueError):
+        validation.scene_body({'sound_effect': 'x' * 241})
+    ps = director.PlannedScene(
+        title='Steam',
+        summary='Mug floats up',
+        image_prompt='Mug in diner air',
+        video_prompt='Mug spins rapidly upward',
+        duration=5,
+        narration='"Watch out for that steam!"',
+        sound_effect="Brass clang and *whoosh* steam hiss.','music_prompt':'Upbeat jazz",
+    )
+    assert 'Brass clang' in ps.sound_effect
+    overshot = [ps.model_copy() for _ in range(16)]
+    director._normalize_plan_scenes(overshot, target_sec=56)
+    assert overshot[0].narration == 'Watch out for that steam!'
+    assert overshot[0].sound_effect == 'Brass clang and whoosh steam hiss.'
+    assert sum(s.duration for s in overshot) == pytest.approx(56.0, abs=0.5)
+
+    # 2. Automatic effects queue per enabled scene clamped to tested_seconds and deduplicate.
+    p = store.create_project('SFX Cut', mode='automatic', settings={'auto_audio': True, 'auto_captions': False, 'auto_export': True})
+    s1 = store.add_scene(p['id'], 'One', {'image_prompt': 'Diner', 'video_prompt': 'Fast pour', 'duration': 4, 'sound_effect': 'Pressurized steam whistle and ceramic clink'})
+    s2 = store.add_scene(p['id'], 'Two', {'image_prompt': 'Clock', 'video_prompt': 'Hands spin back', 'duration': 3, 'sound_effect': 'Mechanical rewind ratchet and bell ding'})
+    s3 = store.add_scene(p['id'], 'Disabled', {'disabled': True, 'image_prompt': 'Off', 'video_prompt': 'Off', 'duration': 3, 'sound_effect': 'Should not queue'})
+
+    monkeypatch.setattr(audio_engine, 'installed_pack', lambda _k: ({'revision': 'rev1', 'files': []}, {'root_id': 'r1'}, tmp_path))
+    monkeypatch.setattr(audio_engine, 'runtime_record', lambda _k: {'manifest': encode({'hash': 'rt1'})})
+    monkeypatch.setattr(audio_engine, 'fingerprint', lambda: 'hw1')
+    monkeypatch.setattr(audio_engine, 'qualification', lambda k: {'body': {'tested_seconds': 3, 'profile': {'gpu_free': 1, 'ram_free': 1}, 'fingerprints': {}}} if k == 'effects' else None)
+
+    asyncio.run(autopilot.queue_automatic_audio(p['id']))
+    asyncio.run(autopilot.queue_automatic_audio(p['id']))
+    sfx_jobs = store.all("SELECT * FROM jobs WHERE project_id=? AND kind='effects' ORDER BY created", (p['id'],))
+    assert len(sfx_jobs) == 2
+    assert {j['scene_id']: json.loads(j['snapshot'])['inputs']['seconds'] for j in sfx_jobs} == {s1['id']: 3, s2['id']: 3}
+
+    # 3. maybe_export waits while automatic effects jobs are active.
+    for idx, s in enumerate((s1, s2), 1):
+        vid = uid()
+        rel = f"projects/{p['id']}/clip{idx}.mp4"
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b'mp4')
+        store.execute('INSERT INTO assets(id,project_id,scene_id,kind,path,sha256,metadata,created,approved) VALUES(?,?,?,?,?,?,?,?,?)',
+                      (vid, p['id'], s['id'], 'video', rel, f'v{idx}', encode({'duration': float(s['body']['duration']), 'audio_streams': 0, 'provenance': 'user_import'}), now() + idx, 1))
+        store.execute('UPDATE scenes SET selected_video_id=? WHERE id=?', (vid, s['id']))
+    production.produce(p['id'], 'all')
+    exports.rebuild_timeline(p['id'])
+    dispatcher = production.Dispatcher()
+    asyncio.run(dispatcher.maybe_export(p['id']))
+    assert not store.all("SELECT * FROM jobs WHERE project_id=? AND kind='export'", (p['id'],))
+
+    # 4. Completing effects jobs clears gate and mixes per-scene effects tracks idempotently even without music.
+    for idx, j in enumerate(sfx_jobs, 1):
+        arel = f"projects/{p['id']}/sfx{idx}.wav"
+        (tmp_path / arel).write_bytes(b'wav')
+        aid = uid()
+        store.execute('INSERT INTO assets(id,project_id,scene_id,job_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?,?,?)',
+                      (aid, p['id'], j['scene_id'], j['id'], 'audio', arel, f'sfx{idx}', encode({'duration': 3.0, 'role': 'effects', 'pack_id': 'effects'}), now() + idx))
+        production.update_job(j['id'], 'completed', progress=1, finished=now())
+
+    autopilot.apply_automatic_audio_to_timeline(p['id'])
+    autopilot.apply_automatic_audio_to_timeline(p['id'])
+    tl = store.project(p['id'])['timeline']
+    sfx_tracks = [t for t in tl['audio'] if t.get('role') == 'effects']
+    assert len(sfx_tracks) == 2
+    assert tl['settings']['audio_mode'] == 'mixed'
+    assert [(t['scene_id'], t['start'], t['trim_out']) for t in sfx_tracks] == [
+        (s1['id'], 0.0, 3.0),
+        (s2['id'], 4.0, 3.0),
+    ]
+    asyncio.run(dispatcher.maybe_export(p['id']))
+    assert len(store.all("SELECT * FROM jobs WHERE project_id=? AND kind='export'", (p['id'],))) == 1
+
+    # 5. prepare_backend stops idle Studio-owned ComfyUI when audio jobs lack host RAM, leaving external ComfyUI untouched.
+    rb = importlib.import_module('studio.resource_broker')
+    comfy_setup = importlib.import_module('studio.comfy_setup')
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(rb.httpx, 'AsyncClient', lambda **kw: real_async_client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={'queue_running': [], 'queue_pending': []}) if '/queue' in req.url.path else httpx.Response(200, json={})),
+        **kw,
+    ))
+    monkeypatch.setattr(rb, 'resources', lambda: {'ram_available': 11 * 1024**3, 'commit_limit': 40 * 1024**3, 'commit_total': 10 * 1024**3, 'gpu': {'free': 14 * 1024**3}})
+    stopped = []
+    monkeypatch.setattr(comfy_setup, 'stop_managed', lambda: stopped.append(True) or True)
+    music_job = {'id': uid(), 'kind': 'music', 'snapshot': encode({'resource_profile': {'gpu_free': 10 * 1024**3, 'ram_free': 12 * 1024**3}})}
+    broker = rb.ResourceBroker()
+    monkeypatch.setattr(comfy_setup, 'is_starting', lambda: False)
+    assert asyncio.run(broker.prepare_backend(music_job)) is None
+    assert stopped == []
+    monkeypatch.setattr(comfy_setup, 'is_starting', lambda: True)
+    assert asyncio.run(broker.prepare_backend(music_job)) is None
+    assert stopped == [True]
+

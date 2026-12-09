@@ -223,6 +223,26 @@ def exited_unexpectedly():
     return _launched.poll()
 
 
+def stop_managed():
+    """Stop Studio-started idle ComfyUI process so audio/export work can reclaim host RAM."""
+    global _launched
+    proc = _launched
+    if proc is None:
+        return False
+    _launched = None
+    if proc.poll() is not None:
+        return False
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+    except OSError:
+        pass
+    return True
+
+
 async def start_engine(wait_seconds: int = 12):
     global _launched
     try:

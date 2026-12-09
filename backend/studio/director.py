@@ -19,11 +19,12 @@ class PlannedScene(BaseModel):
     image_prompt:str=Field(min_length=10,max_length=6000)
     video_prompt:str=Field(min_length=10,max_length=6000)
     negative_prompt:str=Field(default='',max_length=2000)
-    duration:float=Field(default=5,ge=1,le=5)
+    duration:float=Field(default=3,ge=1,le=5)
     start_state:str=Field(default='',max_length=1000)
     end_state:str=Field(default='',max_length=1000)
     transition:str=Field(default='cut',pattern='^(cut|fade|dissolve)$')
     narration:str=Field(default='',max_length=600)
+    sound_effect:str=Field(default='',max_length=240)
 
 
 class StoryPlan(BaseModel):
@@ -63,10 +64,12 @@ class DirectorAction(BaseModel):
     image_workflow:str|None=Field(default=None,max_length=100)
     video_workflow:str|None=Field(default=None,max_length=100)
     negative_prompt:str|None=Field(default=None,max_length=2000)
+    narration:str|None=Field(default=None,max_length=600)
+    sound_effect:str|None=Field(default=None,max_length=240)
 
     @model_validator(mode='after')
     def matching_fields(self):
-        creative={'title','summary','image_prompt','video_prompt','negative_prompt','duration','seed','image_workflow','video_workflow'}
+        creative={'title','summary','image_prompt','video_prompt','negative_prompt','duration','seed','image_workflow','video_workflow','narration','sound_effect'}
         allowed={'action'}|((creative|({'scene_id'} if self.action=='revise_scene' else set())) if self.action in ['create_scene','revise_scene'] else {'value'} if self.action=='style_guide' else set() if self.action in ['pause_production','resume_production'] else {'scene_id'})
         unexpected=set(self.model_dump(exclude_none=True))-allowed
         if unexpected:raise ValueError(f"{self.action} cannot carry {', '.join(sorted(unexpected))}. Use revise_scene for setting or prompt edits; generation commands contain only their target scene ID.")
@@ -229,7 +232,7 @@ def apply_proposal(identifier):
             for action in DirectorReply.model_validate(body).actions:
                 if action.action not in ['create_scene','revise_scene','style_guide'] and not operations_allowed:raise ValueError('This request allowed creative edits only. Enable generation and queue proposals before requesting an operation.')
                 values=action.model_dump(exclude_none=True)
-                creative={k:v for k,v in values.items() if k in ['summary','image_prompt','video_prompt','negative_prompt','duration','seed','image_workflow','video_workflow']}
+                creative={k:v for k,v in values.items() if k in ['summary','image_prompt','video_prompt','negative_prompt','duration','seed','image_workflow','video_workflow','narration','sound_effect']}
                 from .validation import scene_body
                 scene_body(creative)
                 for field,task in [('image_workflow','text_to_image'),('video_workflow','image_to_video')]:
@@ -340,16 +343,37 @@ def _is_cancelled(job):
     return bool(row and row['cancel_requested'])
 
 
+def _normalize_plan_scenes(scenes, target_sec=None):
+    for s in scenes:
+        text = s.narration.strip()
+        if len(text) >= 2 and ((text[0] == '"' and text[-1] == '"') or (text[0] == "'" and text[-1] == "'")):
+            s.narration = text[1:-1].strip()
+        sfx = s.sound_effect.split("','")[0].split('","')[0].replace('*', '').strip().rstrip(',; ')
+        if sfx != s.sound_effect:
+            s.sound_effect = sfx[:240]
+    if target_sec and scenes:
+        target = float(target_sec)
+        total = sum(s.duration for s in scenes)
+        if total < target * 0.85 or total > target * 1.15:
+            scale = target / max(1.0, total)
+            for s in scenes:
+                s.duration = max(1.0, min(5.0, round(s.duration * scale * 2) / 2))
+            if sum(s.duration for s in scenes) > target * 1.15:
+                per = max(1.0, min(5.0, round((target / len(scenes)) * 2) / 2))
+                for s in scenes:
+                    s.duration = per
+
+
 async def _generate_plan(client, model, project, snapshot, job):
     creative = snapshot['context']
     total_count = int(snapshot['scene_count'])
-    system = 'You are a practical film director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts and image-to-video motion prompts. Preserve character identity and style. Use one or two readable actions per shot, a locked camera unless requested, no unsupported transformations or camera cuts. Each duration must be between 1 and 5 seconds. Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
+    system = 'You are a practical film director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts (image_prompt) and lively image-to-video motion prompts (video_prompt). Preserve character identity, palette, and art style across all scenes. For EVERY scene video_prompt, describe concrete, energetic real-time physical motion (character actions, expressions, splashing liquids, spinning props, wind, cloth, or smooth single-take camera movement); NEVER write "static", "no motion", "still", or "remains motionless". Use 1 or 2 crisp actions per shot with no cuts or morphs. Each duration must be between 1 and 5 seconds (prefer snappy 3 or 4 second shots unless slow dramatic pacing is requested). Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
     target_sec = project['settings'].get('target_seconds')
     if target_sec:
         per_scene = min(5.0, max(1.0, float(target_sec) / max(1, total_count)))
         system += f' Aim for approximately {int(round(float(target_sec)))} seconds total across all {total_count} scenes (~{per_scene:.1f}s per scene; set duration to {int(round(per_scene))} seconds unless a beat needs brief variation).'
     if project['settings'].get('auto_audio'):
-        system += ' Put ONLY concise spoken words or narrator dialogue (max 12 words, NO sound-effect descriptions, NO stage directions, NO stray quotes) in narration, and put the cohesive instrumental soundtrack cue strictly in music_prompt.'
+        system += ' Put ONLY concise plain spoken dialogue without outer quotation marks (max 10 words, NO sound-effect descriptions, NO stage directions) in narration, a crisp 8-18 word physical sound description (action SFX + ambience, without disclaimers) in sound_effect, and the cohesive instrumental soundtrack cue strictly in music_prompt.'
     music_section = (creative.get('music') or {}).get('section')
     if music_section:
         system += ' Cover at least ' + str(music_section['target_seconds']) + ' seconds across the requested shots. Follow the selected song section and visual theme. Extra visuals can be trimmed; never stretch or regenerate the locked song.'
@@ -443,14 +467,8 @@ async def _generate_plan(client, model, project, snapshot, job):
                 batch_music = part.music_prompt.strip()
             detailed.extend(part.scenes)
             db.execute('UPDATE jobs SET progress=? WHERE id=?', (base_prog + len(detailed) / total_count * span_prog, job['id']))
-        if target_sec and detailed:
-            total_planned = sum(s.duration for s in detailed)
-            if total_planned < float(target_sec) * 0.85:
-                per_target = min(5.0, max(1.0, float(target_sec) / len(detailed)))
-                for s in detailed:
-                    if s.duration < per_target:
-                        s.duration = round(min(5.0, per_target), 2)
         plan = StoryPlan(title=project['title'], synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=(outline.music_prompt.strip() or batch_music), scenes=detailed)
+    _normalize_plan_scenes(plan.scenes, target_sec)
     if len(plan.scenes) != total_count:
         raise ValueError('The model returned the wrong number of scenes. No plan was committed.')
     proposal = add_proposal(project, job['id'], 'plan', plan.model_dump(), snapshot)
