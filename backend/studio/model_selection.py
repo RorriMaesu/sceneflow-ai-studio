@@ -256,7 +256,7 @@ async def model_defaults_summary():
             'ready': bool(packs.get(k, {}).get('state') == 'ready'),
             'qualified': bool(audio_engine.qualification(k)),
         }
-        for k in ('voices-small', 'music', 'effects')
+        for k in ('voices-small', 'voices-expressive', 'music', 'effects')
     }
 
     return {
@@ -270,6 +270,7 @@ async def model_defaults_summary():
             'default_qa_model': settings.get('default_qa_model', 'auto'),
             'default_qa_enabled': bool(settings.get('default_qa_enabled', False)),
             'default_voice': settings.get('default_voice', 'Ryan'),
+            'default_audio_style': settings.get('default_audio_style', 'dialogue'),
             'default_chain_style_reference': bool(settings.get('default_chain_style_reference', False)),
             'default_auto_audio': bool(settings.get('default_auto_audio', True)),
             'default_auto_captions': bool(settings.get('default_auto_captions', True)),

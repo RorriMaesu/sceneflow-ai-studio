@@ -97,11 +97,11 @@ async def apply(identifier:str,proposal_id:str,session=Depends(require_session))
         for character in value.characters:
             if character.name.casefold() in cast:raise Conflict('That character was added after the draft. Request a fresh draft.')
             key=uid();cast[character.name.casefold()]=key
-            con.execute('INSERT INTO cast_members VALUES(?,?,?,?,?,?,?)',(key,scope,character.name,character.voice,'English',1,now()))
+            con.execute('INSERT INTO cast_members(id,project_id,name,voice,language,revision,created) VALUES(?,?,?,?,?,?,?)',(key,scope,character.name,character.voice,'English',1,now()))
         for i,line in enumerate(value.lines):
             speaker=cast.get(line.speaker.casefold()) if line.speaker else None
             if line.speaker and not speaker:raise ValueError('The script names a character outside this production.')
-            con.execute('INSERT INTO script_lines VALUES(?,?,?,?,?,?,?,?,?,?)',(uid(),identifier,None,speaker,line.text,0,1,None,now()+i*.00001,1))
+            con.execute('INSERT INTO script_lines(id,project_id,scene_id,cast_id,text,start,revision,selected_asset_id,created,auto_timing) VALUES(?,?,?,?,?,?,?,?,?,?)',(uid(),identifier,None,speaker,line.text,0,1,None,now()+i*.00001,1))
         con.execute("UPDATE script_proposals SET status='applied' WHERE id=?",(proposal_id,))
     script_audio.retime(identifier)
     return script_audio.view(identifier)

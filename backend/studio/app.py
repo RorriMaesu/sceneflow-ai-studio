@@ -359,7 +359,7 @@ async def update_settings(values: dict, session=Depends(require_session)):
         raise HTTPException(422, 'Unknown setting.')
     allowed_keys = {
         'comfy_url','ollama_url','vram_reserve_mb','disk_reserve_gb','memory_profile','desktop_notifications',
-        'default_mode','default_llm','default_image_workflow','default_video_workflow','default_qa_model','default_qa_enabled','default_voice',
+        'default_mode','default_llm','default_image_workflow','default_video_workflow','default_qa_model','default_qa_enabled','default_voice','default_audio_style',
         'default_chain_style_reference','default_auto_audio','default_auto_captions','default_step_down_on_oom',
     }
     if set(values)-allowed_keys:
@@ -393,6 +393,8 @@ async def update_settings(values: dict, session=Depends(require_session)):
         from .audio_engine import VOICES
         if values['default_voice'] not in VOICES:
             raise ValueError('Choose one of the Studio preset voices.')
+    if 'default_audio_style' in values and values['default_audio_style'] not in ('dialogue', 'narration', 'silent_music'):
+        raise ValueError('Choose a supported default audio style.')
     for key,low,high in [('vram_reserve_mb',512,8192),('disk_reserve_gb',1,500)]:
         if key in values and (not isinstance(values[key],(int,float)) or not low<=values[key]<=high):raise ValueError('Resource reserves are outside supported bounds.')
     if 'memory_profile' in values and values['memory_profile'] not in ['conservative','balanced','performance']:raise ValueError('Unknown resource profile.')

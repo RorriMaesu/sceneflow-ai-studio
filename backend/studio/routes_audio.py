@@ -13,11 +13,24 @@ class Cast(Strict):
     name:str=Field(min_length=1,max_length=100)
     voice:str='Ryan'
     language:str='English'
+    role:str=Field(default='',max_length=40)
+    appearance:str=Field(default='',max_length=400)
+    personality:str=Field(default='',max_length=300)
+    speech_style:str=Field(default='',max_length=200)
+class CastEdit(Strict):
+    name:str|None=Field(default=None,min_length=1,max_length=100)
+    voice:str|None=None
+    language:str|None=None
+    role:str|None=Field(default=None,max_length=40)
+    appearance:str|None=Field(default=None,max_length=400)
+    personality:str|None=Field(default=None,max_length=300)
+    speech_style:str|None=Field(default=None,max_length=200)
 class Line(Strict):
     text:str=Field(min_length=1,max_length=600)
     scene_id:str|None=None
     cast_id:str|None=None
     start:float|None=Field(default=None,ge=0,le=36000,allow_inf_nan=False)
+    delivery:str=Field(default='',max_length=200)
 class EditLine(Line):
     revision:int
 class SelectRecording(Strict):
@@ -38,10 +51,13 @@ class Cue(Strict):
 @router.get('/projects/{project_id}/sound')
 async def view(project_id:str,session=Depends(require_session)):
     return {**script_audio.view(project_id),'voices':audio_engine.VOICES,'languages':audio_engine.LANGUAGES,
-            'tools':{key:{'ready':audio_engine.pack_ready(key),'tested_seconds':(audio_engine.qualification(key) or {}).get('body',{}).get('tested_seconds'),'tested_lengths':(audio_engine.qualification(key) or {}).get('body',{}).get('tested_lengths',{}),'vocal':'vocal' in (audio_engine.qualification(key) or {}).get('body',{}).get('capabilities',[])} for key in ['voices-small','music','effects']}}
+            'tools':{key:{'ready':audio_engine.pack_ready(key),'tested_seconds':(audio_engine.qualification(key) or {}).get('body',{}).get('tested_seconds'),'tested_lengths':(audio_engine.qualification(key) or {}).get('body',{}).get('tested_lengths',{}),'vocal':'vocal' in (audio_engine.qualification(key) or {}).get('body',{}).get('capabilities',[])} for key in ['voices-small','voices-expressive','music','effects']}}
 @router.post('/projects/{project_id}/cast')
 async def cast(project_id:str,body:Cast,session=Depends(require_session)):
     return script_audio.add_cast(project_id,**body.model_dump())
+@router.patch('/projects/{project_id}/cast/{identifier}')
+async def edit_cast(project_id:str,identifier:str,body:CastEdit,session=Depends(require_session)):
+    return script_audio.update_cast(project_id,identifier,body.model_dump(exclude_none=True))
 @router.post('/projects/{project_id}/lines')
 async def line(project_id:str,body:Line,session=Depends(require_session)):
     return script_audio.save_line(project_id,body.model_dump())

@@ -20,6 +20,7 @@ def adapter_hash(pack_id):
     return hashlib.sha256(encode(recipe).encode()).hexdigest()
 PROVIDERS = {
     'voices-small': {'runtime': 'speech', 'kind': 'speech', 'role': 'voiceover', 'gpu_free': 6*GIB, 'ram_free': 6*GIB, 'max_seconds': 30, 'max_chars': 600, 'instructions': False},
+    'voices-expressive': {'runtime': 'speech', 'kind': 'speech', 'role': 'voiceover', 'gpu_free': 8*GIB, 'ram_free': 8*GIB, 'max_seconds': 30, 'max_chars': 600, 'instructions': True},
     'voices-character': {'runtime': 'speech', 'kind': 'speech', 'role': 'voiceover', 'gpu_free': 8*GIB, 'ram_free': 8*GIB, 'max_seconds': 30, 'max_chars': 600, 'instructions': False},
     'music': {'runtime': 'music', 'kind': 'music', 'role': 'music', 'gpu_free': 11*GIB, 'ram_free': 9*GIB, 'max_seconds': 240},
     'effects': {'runtime': 'effects', 'kind': 'effects', 'role': 'effects', 'gpu_free': 10*GIB, 'ram_free': 10*GIB, 'max_seconds': 10},
@@ -126,7 +127,7 @@ def queue_sound(project_id,pack_id,inputs,scene_id=None,setup_probe=False,automa
     if spec['kind']=='speech':
         if not text.strip() or len(text)>spec['max_chars']:raise ValueError('Split this speech into lines of at most 600 characters.')
         if inputs.get('language','English') not in LANGUAGES:raise ValueError('Choose a language supported by this voice tool.')
-        if pack_id=='voices-small' and inputs.get('voice','Ryan') not in VOICES:raise ValueError('Choose one of the installed preset voices.')
+        if pack_id in {'voices-small','voices-expressive'} and inputs.get('voice','Ryan') not in VOICES:raise ValueError('Choose one of the installed preset voices.')
         if inputs.get('delivery') and not spec['instructions']:raise ValueError('This voice tool uses preset delivery. Clear acting instructions or choose an expressive voice tool.')
     else:
         if pack_id=='music' and not inputs.get('instrumental',True) and not setup_probe and 'vocal' not in measured['body'].get('capabilities',[]):raise ValueError('Run the singing sample in Setup before creating a song with vocals.')
@@ -155,7 +156,15 @@ def queue_sound(project_id,pack_id,inputs,scene_id=None,setup_probe=False,automa
 def queue_probe(pack_id, seconds=None, vocal=False):
     migrate()
     if pack_id=='voices-character':raise ValueError('Choose a reference recording in Cast & voices before testing a character voice.')
-    inputs={'text':'Welcome to SceneFlow. Your story begins here.','language':'English','voice':'Ryan','seed':26102026} if pack_id=='voices-small' else {'prompt':'Warm gentle piano and soft strings, instrumental, no vocals','seconds':10,'instrumental':True,'seed':26102026} if pack_id=='music' else {'prompt':'Gentle rain pattering on a window, no music and no speech','seconds':3,'seed':26102026}
+    inputs=(
+        {'text':'Welcome to SceneFlow. Your story begins here.','language':'English','voice':'Ryan','seed':26102026}
+        if pack_id=='voices-small'
+        else {'text':'Wait—did that espresso machine just whisper back to us?','language':'English','voice':'Vivian','delivery':'Playful, surprised, upbeat conversational tone','seed':26102026}
+        if pack_id=='voices-expressive'
+        else {'prompt':'Warm gentle piano and soft strings, instrumental, no vocals','seconds':10,'instrumental':True,'seed':26102026}
+        if pack_id=='music'
+        else {'prompt':'Gentle rain pattering on a window, no music and no speech','seconds':3,'seed':26102026}
+    )
     if seconds is not None and pack_id in {'music','effects'}:inputs['seconds']=seconds
     if vocal and pack_id=='music':inputs.update(prompt='A warm clear English vocal over gentle piano, simple pop song',lyrics='[Verse]\nEvery story starts with a light\nEvery dream can wake tonight',instrumental=False,seconds=seconds or 15)
     for existing in db.all("SELECT id,snapshot FROM jobs WHERE kind IN ('speech','music','effects') AND status IN ('queued','running') AND json_extract(snapshot,'$.setup_probe')=1 AND json_extract(snapshot,'$.pack_id')=?",(pack_id,)):

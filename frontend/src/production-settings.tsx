@@ -263,18 +263,35 @@ export function ProductionSettings({
           Keep consistent look across scenes (chain Scene 1 photo to scenes 2+)
         </label>
         {(() => {
-          const audioReady = !!(defaultsData?.audio_packs?.["voices-small"]?.qualified || defaultsData?.audio_packs?.music?.qualified);
+          const audioReady = !!(
+            defaultsData?.audio_packs?.["voices-expressive"]?.qualified ||
+            defaultsData?.audio_packs?.["voices-small"]?.qualified ||
+            defaultsData?.audio_packs?.music?.qualified
+          );
           return (
-            <label className="check-label">
-              <input
-                type="checkbox"
-                disabled={!audioReady && !values.auto_audio}
-                checked={!!values.auto_audio}
-                onChange={(e) => set("auto_audio", e.target.checked)}
-              />{" "}
-              Include AI narration &amp; music automatically
-              {!audioReady && !values.auto_audio ? " (run voice/music sample test in Setup first)" : ""}
-            </label>
+            <>
+              <label className="check-label">
+                <input
+                  type="checkbox"
+                  disabled={!audioReady && !values.auto_audio}
+                  checked={!!values.auto_audio}
+                  onChange={(e) => set("auto_audio", e.target.checked)}
+                />{" "}
+                Include AI dialogue, music &amp; SFX automatically
+                {!audioReady && !values.auto_audio ? " (run voice/music sample test in Setup first)" : ""}
+              </label>
+              <label>
+                Audio style
+                <select
+                  value={values.audio_style || "dialogue"}
+                  onChange={(e) => set("audio_style", e.target.value)}
+                >
+                  <option value="dialogue">TV Dialogue &amp; Cast (multi-character banter)</option>
+                  <option value="narration">Narrated Voiceover (single storyteller)</option>
+                  <option value="silent_music">Music &amp; SFX Only (no speech)</option>
+                </select>
+              </label>
+            </>
           );
         })()}
       </div>

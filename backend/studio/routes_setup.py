@@ -93,7 +93,7 @@ async def readiness(session=Depends(require_session)):
     local = await services(True)
     return {'version': VERSION, 'storage': folders, 'resources': resources(), 'services': local, 'memory_manager': memory_status(),
             'packs': model_library.list_packs(), 'downloads': model_library.downloads(),
-            'runtime_jobs': runtime_jobs(), 'tool_setups':transactions(), 'samples': {p: (qualification(p) or {}).get('body') for p in ['voices-small','music','effects']},
+            'runtime_jobs': runtime_jobs(), 'tool_setups':transactions(), 'samples': {p: (qualification(p) or {}).get('body') for p in ['voices-small','voices-expressive','music','effects']},
             'setup_complete': bool(settings.get('setup_complete')),
             'can_use_existing_tools': local['comfy']['connected'],
             'next_action': 'Choose where your files go.' if not folders['routes'] else 'Choose only the tools your production needs.'}

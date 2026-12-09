@@ -20,6 +20,7 @@ export interface NewVideoOptions {
   chain_style_reference?: boolean;
   auto_audio?: boolean;
   auto_captions?: boolean;
+  audio_style?: "dialogue" | "narration" | "silent_music";
   reference?: File;
   references?: File[];
 }
@@ -62,19 +63,21 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
   const defaultsData = defaultsQuery.data;
   const recommendedLlm = defaultsData?.recommended?.llm || localModels[0]?.name || "";
   const completionModels: Model[] = defaultsData?.choices?.llm?.length ? defaultsData.choices.llm : localModels;
-  const audioQualified = !!(defaultsData?.audio_packs?.["voices-small"]?.qualified || defaultsData?.audio_packs?.music?.qualified);
-  const voicesQualified = !!defaultsData?.audio_packs?.["voices-small"]?.qualified;
+  const voicesQualified = !!(defaultsData?.audio_packs?.["voices-expressive"]?.qualified || defaultsData?.audio_packs?.["voices-small"]?.qualified);
+  const audioQualified = !!(voicesQualified || defaultsData?.audio_packs?.music?.qualified);
   const defaultConfiguredLlm = defaultsData?.settings?.default_llm || "auto";
   const defaultConfiguredMode: Mode = defaultsData?.settings?.default_mode || "hybrid";
   const defaultChainStyle = !!defaultsData?.settings?.default_chain_style_reference;
   const defaultAutoAudio = defaultsData?.settings?.default_auto_audio !== false;
   const defaultAutoCaptions = defaultsData?.settings?.default_auto_captions !== false;
+  const defaultAudioStyle: "dialogue" | "narration" | "silent_music" = defaultsData?.settings?.default_audio_style || "dialogue";
   const empty: NewVideoOptions = {
     purpose: "short", title: "", brief: "", length: 15, shape: "landscape",
     mode: defaultConfiguredMode, model: defaultConfiguredLlm, plan: true,
     chain_style_reference: defaultChainStyle,
     auto_audio: defaultAutoAudio,
     auto_captions: defaultAutoCaptions,
+    audio_style: defaultAudioStyle,
   };
   const draft = useRecoverableDraft("new-video", empty, 0, v =>
     typeof v?.title === "string" && typeof v?.brief === "string" && Object.hasOwn(modes, v.mode));
@@ -85,7 +88,8 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
       form.mode !== defaultConfiguredMode ||
       form.chain_style_reference !== defaultChainStyle ||
       form.auto_audio !== defaultAutoAudio ||
-      form.auto_captions !== defaultAutoCaptions
+      form.auto_captions !== defaultAutoCaptions ||
+      form.audio_style !== defaultAudioStyle
     ) {
       draft.adopt({
         ...empty,
@@ -93,9 +97,10 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
         chain_style_reference: defaultChainStyle,
         auto_audio: defaultAutoAudio,
         auto_captions: defaultAutoCaptions,
+        audio_style: defaultAudioStyle,
       }, 0);
     }
-  }, [defaultConfiguredMode, defaultChainStyle, defaultAutoAudio, defaultAutoCaptions]);
+  }, [defaultConfiguredMode, defaultChainStyle, defaultAutoAudio, defaultAutoCaptions, defaultAudioStyle]);
   const short = !form.purpose || form.purpose === "short";
   const hasAnyModel = completionModels.length > 0;
   const model =
@@ -267,15 +272,28 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
                     onChange={e => change("auto_audio", e.target.checked)}
                   />
                   <span>
-                    Include AI narration &amp; music automatically
+                    Include AI dialogue, music &amp; SFX automatically
                     <small>
                       {audioQualified
-                        ? "Queues voiceover lines and ducked background music from your qualified audio packs."
+                        ? "Plans a recurring character cast with distinct voices, ducked score, and sound effects."
                         : "Set up Voices or Music in Setup & downloads first to unlock automatic audio."}
                     </small>
                   </span>
                 </label>
-                {voicesQualified && form.auto_audio !== false && (
+                {audioQualified && form.auto_audio !== false && (
+                  <label className="entry-wide">
+                    Audio style
+                    <select
+                      value={form.audio_style || defaultAudioStyle}
+                      onChange={e => change("audio_style", e.target.value as "dialogue" | "narration" | "silent_music")}
+                    >
+                      <option value="dialogue">TV Dialogue &amp; Cast (multi-character banter)</option>
+                      <option value="narration">Narrated Voiceover (single storyteller)</option>
+                      <option value="silent_music">Music &amp; SFX Only (no speech)</option>
+                    </select>
+                  </label>
+                )}
+                {voicesQualified && form.auto_audio !== false && (form.audio_style || defaultAudioStyle) !== "silent_music" && (
                   <label className="check-label entry-wide">
                     <input
                       type="checkbox"
@@ -284,7 +302,7 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
                     />
                     <span>
                       Include synced MP4 subtitles
-                      <small>Builds subtitle timings automatically from generated voiceover lines.</small>
+                      <small>Builds speaker-labeled subtitles automatically from generated cast dialogue.</small>
                     </span>
                   </label>
                 )}

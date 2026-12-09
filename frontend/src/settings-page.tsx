@@ -16,6 +16,7 @@ interface ModelDefaultsResponse {
     default_qa_model: string;
     default_qa_enabled: boolean;
     default_voice: string;
+    default_audio_style?: "dialogue" | "narration" | "silent_music";
     default_chain_style_reference?: boolean;
     default_auto_audio?: boolean;
     default_auto_captions?: boolean;
@@ -210,6 +211,17 @@ export function FriendlySettings({
                     ))}
                   </select>
                 </label>
+                <label>
+                  Default audio style
+                  <select
+                    value={cfg?.default_audio_style || "dialogue"}
+                    onChange={(e) => saveDefaultSetting({ default_audio_style: e.target.value }, "Default audio style saved.")}
+                  >
+                    <option value="dialogue">TV Dialogue &amp; Cast</option>
+                    <option value="narration">Narrated Voiceover</option>
+                    <option value="silent_music">Music &amp; SFX Only</option>
+                  </select>
+                </label>
               </div>
               <label className="check-label">
                 <input
@@ -252,7 +264,7 @@ export function FriendlySettings({
                 Automatically retry lighter (512×288) if GPU memory runs out
               </label>
               <p className="muted">
-                Audio packs: Voices ({modelData.audio_packs["voices-small"]?.ready ? "ready" : "not set up"}) · Music ({modelData.audio_packs.music?.ready ? "ready" : "not set up"}) · Sound effects ({modelData.audio_packs.effects?.ready ? "ready" : "not set up"}).
+                Audio packs: Voices ({modelData.audio_packs["voices-small"]?.ready ? "ready" : "not set up"}) · Expressive voices ({modelData.audio_packs["voices-expressive"]?.ready ? "ready" : "not set up"}) · Music ({modelData.audio_packs.music?.ready ? "ready" : "not set up"}) · Sound effects ({modelData.audio_packs.effects?.ready ? "ready" : "not set up"}).
               </p>
               <div className="button-row">
                 <button className="button" onClick={() => go("Model Library")}>Open model library</button>

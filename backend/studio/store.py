@@ -162,6 +162,7 @@ class Store:
             'qa_enabled': bool(global_settings.get('default_qa_enabled', False)),
             'qa_regenerate': bool(global_settings.get('default_qa_regenerate', True)),
             'default_voice': global_settings.get('default_voice', 'Ryan'),
+            'audio_style': global_settings.get('default_audio_style', 'dialogue'),
             'chain_style_reference': bool(global_settings.get('default_chain_style_reference', False)),
             'auto_audio': bool(global_settings.get('default_auto_audio', True)),
             'auto_captions': bool(global_settings.get('default_auto_captions', True)),

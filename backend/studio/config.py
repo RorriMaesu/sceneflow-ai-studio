@@ -29,6 +29,7 @@ DEFAULTS = {
     'default_voice': 'Ryan',
     'default_chain_style_reference': False,
     'default_auto_audio': True,
+    'default_audio_style': 'dialogue',
     'default_auto_captions': True,
     'default_step_down_on_oom': True,
 }

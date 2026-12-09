@@ -184,9 +184,10 @@ def inspect_file(path, role, expected_seconds=None):
     return check_audio_take(metrics, role, expected_seconds=expected_seconds)
 
 
-def audit_timeline_sync(audio_tracks, total_duration):
-    """Audit placed voiceover tracks for overlaps and truncation past the video end."""
+def audit_timeline_sync(audio_tracks, total_duration, *, audio_style=None, planned_characters=0):
+    """Audit placed voiceover tracks for overlaps, truncation past the video end, and cast diversity."""
     voices = []
+    speakers = set()
     for t in audio_tracks or []:
         if t.get('role') != 'voiceover' or t.get('mute'):
             continue
@@ -194,6 +195,9 @@ def audit_timeline_sync(audio_tracks, total_duration):
         speed = float(t.get('speed', 1.0) or 1.0)
         span = (float(t.get('trim_out', 0.0)) - float(t.get('trim_in', 0.0))) / max(0.25, speed)
         voices.append((start, start + span, t.get('id')))
+        sp = t.get('speaker_voice') or t.get('cast_id') or t.get('speaker')
+        if sp:
+            speakers.add(str(sp))
     voices.sort(key=lambda item: item[0])
 
     overlaps = 0
@@ -218,17 +222,25 @@ def audit_timeline_sync(audio_tracks, total_duration):
             'severity': 'high',
             'description': f'{cutoff_lines} voiceover line(s) extend past the video end ({total_duration:.2f}s).',
         })
+    planned_count = len(planned_characters) if isinstance(planned_characters, (list, tuple, set)) else int(planned_characters or 0)
+    if audio_style == 'dialogue' and planned_count >= 2 and len(voices) >= 2 and len(speakers) <= 1:
+        issues.append({
+            'code': 'single_speaker_dialogue',
+            'severity': 'medium',
+            'description': f'Dialogue episode planned {planned_count} characters but only {len(speakers)} voice appears on the timeline.',
+        })
     return {
         'voiceover_count': len(voices),
+        'speaker_count': len(speakers),
         'overlaps': overlaps,
         'cutoff_lines': cutoff_lines,
         'issues': issues,
     }
 
 
-def audit_export_audio(path, audio_tracks, total_duration, silent=False):
+def audit_export_audio(path, audio_tracks, total_duration, silent=False, *, audio_style=None, planned_characters=0):
     """Produce a post-export audio/sync QA report stored on the finished export asset."""
-    sync = audit_timeline_sync(audio_tracks, total_duration)
+    sync = audit_timeline_sync(audio_tracks, total_duration, audio_style=audio_style, planned_characters=planned_characters)
     issues = list(sync['issues'])
     metrics = None
     if not silent:
@@ -261,6 +273,6 @@ def audit_export_audio(path, audio_tracks, total_duration, silent=False):
         'passed': not any(item['severity'] == 'high' for item in issues),
         'target_lufs': MASTER_TARGET_LUFS,
         'master': metrics,
-        'sync': {k: sync[k] for k in ('voiceover_count', 'overlaps', 'cutoff_lines')},
+        'sync': {k: sync[k] for k in ('voiceover_count', 'speaker_count', 'overlaps', 'cutoff_lines')},
         'issues': issues,
     }

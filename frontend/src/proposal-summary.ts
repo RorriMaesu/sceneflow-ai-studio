@@ -12,15 +12,30 @@ export function proposalSummary(proposal: any, project: Project) {
     video_workflow: "Motion tool",
   };
   if (proposal.kind === "plan")
-    return (proposal.body.scenes || []).map((s: any) => ({
-      title: "Add scene: " + s.title,
-      fields: [
+    return (proposal.body.scenes || []).map((s: any) => {
+      const fields: { label: string; before: string; after: string }[] = [
         { label: "What happens", before: "New scene", after: s.summary },
         { label: "Starting picture", before: "", after: s.image_prompt },
         { label: "Motion", before: "", after: s.video_prompt },
-      ],
-      operation: false,
-    }));
+      ];
+      if (Array.isArray(s.characters_on_screen) && s.characters_on_screen.length) {
+        fields.push({ label: "On-screen cast", before: "", after: s.characters_on_screen.join(", ") });
+      }
+      if (Array.isArray(s.dialogue) && s.dialogue.length) {
+        const scriptText = s.dialogue
+          .filter((d: any) => d && d.text)
+          .map((d: any) => `${d.speaker || "Narrator"}${d.delivery ? ` (${d.delivery})` : ""}: ${d.text}`)
+          .join("\n");
+        if (scriptText) fields.push({ label: "Dialogue", before: "", after: scriptText });
+      } else if (s.narration) {
+        fields.push({ label: "Narration", before: "", after: s.narration });
+      }
+      return {
+        title: "Add scene: " + s.title,
+        fields,
+        operation: false,
+      };
+    });
   return (proposal.body.actions || []).map((a: any) => {
     const scene = project.scenes.find((s) => s.id === a.scene_id);
     const name = scene?.title || project.title;

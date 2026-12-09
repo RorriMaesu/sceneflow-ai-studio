@@ -24,6 +24,17 @@ export function DirectorProposal({
           : "Review these changes"}
       </h3>
       <p>{proposal.body.synopsis || proposal.body.reply}</p>
+      {Array.isArray(proposal.body.characters) && proposal.body.characters.length > 0 && (
+        <section className="setup-tool">
+          <h4>Recurring Cast ({proposal.body.characters.length})</h4>
+          {proposal.body.characters.map((c: any, idx: number) => (
+            <p key={idx}>
+              <strong>{c.name}</strong>{c.role ? ` (${c.role})` : ""} · Voice: {c.voice || "Ryan"}
+              {c.appearance ? ` — ${c.appearance}` : ""}
+            </p>
+          ))}
+        </section>
+      )}
       {changes.map((change: any, index: number) => (
         <section key={index}>
           <h4>{change.title}</h4>

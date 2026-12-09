@@ -11,7 +11,14 @@ def migrate(store=None):
         CREATE TABLE IF NOT EXISTS script_line_revisions(id TEXT,revision INTEGER,body TEXT,created REAL,PRIMARY KEY(id,revision));
         CREATE TABLE IF NOT EXISTS sound_takes(job_id TEXT PRIMARY KEY,project_id TEXT,line_id TEXT,line_revision INTEGER,asset_id TEXT,body TEXT,created REAL);
         ''')
-        if 'auto_timing' not in {r[1] for r in con.execute('PRAGMA table_info(script_lines)')}:con.execute('ALTER TABLE script_lines ADD COLUMN auto_timing INTEGER DEFAULT 1')
+        line_cols = {r[1] for r in con.execute('PRAGMA table_info(script_lines)')}
+        if 'auto_timing' not in line_cols:con.execute('ALTER TABLE script_lines ADD COLUMN auto_timing INTEGER DEFAULT 1')
+        if 'delivery' not in line_cols:con.execute("ALTER TABLE script_lines ADD COLUMN delivery TEXT DEFAULT ''")
+        if 'line_order' not in line_cols:con.execute('ALTER TABLE script_lines ADD COLUMN line_order INTEGER DEFAULT 0')
+        cast_cols = {r[1] for r in con.execute('PRAGMA table_info(cast_members)')}
+        for col in ('role', 'appearance', 'personality', 'speech_style'):
+            if col not in cast_cols:
+                con.execute(f"ALTER TABLE cast_members ADD COLUMN {col} TEXT DEFAULT ''")
 
 
 def view(project_id):
@@ -29,13 +36,74 @@ def view(project_id):
             'takes':[{**r,'body':json.loads(r['body'])} for r in db.all('SELECT * FROM sound_takes WHERE project_id=? ORDER BY created DESC',(project_id,))]}
 
 
-def add_cast(project_id,name,voice='Ryan',language='English'):
+def add_cast(project_id,name,voice='Ryan',language='English',role='',appearance='',personality='',speech_style=''):
     from .audio_engine import VOICES,LANGUAGES
     migrate();db.project(project_id)
     if voice not in VOICES or language not in LANGUAGES:raise ValueError('Choose an available voice and language.')
     identifier=uid()
-    db.execute('INSERT INTO cast_members VALUES(?,?,?,?,?,?,?)',(identifier,cast_scope(project_id),name,voice,language,1,now()))
+    db.execute(
+        'INSERT INTO cast_members(id,project_id,name,voice,language,revision,created,role,appearance,personality,speech_style) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+        (identifier,cast_scope(project_id),name,voice,language,1,now(),role or '',appearance or '',personality or '',speech_style or ''),
+    )
     return db.one('SELECT * FROM cast_members WHERE id=?',(identifier,))
+
+
+def update_cast(project_id,identifier,values):
+    from .audio_engine import VOICES,LANGUAGES
+    migrate();db.project(project_id)
+    scope=cast_scope(project_id)
+    row=db.one('SELECT * FROM cast_members WHERE id=? AND project_id=?',(identifier,scope))
+    if not row:raise KeyError('Character not found in this production.')
+    name=str(values.get('name',row['name'])).strip() or row['name']
+    voice=values.get('voice',row['voice'])
+    language=values.get('language',row['language'])
+    if voice not in VOICES or language not in LANGUAGES:raise ValueError('Choose an available voice and language.')
+    role=str(values.get('role',row.get('role') or ''))[:40]
+    appearance=str(values.get('appearance',row.get('appearance') or ''))[:400]
+    personality=str(values.get('personality',row.get('personality') or ''))[:300]
+    speech_style=str(values.get('speech_style',row.get('speech_style') or ''))[:200]
+    db.execute(
+        'UPDATE cast_members SET name=?,voice=?,language=?,role=?,appearance=?,personality=?,speech_style=?,revision=revision+1 WHERE id=? AND project_id=?',
+        (name,voice,language,role,appearance,personality,speech_style,identifier,scope),
+    )
+    return db.one('SELECT * FROM cast_members WHERE id=?',(identifier,))
+
+
+def sync_cast(project_id,characters):
+    """Ensure planned CharacterProfile entries exist in cast_members with distinct voices."""
+    from .audio_engine import VOICES,LANGUAGES
+    migrate();db.project(project_id)
+    scope=cast_scope(project_id)
+    existing=db.all('SELECT * FROM cast_members WHERE project_id=? ORDER BY created',(scope,))
+    by_name={r['name'].casefold():r for r in existing}
+    used_voices={r['voice'] for r in existing if r.get('voice') in VOICES}
+    voice_order=list(VOICES.keys())
+    result=[]
+    for item in characters or []:
+        data=item.model_dump() if hasattr(item,'model_dump') else dict(item)
+        name=str(data.get('name','')).strip()
+        if not name:continue
+        key=name.casefold()
+        if key in by_name:
+            cur=by_name[key]
+            updates={}
+            for field in ('role','appearance','personality','speech_style'):
+                if data.get(field) and not (cur.get(field) or '').strip():
+                    updates[field]=data[field]
+            if updates:
+                cur=update_cast(project_id,cur['id'],updates)
+                by_name[key]=cur
+            result.append(cur)
+            continue
+        voice=data.get('voice')
+        if voice not in VOICES or voice in used_voices:
+            voice=next((v for v in voice_order if v not in used_voices), voice if voice in VOICES else voice_order[len(by_name)%len(voice_order)])
+        used_voices.add(voice)
+        lang=data.get('language') if data.get('language') in LANGUAGES else 'English'
+        added=add_cast(project_id,name,voice=voice,language=lang,role=data.get('role',''),appearance=data.get('appearance',''),personality=data.get('personality',''),speech_style=data.get('speech_style',''))
+        by_name[key]=added
+        result.append(added)
+    return result
 
 
 def save_line(project_id,values,identifier=None,revision=None):
@@ -44,6 +112,8 @@ def save_line(project_id,values,identifier=None,revision=None):
     if values.get('cast_id') and not db.one('SELECT id FROM cast_members WHERE id=? AND project_id=?',(values['cast_id'],cast_scope(project_id))):raise ValueError('Choose a character in this production.')
     editing=identifier is not None
     identifier=identifier or uid()
+    delivery=str(values.get('delivery') or '').strip()[:200]
+    line_order=int(values.get('line_order',0) or 0)
     with db.connect(True) as con:
         previous=con.execute('SELECT * FROM script_lines WHERE id=? AND project_id=?',(identifier,project_id)).fetchone()
         if editing and not previous:raise KeyError('Script line not found in this project.')
@@ -51,9 +121,13 @@ def save_line(project_id,values,identifier=None,revision=None):
         next_revision=previous['revision']+1 if previous else 1
         if previous:con.execute('INSERT OR IGNORE INTO script_line_revisions VALUES(?,?,?,?)',(identifier,previous['revision'],encode(dict(previous)),now()))
         start=values.get('start')
-        same_reading=previous and previous['text']==values['text'] and previous['cast_id']==values.get('cast_id')
+        prev_delivery=(previous['delivery'] if previous and 'delivery' in previous.keys() else '') or ''
+        same_reading=previous and previous['text']==values['text'] and previous['cast_id']==values.get('cast_id') and prev_delivery==delivery
         selected=previous['selected_asset_id'] if same_reading else None
-        con.execute('INSERT OR REPLACE INTO script_lines VALUES(?,?,?,?,?,?,?,?,?,?)',(identifier,project_id,values.get('scene_id'),values.get('cast_id'),values['text'],start if start is not None else 0,next_revision,selected,previous['created'] if previous else now(),int(start is None)))
+        con.execute(
+            'INSERT OR REPLACE INTO script_lines(id,project_id,scene_id,cast_id,text,start,revision,selected_asset_id,created,auto_timing,delivery,line_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            (identifier,project_id,values.get('scene_id'),values.get('cast_id'),values['text'],start if start is not None else 0,next_revision,selected,previous['created'] if previous else now(),int(start is None),delivery,line_order),
+        )
     if previous and selected:
         retime(project_id)
         sync_placed_take(project_id,identifier)
@@ -61,14 +135,20 @@ def save_line(project_id,values,identifier=None,revision=None):
 
 
 def queue_line(project_id,identifier,automatic=False):
-    from .audio_engine import queue_sound
+    from .audio_engine import pack_ready,queue_sound
     migrate()
     row=db.one('SELECT * FROM script_lines WHERE id=? AND project_id=?',(identifier,project_id))
     if not row:raise KeyError('Script line not found')
     cast=db.one('SELECT * FROM cast_members WHERE id=? AND project_id=?',(row['cast_id'],cast_scope(project_id))) if row['cast_id'] else None
     takes=db.one('SELECT COUNT(*) n FROM sound_takes WHERE line_id=?',(identifier,))['n']
-    return queue_sound(project_id,'voices-small',{'text':row['text'],'voice':cast['voice'] if cast else 'Ryan','language':cast['language'] if cast else 'English',
-                       'line_id':identifier,'line_revision':row['revision'],'cast_revision':cast['revision'] if cast else None,'seed':26102026+takes},row['scene_id'],automatic=automatic)
+    delivery=str(row.get('delivery') or '').strip()
+    use_expressive=pack_ready('voices-expressive')
+    pack_id='voices-expressive' if use_expressive else 'voices-small'
+    inputs={'text':row['text'],'voice':cast['voice'] if cast else 'Ryan','language':cast['language'] if cast else 'English',
+            'line_id':identifier,'line_revision':row['revision'],'cast_revision':cast['revision'] if cast else None,'seed':26102026+takes}
+    if use_expressive and delivery:
+        inputs['delivery']=delivery
+    return queue_sound(project_id,pack_id,inputs,row['scene_id'],automatic=automatic)
 
 
 def remember_legacy_recording(con,project_id,identifier,revision):
@@ -172,7 +252,7 @@ def queue_missing(project_id,automatic=False):
     from .audio_engine import pack_ready
     current=view(project_id)
     lines=[line for line in current['lines'] if not line['selected_asset_id']]
-    if lines and not pack_ready('voices-small'):raise ValueError('Finish the voice sample in Setup before making this script.')
+    if lines and not (pack_ready('voices-expressive') or pack_ready('voices-small')):raise ValueError('Finish the voice sample in Setup before making this script.')
     jobs=[]
     for line in lines:jobs.append(queue_line(project_id,line['id'],automatic)['job_id'])
     return {'jobs':jobs,'planned':len(jobs),'reason':'Preset speech is selected for saved dialogue. Each line uses its character’s saved voice; earlier takes remain available.'}

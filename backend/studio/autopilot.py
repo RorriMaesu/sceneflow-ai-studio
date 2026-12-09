@@ -862,7 +862,7 @@ async def queue_missing_automatic_qa(project_id):
 
 
 async def queue_automatic_audio(project_id):
-    """Queue qualified voiceover narration lines and background music when auto_audio is enabled."""
+    """Queue qualified cast dialogue or narration lines, background music, and SFX when auto_audio is enabled."""
     from . import audio_engine, script_audio
 
     db = _db()
@@ -874,46 +874,114 @@ async def queue_automatic_audio(project_id):
     if not included:
         return
 
-    voices_qual = audio_engine.qualification('voices-small')
-    if voices_qual:
+    audio_style = config.get('audio_style') or settings.get('default_audio_style', 'dialogue')
+    voices_qual = audio_engine.qualification('voices-expressive') or audio_engine.qualification('voices-small')
+    if audio_style != 'silent_music' and voices_qual:
         script_audio.migrate(db)
-        voice = config.get('voice') or settings.get('default_voice', 'Ryan')
-        if voice not in audio_engine.VOICES:
-            voice = 'Ryan'
-        narrated = [s for s in included if str(s['body'].get('narration', '')).strip()]
-        if narrated:
-            cast_row = db.one(
-                'SELECT * FROM cast_members WHERE project_id=? ORDER BY created LIMIT 1',
-                (script_audio.cast_scope(project_id),),
-            )
-            if not cast_row:
-                cast_row = script_audio.add_cast(project_id, 'Narrator', voice=voice, language='English')
-            for scene in narrated:
-                line_text = str(scene['body'].get('narration', '')).strip()[:600]
-                existing_line = db.one(
-                    'SELECT * FROM script_lines WHERE project_id=? AND scene_id=? ORDER BY created LIMIT 1',
-                    (project_id, scene['id']),
+        planned_chars = config.get('characters') or []
+        if planned_chars:
+            script_audio.sync_cast(project_id, planned_chars)
+        scope = script_audio.cast_scope(project_id)
+        cast_rows = db.all('SELECT * FROM cast_members WHERE project_id=? ORDER BY created', (scope,))
+        cast_by_name = {r['name'].casefold(): r for r in cast_rows}
+        voice_order = list(audio_engine.VOICES.keys())
+        used_voices = {r['voice'] for r in cast_rows if r.get('voice') in audio_engine.VOICES}
+        default_voice = config.get('voice') or settings.get('default_voice', 'Ryan')
+        if default_voice not in audio_engine.VOICES:
+            default_voice = 'Ryan'
+
+        def _ensure_cast(speaker_name):
+            clean = ' '.join(str(speaker_name or '').split())[:80] or 'Narrator'
+            key = clean.casefold()
+            if key in cast_by_name:
+                return cast_by_name[key]
+            if key == 'narrator':
+                chosen_voice = default_voice
+            else:
+                chosen_voice = next(
+                    (v for v in voice_order if v not in used_voices),
+                    voice_order[len(cast_by_name) % len(voice_order)],
                 )
-                if not existing_line:
-                    existing_line = script_audio.save_line(
+            used_voices.add(chosen_voice)
+            row = script_audio.add_cast(project_id, clean, voice=chosen_voice, language='English')
+            cast_by_name[key] = row
+            return row
+
+        for scene in included:
+            raw_dialogue = scene['body'].get('dialogue')
+            raw_narration = str(scene['body'].get('narration', '')).strip()
+            desired_lines = []
+            if audio_style == 'narration':
+                if raw_narration:
+                    desired_lines = [{'speaker': 'Narrator', 'text': raw_narration[:600], 'delivery': ''}]
+                elif isinstance(raw_dialogue, list):
+                    for entry in raw_dialogue:
+                        if isinstance(entry, dict) and str(entry.get('text', '')).strip():
+                            desired_lines.append({
+                                'speaker': str(entry.get('speaker') or 'Narrator').strip() or 'Narrator',
+                                'text': str(entry.get('text', '')).strip()[:600],
+                                'delivery': str(entry.get('delivery') or '').strip()[:200],
+                            })
+            else:
+                if isinstance(raw_dialogue, list) and raw_dialogue:
+                    for entry in raw_dialogue:
+                        if isinstance(entry, dict) and str(entry.get('text', '')).strip():
+                            desired_lines.append({
+                                'speaker': str(entry.get('speaker') or 'Narrator').strip() or 'Narrator',
+                                'text': str(entry.get('text', '')).strip()[:600],
+                                'delivery': str(entry.get('delivery') or '').strip()[:200],
+                            })
+                elif raw_narration:
+                    desired_lines = [{'speaker': 'Narrator', 'text': raw_narration[:600], 'delivery': ''}]
+            if not desired_lines:
+                continue
+
+            existing_lines = db.all(
+                'SELECT * FROM script_lines WHERE project_id=? AND scene_id=? ORDER BY line_order, created',
+                (project_id, scene['id']),
+            )
+            for order_idx, item in enumerate(desired_lines):
+                cast_row = _ensure_cast(item['speaker'])
+                line_text = item['text']
+                delivery = item.get('delivery', '')
+                if order_idx < len(existing_lines):
+                    cur = existing_lines[order_idx]
+                    cur_delivery = (cur['delivery'] if 'delivery' in cur else '') or ''
+                    cur_order = int(cur.get('line_order') or 0)
+                    if cur['text'] != line_text or cur['cast_id'] != cast_row['id'] or cur_delivery != delivery:
+                        cur = script_audio.save_line(
+                            project_id,
+                            {
+                                'scene_id': scene['id'],
+                                'cast_id': cast_row['id'],
+                                'text': line_text,
+                                'delivery': delivery,
+                                'line_order': order_idx,
+                            },
+                            identifier=cur['id'],
+                        )
+                    elif cur_order != order_idx:
+                        db.execute('UPDATE script_lines SET line_order=? WHERE id=?', (order_idx, cur['id']))
+                else:
+                    cur = script_audio.save_line(
                         project_id,
-                        {'scene_id': scene['id'], 'cast_id': cast_row['id'], 'text': line_text},
+                        {
+                            'scene_id': scene['id'],
+                            'cast_id': cast_row['id'],
+                            'text': line_text,
+                            'delivery': delivery,
+                            'line_order': order_idx,
+                        },
                     )
-                elif existing_line['text'] != line_text:
-                    existing_line = script_audio.save_line(
-                        project_id,
-                        {'scene_id': scene['id'], 'cast_id': existing_line['cast_id'] or cast_row['id'], 'text': line_text},
-                        identifier=existing_line['id'],
-                    )
-                if not existing_line['selected_asset_id']:
+                if not cur['selected_asset_id']:
                     pending_speech = db.one(
                         "SELECT 1 FROM jobs WHERE project_id=? AND kind='speech' AND json_extract(snapshot,'$.inputs.line_id')=? "
                         "AND status IN ('queued','running','submitted','reconciling') LIMIT 1",
-                        (project_id, existing_line['id']),
+                        (project_id, cur['id']),
                     )
                     if not pending_speech:
                         try:
-                            script_audio.queue_line(project_id, existing_line['id'], automatic=True)
+                            script_audio.queue_line(project_id, cur['id'], automatic=True)
                         except ValueError:
                             pass
 
@@ -1003,31 +1071,50 @@ def _timeline_scene_spans(clips):
 
 
 def _plan_voiceover_layout(placed_rows, scene_spans, total_video_dur):
-    """Place spoken lines aligned to scene boundaries with bounded pitch-safe atempo to prevent overlaps or end cutoffs."""
-    gap = 0.12
+    """Place spoken lines aligned to scene boundaries with multi-line banter spacing and bounded pitch-safe atempo."""
+    scene_gap = 0.12
+    banter_gap = 0.08
+    raw_durs = [
+        max(0.2, float(json.loads(r['metadata']).get('duration', 1.5)) if r.get('metadata') else 1.5)
+        for r in placed_rows
+    ]
     layout = []
     cursor = 0.0
     for idx, row in enumerate(placed_rows):
-        raw_dur = max(0.2, float(json.loads(row['metadata']).get('duration', 1.5)) if row['metadata'] else 1.5)
+        raw_dur = raw_durs[idx]
         sid = row.get('scene_id')
         anchor = scene_spans[sid][0] if sid in scene_spans else cursor
         start = max(cursor, anchor)
-        next_anchor = total_video_dur
+        next_scene_anchor = total_video_dur
         for nxt in placed_rows[idx + 1:]:
             nsid = nxt.get('scene_id')
-            if nsid in scene_spans:
-                next_anchor = scene_spans[nsid][0]
+            if nsid != sid and nsid in scene_spans:
+                next_scene_anchor = scene_spans[nsid][0]
                 break
+        # Count remaining contiguous lines in the same scene so back-and-forth banter shares the scene window fairly.
+        same_scene_indices = [idx]
+        if sid is not None:
+            j = idx + 1
+            while j < len(placed_rows) and placed_rows[j].get('scene_id') == sid:
+                same_scene_indices.append(j)
+                j += 1
         if total_video_dur > 0.25:
-            avail = max(0.35, next_anchor - start - gap)
+            k = len(same_scene_indices)
+            if k > 1:
+                group_raw = sum(raw_durs[i] for i in same_scene_indices)
+                group_window = max(0.35 * k, next_scene_anchor - start - scene_gap - banter_gap * (k - 1))
+                avail = group_window * (raw_dur / group_raw) if group_raw > 0 else group_window / k
+            else:
+                avail = max(0.35, next_scene_anchor - start - scene_gap)
             speed = round(min(1.22, raw_dur / avail), 3) if raw_dur > avail + 0.04 else 1.0
         else:
             speed = 1.0
         eff_dur = raw_dur / speed
         layout.append({'row': row, 'raw_dur': raw_dur, 'start': round(start, 3), 'speed': speed, 'eff_dur': eff_dur})
-        cursor = start + eff_dur + gap
+        same_next = idx + 1 < len(placed_rows) and sid is not None and placed_rows[idx + 1].get('scene_id') == sid
+        cursor = start + eff_dur + (banter_gap if same_next else scene_gap)
 
-    # Global safety pass: ensure the final narration finishes cleanly inside total_video_dur without overlaps.
+    # Global safety pass: ensure the final spoken line finishes cleanly inside total_video_dur without overlaps.
     if total_video_dur > 0.5 and layout and layout[-1]['start'] + layout[-1]['eff_dur'] > total_video_dur - 0.06:
         min_gap = 0.08
         total_raw = sum(item['raw_dur'] for item in layout)
@@ -1054,8 +1141,20 @@ def _plan_voiceover_layout(placed_rows, scene_spans, total_video_dur):
     return layout
 
 
+def _format_caption_text(text, speaker=None, prefix_speakers=False):
+    clean = ' '.join(str(text or '').split())[:1000]
+    if not clean or not prefix_speakers:
+        return clean
+    sp = ' '.join(str(speaker or '').split())[:40]
+    if not sp:
+        return clean
+    if clean.casefold().startswith(f'{sp.casefold()}:'):
+        return clean
+    return f'{sp.upper()}: {clean}'[:1000]
+
+
 def apply_automatic_audio_to_timeline(project_id):
-    """Attach completed automatic narration, calibrated music/SFX (with smooth ducking), and synced captions before MP4 export."""
+    """Attach completed automatic cast dialogue or narration, calibrated music/SFX (with smooth ducking), and synced captions before MP4 export."""
     from . import music_planning, script_audio
     from .exports import save_timeline
 
@@ -1074,15 +1173,20 @@ def apply_automatic_audio_to_timeline(project_id):
 
     placed_rows = []
     voice_speeds = {}
+    row_meta = {}
     if want_audio:
         raw_placed = db.all(
-            'SELECT l.id, l.scene_id, l.auto_timing, l.start, l.text, l.created, a.metadata FROM script_lines l '
+            'SELECT l.id, l.scene_id, l.cast_id, l.auto_timing, l.start, l.text, l.line_order, l.created, '
+            'a.metadata, c.name AS speaker_name, c.voice AS speaker_voice '
+            'FROM script_lines l '
             'LEFT JOIN assets a ON a.id=l.selected_asset_id AND a.project_id=l.project_id '
-            'WHERE l.project_id=? AND l.selected_asset_id IS NOT NULL ORDER BY l.created',
+            'LEFT JOIN cast_members c ON c.id=l.cast_id '
+            'WHERE l.project_id=? AND l.selected_asset_id IS NOT NULL ORDER BY l.line_order, l.created',
             (project_id,),
         )
         placed_rows = [dict(r) for r in raw_placed if not r['scene_id'] or r['scene_id'] in scene_starts]
-        placed_rows.sort(key=lambda r: (scene_starts.get(r['scene_id'], float('inf')), r['created'] or 0.0))
+        placed_rows.sort(key=lambda r: (scene_starts.get(r['scene_id'], float('inf')), int(r.get('line_order') or 0), r['created'] or 0.0))
+        row_meta = {r['id']: r for r in placed_rows}
 
     if want_audio and placed_rows:
         layout = _plan_voiceover_layout(placed_rows, scene_spans, total_video_dur)
@@ -1098,7 +1202,7 @@ def apply_automatic_audio_to_timeline(project_id):
             script_audio.place_script(project_id, only={r['id'] for r in placed_rows})
         except Exception:
             pass
-        # Persist calibrated speed and auto_level onto placed voiceover tracks before caption generation.
+        # Persist calibrated speed, auto_level, and speaker identity onto placed voiceover tracks before caption generation.
         refreshed = db.project(project_id)['timeline']
         vo_tracks = list(refreshed.get('audio', []))
         vo_changed = False
@@ -1106,9 +1210,25 @@ def apply_automatic_audio_to_timeline(project_id):
             lid = t.get('script_line_id')
             if lid in voice_speeds:
                 desired_speed = voice_speeds[lid]
-                if abs(float(t.get('speed', 1.0)) - desired_speed) > 1e-3 or not t.get('auto_level'):
+                rm = row_meta.get(lid) or {}
+                desired_speaker = rm.get('speaker_name') or ''
+                desired_cast_id = rm.get('cast_id') or ''
+                desired_voice = rm.get('speaker_voice') or ''
+                if (
+                    abs(float(t.get('speed', 1.0)) - desired_speed) > 1e-3
+                    or not t.get('auto_level')
+                    or (desired_speaker and t.get('speaker') != desired_speaker)
+                    or (desired_cast_id and t.get('cast_id') != desired_cast_id)
+                    or (desired_voice and t.get('speaker_voice') != desired_voice)
+                ):
                     t['speed'] = desired_speed
                     t['auto_level'] = True
+                    if desired_speaker:
+                        t['speaker'] = desired_speaker
+                    if desired_cast_id:
+                        t['cast_id'] = desired_cast_id
+                    if desired_voice:
+                        t['speaker_voice'] = desired_voice
                     vo_changed = True
         if vo_changed:
             save_timeline(
@@ -1126,14 +1246,37 @@ def apply_automatic_audio_to_timeline(project_id):
             kind = cur_caps.get('source', {}).get('kind')
             if not cur_caps['items'] or kind in ('recorded_script', 'autopilot_script'):
                 total_script = db.one('SELECT COUNT(*) n FROM script_lines WHERE project_id=?', (project_id,))['n']
+                distinct_speakers = {
+                    str(r.get('speaker_name') or '').strip().casefold()
+                    for r in placed_rows
+                    if str(r.get('speaker_name') or '').strip()
+                }
+                if len(distinct_speakers) < 2:
+                    for scene in project['scenes']:
+                        if scene['body'].get('disabled') or scene['id'] not in scene_spans:
+                            continue
+                        for entry in (scene['body'].get('dialogue') or []):
+                            if isinstance(entry, dict) and str(entry.get('speaker') or '').strip():
+                                distinct_speakers.add(str(entry['speaker']).strip().casefold())
+                prefix_speakers = len(distinct_speakers) >= 2
                 built_items = None
-                note = 'Caption timing uses scene narration slots when no spoken voiceover track is placed.'
+                note = 'Caption timing uses scene dialogue slots when no spoken voiceover track is placed.'
                 if want_audio and placed_rows and total_script == len(placed_rows):
                     try:
                         built = music_planning.script_captions(project_id, cur_caps['revision'])
                         cur_caps = built
-                        built_items = built['items']
-                        note = 'Caption timing uses synthesized narration durations.'
+                        built_items = [
+                            {
+                                **item,
+                                'text': _format_caption_text(
+                                    item['text'],
+                                    (row_meta.get(item.get('script_line_id')) or {}).get('speaker_name'),
+                                    prefix_speakers=prefix_speakers,
+                                ),
+                            }
+                            for item in built['items']
+                        ]
+                        note = 'Caption timing uses synthesized character dialogue durations.' if prefix_speakers else 'Caption timing uses synthesized narration durations.'
                     except Exception:
                         built_items = None
                 if built_items is None:
@@ -1148,18 +1291,29 @@ def apply_automatic_audio_to_timeline(project_id):
                             for r in placed_by_scene[scene['id']]:
                                 rdur = float(r.get('_eff_dur') or (json.loads(r['metadata']).get('duration', 1.5) if r['metadata'] else 1.5))
                                 rst = float(r['start'] or 0.0)
-                                text = ' '.join(str(r['text']).split())[:1000]
+                                text = _format_caption_text(r['text'], r.get('speaker_name'), prefix_speakers=prefix_speakers)
                                 if text:
                                     built_items.append({'start': rst, 'end': rst + rdur, 'text': text, 'script_line_id': r['id']})
                         else:
-                            narr = ' '.join(str(scene['body'].get('narration', '')).split())[:1000]
-                            if narr:
-                                st, en = scene_spans[scene['id']]
-                                built_items.append({'start': st, 'end': en, 'text': narr})
+                            raw_dlg = [
+                                d for d in (scene['body'].get('dialogue') or [])
+                                if isinstance(d, dict) and str(d.get('text') or '').strip()
+                            ]
+                            st, en = scene_spans[scene['id']]
+                            if raw_dlg:
+                                slot = max(0.2, (en - st) / len(raw_dlg))
+                                for idx_d, d in enumerate(raw_dlg):
+                                    text = _format_caption_text(d.get('text'), d.get('speaker'), prefix_speakers=prefix_speakers)
+                                    if text:
+                                        built_items.append({'start': st + idx_d * slot, 'end': min(en, st + (idx_d + 1) * slot), 'text': text})
+                            else:
+                                narr = ' '.join(str(scene['body'].get('narration', '')).split())[:1000]
+                                if narr:
+                                    built_items.append({'start': st, 'end': en, 'text': narr})
                     for r in placed_by_scene.get(None, []):
                         rdur = float(r.get('_eff_dur') or (json.loads(r['metadata']).get('duration', 1.5) if r['metadata'] else 1.5))
                         rst = float(r['start'] or 0.0)
-                        text = ' '.join(str(r['text']).split())[:1000]
+                        text = _format_caption_text(r['text'], r.get('speaker_name'), prefix_speakers=prefix_speakers)
                         if text:
                             built_items.append({'start': rst, 'end': rst + rdur, 'text': text, 'script_line_id': r['id']})
                 if built_items:

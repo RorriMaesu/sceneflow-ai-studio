@@ -639,6 +639,7 @@ function Studio() {
       chain_style_reference: defaults?.settings?.default_chain_style_reference ?? !!defaults?.reference_workflow_ready,
       auto_audio: defaults?.settings?.default_auto_audio ?? true,
       auto_captions: defaults?.settings?.default_auto_captions ?? true,
+      audio_style: defaults?.settings?.default_audio_style ?? "dialogue",
       references,
     });
   }
@@ -692,6 +693,7 @@ function Studio() {
                 ...(options.chain_style_reference !== undefined ? { chain_style_reference: options.chain_style_reference } : {}),
                 ...(options.auto_audio !== undefined ? { auto_audio: options.auto_audio } : {}),
                 ...(options.auto_captions !== undefined ? { auto_captions: options.auto_captions } : {}),
+                ...(options.audio_style ? { audio_style: options.audio_style } : {}),
               }
             : {},
         });
@@ -2145,6 +2147,97 @@ function SceneInspector({
                 onChange={(e) => change("negative_prompt", e.target.value)}
               />
             </label>
+            <div className="setup-tool">
+              <strong>Scene dialogue &amp; cast</strong>
+              {Array.isArray(body.characters_on_screen) && body.characters_on_screen.length > 0 && (
+                <p className="muted">On screen: {body.characters_on_screen.join(", ")}</p>
+              )}
+              {(Array.isArray(body.dialogue) ? body.dialogue : []).map((line: any, idx: number) => (
+                <div key={idx} className="form-grid" style={{ alignItems: "end", marginTop: 6 }}>
+                  <label>
+                    Speaker
+                    <input
+                      value={line?.speaker || ""}
+                      maxLength={80}
+                      placeholder="Character name"
+                      onChange={(e) => {
+                        const next = [...(body.dialogue || [])];
+                        next[idx] = { ...(next[idx] || { text: "", delivery: "" }), speaker: e.target.value };
+                        change("dialogue", next);
+                      }}
+                    />
+                  </label>
+                  <label>
+                    Delivery
+                    <input
+                      value={line?.delivery || ""}
+                      maxLength={200}
+                      placeholder="Acting tone"
+                      onChange={(e) => {
+                        const next = [...(body.dialogue || [])];
+                        next[idx] = { ...(next[idx] || { speaker: "", text: "" }), delivery: e.target.value };
+                        change("dialogue", next);
+                      }}
+                    />
+                  </label>
+                  <label style={{ gridColumn: "1 / -1" }}>
+                    Spoken line
+                    <input
+                      value={line?.text || ""}
+                      maxLength={600}
+                      placeholder="What does this character say?"
+                      onChange={(e) => {
+                        const next = [...(body.dialogue || [])];
+                        next[idx] = { ...(next[idx] || { speaker: "", delivery: "" }), text: e.target.value };
+                        change("dialogue", next);
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => {
+                      const next = (body.dialogue || []).filter((_: any, i: number) => i !== idx);
+                      change("dialogue", next);
+                    }}
+                  >
+                    Remove line
+                  </button>
+                </div>
+              ))}
+              {(!Array.isArray(body.dialogue) || body.dialogue.length < 6) && (
+                <button
+                  type="button"
+                  className="button"
+                  style={{ marginTop: 8 }}
+                  onClick={() => {
+                    const next = [...(Array.isArray(body.dialogue) ? body.dialogue : []), { speaker: "", text: "", delivery: "" }];
+                    change("dialogue", next);
+                  }}
+                >
+                  Add dialogue line
+                </button>
+              )}
+              {(body.narration || project.settings?.audio_style === "narration") && (
+                <label style={{ marginTop: 8 }}>
+                  Narration · optional
+                  <textarea
+                    rows={2}
+                    value={body.narration || ""}
+                    onChange={(e) => change("narration", e.target.value)}
+                  />
+                </label>
+              )}
+              <label style={{ marginTop: 8 }}>
+                Sound effect cue · optional
+                <input
+                  value={body.sound_effect || ""}
+                  maxLength={500}
+                  placeholder="Ambient or foley cue for this scene"
+                  onChange={(e) => change("sound_effect", e.target.value)}
+                />
+              </label>
+            </div>
             <div className="revision-note">
               <Lock size={12} /> Revision {scene.revision}. Active renders keep
               their original instructions.

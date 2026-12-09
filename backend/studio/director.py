@@ -12,6 +12,28 @@ from .store import Conflict,db,encode,now,uid
 log=logging.getLogger('studio.director')
 
 
+VOICE_LIST = ('Ryan', 'Aiden', 'Vivian', 'Serena', 'Dylan', 'Eric', 'Uncle_Fu', 'Ono_Anna', 'Sohee')
+VOICE_PATTERN = '^(Ryan|Aiden|Vivian|Serena|Dylan|Eric|Uncle_Fu|Ono_Anna|Sohee)$'
+
+
+class CharacterProfile(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    name:str=Field(min_length=1,max_length=100)
+    role:str=Field(default='supporting',max_length=40)
+    appearance:str=Field(default='',max_length=400)
+    personality:str=Field(default='',max_length=300)
+    speech_style:str=Field(default='',max_length=200)
+    voice:str=Field(default='Ryan',pattern=VOICE_PATTERN)
+    language:str=Field(default='English',max_length=40)
+
+
+class DialogueLine(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    speaker:str=Field(default='',max_length=100)
+    text:str=Field(min_length=1,max_length=600)
+    delivery:str=Field(default='',max_length=200)
+
+
 class PlannedScene(BaseModel):
     model_config=ConfigDict(extra='forbid')
     title:str=Field(min_length=1,max_length=160)
@@ -19,10 +41,12 @@ class PlannedScene(BaseModel):
     image_prompt:str=Field(min_length=10,max_length=6000)
     video_prompt:str=Field(min_length=10,max_length=6000)
     negative_prompt:str=Field(default='',max_length=2000)
-    duration:float=Field(default=3,ge=1,le=5)
+    duration:float=Field(default=3.5,ge=1,le=5)
     start_state:str=Field(default='',max_length=1000)
     end_state:str=Field(default='',max_length=1000)
     transition:str=Field(default='cut',pattern='^(cut|fade|dissolve)$')
+    characters_on_screen:list[str]=Field(default_factory=list,max_length=8)
+    dialogue:list[DialogueLine]=Field(default_factory=list,max_length=4)
     narration:str=Field(default='',max_length=600)
     sound_effect:str=Field(default='',max_length=240)
 
@@ -33,6 +57,7 @@ class StoryPlan(BaseModel):
     synopsis:str=Field(max_length=4000)
     style_guide:str=Field(max_length=5000)
     music_prompt:str=Field(default='',max_length=500)
+    characters:list[CharacterProfile]=Field(default_factory=list,max_length=8)
     scenes:list[PlannedScene]=Field(min_length=1,max_length=240)
 
 
@@ -40,6 +65,7 @@ class OutlineScene(BaseModel):
     model_config=ConfigDict(extra='forbid')
     title:str=Field(min_length=1,max_length=160)
     summary:str=Field(min_length=1,max_length=1000)
+    characters_on_screen:list[str]=Field(default_factory=list,max_length=8)
 
 
 class Outline(BaseModel):
@@ -47,6 +73,7 @@ class Outline(BaseModel):
     synopsis:str=Field(max_length=2000)
     style_guide:str=Field(max_length=3000)
     music_prompt:str=Field(default='',max_length=500)
+    characters:list[CharacterProfile]=Field(default_factory=list,max_length=8)
     scenes:list[OutlineScene]=Field(min_length=1,max_length=240)
 
 
@@ -217,7 +244,7 @@ def apply_proposal(identifier):
             raise Conflict('The project changed. Request a fresh proposal before applying it.')
         revisions=json.loads(proposal['scene_revisions']);body=json.loads(proposal['body']);config=json.loads(project['settings'])
         scenes={r['id']:dict(r) for r in con.execute('SELECT * FROM scenes WHERE project_id=?',(project['id'],))}
-        creates=[];edits=[];commands=[]
+        creates=[];edits=[];commands=[];plan_characters=[]
         if proposal['kind']=='plan':
             plan=StoryPlan.model_validate(body)
             if {k:v['revision'] for k,v in scenes.items()}!=revisions:
@@ -226,6 +253,9 @@ def apply_proposal(identifier):
             config.update(style_guide=plan.style_guide,synopsis=plan.synopsis)
             if plan.music_prompt.strip():
                 config['music_prompt']=plan.music_prompt.strip()
+            if plan.characters:
+                plan_characters=[c.model_dump() for c in plan.characters]
+                config['characters']=plan_characters
         else:
             job=con.execute('SELECT snapshot FROM jobs WHERE id=?',(proposal['job_id'],)).fetchone()
             operations_allowed=bool(job and json.loads(job['snapshot']).get('allow_operations'))
@@ -275,6 +305,9 @@ def apply_proposal(identifier):
             aid=selected['selected_image_id' if operation=='review_still' else 'selected_video_id'] if selected and operation.startswith('review_') else None
             con.execute('INSERT INTO director_commands VALUES(?,?,?,?,?,?,?,?,?)',(uid(),project['id'],scene_id,operation,target,encode({'project_revision':project['revision']+1,'asset_id':aid}),'pending',None,now()))
         con.execute("UPDATE proposals SET status='applied' WHERE id=?",(identifier,))
+    if plan_characters:
+        from . import script_audio
+        script_audio.sync_cast(project['id'], plan_characters)
     from .production import supersede_pending
     for scene_id in changed:
         supersede_pending(scene_id)
@@ -343,11 +376,69 @@ def _is_cancelled(job):
     return bool(row and row['cancel_requested'])
 
 
-def _normalize_plan_scenes(scenes, target_sec=None):
+def _strip_outer_quotes(text):
+    value = str(text or '').strip()
+    if len(value) >= 2 and ((value[0] == '"' and value[-1] == '"') or (value[0] == "'" and value[-1] == "'")):
+        return value[1:-1].strip()
+    return value
+
+
+def _normalize_plan_characters(characters, existing_cast=None):
+    """Deduplicate planned characters and ensure every distinct character receives a distinct preset voice."""
+    existing_by_name = {
+        str(c.get('name', '')).casefold(): c
+        for c in (existing_cast or [])
+        if isinstance(c, dict) and c.get('name')
+    }
+    used_voices = {c.get('voice') for c in existing_by_name.values() if c.get('voice') in VOICE_LIST}
+    seen = set()
+    normalized = []
+    for char in characters or []:
+        name = char.name.strip()
+        key = name.casefold()
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        prior = existing_by_name.get(key)
+        if prior and prior.get('voice') in VOICE_LIST:
+            voice = prior['voice']
+        elif char.voice in VOICE_LIST and char.voice not in used_voices:
+            voice = char.voice
+        else:
+            free_voice = next((v for v in VOICE_LIST if v not in used_voices), None)
+            voice = free_voice or (char.voice if char.voice in VOICE_LIST else VOICE_LIST[len(normalized) % len(VOICE_LIST)])
+        used_voices.add(voice)
+        normalized.append(char.model_copy(update={'name': name, 'voice': voice}))
+    return normalized
+
+
+def _normalize_plan_scenes(scenes, target_sec=None, characters=None, audio_style='dialogue'):
+    canonical_names = {c.name.casefold(): c.name for c in (characters or []) if getattr(c, 'name', '')}
+    has_dialogue_episode = audio_style == 'dialogue' and (bool(characters) or any(bool(sc.dialogue) for sc in scenes))
     for s in scenes:
-        text = s.narration.strip()
-        if len(text) >= 2 and ((text[0] == '"' and text[-1] == '"') or (text[0] == "'" and text[-1] == "'")):
-            s.narration = text[1:-1].strip()
+        s.narration = _strip_outer_quotes(s.narration)
+        cleaned_dialogue = []
+        for line in s.dialogue:
+            text = _strip_outer_quotes(line.text)
+            if not text:
+                continue
+            sp = line.speaker.strip()
+            if sp and sp.casefold() in canonical_names:
+                sp = canonical_names[sp.casefold()]
+            cleaned_dialogue.append(line.model_copy(update={'speaker': sp, 'text': text, 'delivery': line.delivery.strip()[:200]}))
+        s.dialogue = cleaned_dialogue
+        if audio_style == 'dialogue' and (s.dialogue or has_dialogue_episode):
+            # Keep dialogue-first TV scenes (and intentional silent visual beats) from speaking via leftover narration prose.
+            s.narration = ''
+        if s.characters_on_screen:
+            deduped_on = []
+            seen_on = set()
+            for raw_name in s.characters_on_screen:
+                clean_name = canonical_names.get(raw_name.strip().casefold(), raw_name.strip())
+                if clean_name and clean_name.casefold() not in seen_on:
+                    seen_on.add(clean_name.casefold())
+                    deduped_on.append(clean_name)
+            s.characters_on_screen = deduped_on
         sfx = s.sound_effect.split("','")[0].split('","')[0].replace('*', '').strip().rstrip(',; ')
         if sfx != s.sound_effect:
             s.sound_effect = sfx[:240]
@@ -362,25 +453,49 @@ def _normalize_plan_scenes(scenes, target_sec=None):
                 per = max(1.0, min(5.0, round((target / len(scenes)) * 2) / 2))
                 for s in scenes:
                     s.duration = per
+    return scenes
 
 
 async def _generate_plan(client, model, project, snapshot, job):
-    creative = snapshot['context']
+    creative = dict(snapshot['context'])
     total_count = int(snapshot['scene_count'])
-    system = 'You are a practical film director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts (image_prompt) and lively image-to-video motion prompts (video_prompt). Preserve character identity, palette, and art style across all scenes. For EVERY scene video_prompt, describe concrete, energetic real-time physical motion (character actions, expressions, splashing liquids, spinning props, wind, cloth, or smooth single-take camera movement); NEVER write "static", "no motion", "still", or "remains motionless". Use 1 or 2 crisp actions per shot with no cuts or morphs. Each duration must be between 1 and 5 seconds (prefer snappy 3 or 4 second shots unless slow dramatic pacing is requested). Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
+    from . import script_audio
+    try:
+        script_audio.migrate(db)
+        existing_cast = db.all('SELECT name, voice, language, appearance, personality, speech_style, role FROM cast_members WHERE project_id=? ORDER BY created', (script_audio.cast_scope(project['id']),))
+    except Exception:
+        existing_cast = []
+    if existing_cast:
+        creative['existing_cast'] = [dict(c) for c in existing_cast]
+
+    audio_style = project['settings'].get('audio_style') or settings.get('default_audio_style', 'dialogue')
+    system = 'You are an experienced TV showrunner and animation director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts (image_prompt) and lively image-to-video motion prompts (video_prompt). Preserve character identity, wardrobe, palette, and art style across all scenes. For EVERY scene video_prompt, describe concrete, energetic real-time physical motion (character actions, expressive talking/gesturing, splashing liquids, spinning props, wind, cloth, or smooth single-take camera movement); NEVER write "static", "no motion", "still", or "remains motionless". Use 1 or 2 crisp actions per shot with no cuts or morphs. Each duration must be between 1 and 5 seconds. Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
     target_sec = project['settings'].get('target_seconds')
     per_scene = min(5.0, max(1.0, float(target_sec) / max(1, total_count))) if target_sec else 3.5
     if target_sec:
-        system += f' Aim for approximately {int(round(float(target_sec)))} seconds total across all {total_count} scenes (~{per_scene:.1f}s per scene; set duration to {int(round(per_scene))} seconds unless a beat needs brief variation).'
+        system += f' Aim for approximately {int(round(float(target_sec)))} seconds total across all {total_count} scenes (~{per_scene:.1f}s per scene; vary between 2.5–3s for silent reaction beats and 3.5–5s for dialogue shots).'
     if project['settings'].get('auto_audio'):
-        max_words = max(5, min(10, int(round(per_scene * 2.1))))
-        system += f' Put ONLY concise plain spoken dialogue without outer quotation marks (strictly at most {max_words} words so it finishes inside the {per_scene:.1f}s shot without spilling over, NO sound-effect descriptions, NO stage directions) in narration, a crisp 8-16 word physical sound description (action SFX + ambience, without disclaimers) in sound_effect, and the cohesive instrumental soundtrack cue strictly in music_prompt.'
+        max_words = max(5, min(12, int(round(per_scene * 2.3))))
+        if audio_style == 'dialogue':
+            voices_csv = ', '.join(VOICE_LIST)
+            system += (
+                f' TV EPISODE MODE: First define a full characters[] cast bible (2–5 named speaking characters with locked physical appearance/wardrobe, distinct personality, speech_style, and DIFFERENT preset voice values chosen from [{voices_csv}]; reuse existing_cast names/voices when supplied).'
+                f' Write REAL in-character TV show dialogue inside each scene\'s dialogue[] (0–2 snappy spoken lines per scene, strictly <= {max_words} total spoken words per shot so speech fits naturally inside the clip, with exact speaker name from characters[] and a vivid acting delivery cue like "panicked, breathless", "smug sly tease", "exhausted deadpan").'
+                ' NEVER write third-person storybook narration describing what characters are doing—characters MUST talk to each other in first/second person; leave narration empty ("").'
+                ' Use shot/reverse-shot dialogue exchanges across consecutive scenes, list who appears in characters_on_screen[], frame speaking characters actively talking/gesturing in image_prompt and video_prompt, and include 20–30% dialogue-free visual/reaction beats (dialogue: []) so music and foley breathe naturally.'
+                ' Put a crisp 8–16 word physical sound description (action SFX + room tone, no disclaimers) in sound_effect, and the cohesive instrumental soundtrack cue strictly in music_prompt.'
+            )
+        elif audio_style == 'narration':
+            system += f' NARRATED MODE: Put concise plain spoken narration without outer quotation marks (strictly at most {max_words} words, NO sound-effect descriptions, NO stage directions) in narration, leave dialogue empty, put a crisp 8–16 word physical sound description in sound_effect, and the cohesive instrumental soundtrack cue strictly in music_prompt.'
+        else:
+            system += ' VISUAL / MUSIC-ONLY MODE: Leave dialogue empty ([]) and narration empty (""). Focus on vivid visual storytelling, crisp 8–16 word physical foley cues in sound_effect, and a cohesive instrumental soundtrack cue in music_prompt.'
     music_section = (creative.get('music') or {}).get('section')
     if music_section:
         system += ' Cover at least ' + str(music_section['target_seconds']) + ' seconds across the requested shots. Follow the selected song section and visual theme. Extra visuals can be trimmed; never stretch or regenerate the locked song.'
     messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': encode({'creative_context': creative, 'scene_count': total_count})}]
     if total_count <= 4:
         plan = await structured(client, model, messages, StoryPlan)
+        plan.characters = _normalize_plan_characters(plan.characters, existing_cast)
     else:
         if total_count <= 16:
             outline = await structured(client, model, messages, Outline, {'num_predict': 5000})
@@ -393,7 +508,7 @@ async def _generate_plan(client, model, project, snapshot, job):
             first_prompt = (
                 system
                 + f' Outline ONLY the first {first_need} scenes (scenes 1 to {first_need}) of a complete {total_count}-scene production.'
-                + ' Return synopsis, style_guide, music_prompt covering the whole arc, and exactly those opening scenes.'
+                + ' Return synopsis, style_guide, characters[] cast bible, music_prompt covering the whole arc, and exactly those opening scenes.'
             )
             outline = await _structured_exact_count(
                 client,
@@ -405,6 +520,7 @@ async def _generate_plan(client, model, project, snapshot, job):
             )
             if len(outline.scenes) != first_need:
                 raise ValueError('The model returned the wrong outline count. Request planning again.')
+            outline.characters = _normalize_plan_characters(outline.characters, existing_cast)
             all_outline_scenes = list(outline.scenes)
             db.execute('UPDATE jobs SET progress=? WHERE id=?', (0.25 * len(all_outline_scenes) / total_count, job['id']))
             while len(all_outline_scenes) < total_count:
@@ -421,6 +537,7 @@ async def _generate_plan(client, model, project, snapshot, job):
                     'creative_context': creative,
                     'synopsis': outline.synopsis,
                     'style_guide': outline.style_guide,
+                    'characters': [c.model_dump() for c in outline.characters],
                     'total_scenes': total_count,
                     'scene_range': f'{start_idx + 1}..{start_idx + need}',
                     'act_scenes_needed': need,
@@ -438,10 +555,12 @@ async def _generate_plan(client, model, project, snapshot, job):
                     raise ValueError('The model returned the wrong outline count. Request planning again.')
                 all_outline_scenes.extend(act_part.scenes)
                 db.execute('UPDATE jobs SET progress=? WHERE id=?', (0.25 * len(all_outline_scenes) / total_count, job['id']))
-            outline = Outline(synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=outline.music_prompt, scenes=all_outline_scenes)
+            outline = Outline(synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=outline.music_prompt, characters=outline.characters, scenes=all_outline_scenes)
 
+        outline.characters = _normalize_plan_characters(outline.characters, existing_cast)
         detailed = []
         batch_music = ''
+        batch_chars = list(outline.characters)
         base_prog = 0.25 if total_count > 16 else 0.0
         span_prog = 0.9 - base_prog
         for start in range(0, len(outline.scenes), 4):
@@ -452,12 +571,18 @@ async def _generate_plan(client, model, project, snapshot, job):
                 'creative_context': creative,
                 'synopsis': outline.synopsis,
                 'style_guide': outline.style_guide,
+                'characters': [c.model_dump() for c in batch_chars],
                 'requested_scenes': [s.model_dump() for s in batch],
             }
             if detailed:
                 last = detailed[-1]
-                request['previous_scene'] = {'title': last.title, 'summary': last.summary, 'end_state': last.end_state}
-            detail_msgs = [{'role': 'system', 'content': system + ' Detail only the supplied requested_scenes, in the same order.'}, {'role': 'user', 'content': encode(request)}]
+                request['previous_scene'] = {
+                    'title': last.title,
+                    'summary': last.summary,
+                    'end_state': last.end_state,
+                    'last_dialogue': [d.model_dump() for d in last.dialogue[-2:]],
+                }
+            detail_msgs = [{'role': 'system', 'content': system + ' Detail only the supplied requested_scenes, in the same order, reusing the exact supplied characters[] names and voices.'}, {'role': 'user', 'content': encode(request)}]
             if total_count > 16:
                 part = await _structured_exact_count(client, model, detail_msgs, StoryPlan, len(batch), {'num_ctx': 16384, 'num_predict': 4500}, retries=1)
             else:
@@ -466,10 +591,12 @@ async def _generate_plan(client, model, project, snapshot, job):
                 raise ValueError('A planning batch returned the wrong count. No partial plan was applied.')
             if not batch_music and part.music_prompt.strip():
                 batch_music = part.music_prompt.strip()
+            if part.characters and not batch_chars:
+                batch_chars = _normalize_plan_characters(part.characters, existing_cast)
             detailed.extend(part.scenes)
             db.execute('UPDATE jobs SET progress=? WHERE id=?', (base_prog + len(detailed) / total_count * span_prog, job['id']))
-        plan = StoryPlan(title=project['title'], synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=(outline.music_prompt.strip() or batch_music), scenes=detailed)
-    _normalize_plan_scenes(plan.scenes, target_sec)
+        plan = StoryPlan(title=project['title'], synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=(outline.music_prompt.strip() or batch_music), characters=batch_chars, scenes=detailed)
+    _normalize_plan_scenes(plan.scenes, target_sec, characters=plan.characters, audio_style=audio_style)
     if len(plan.scenes) != total_count:
         raise ValueError('The model returned the wrong number of scenes. No plan was committed.')
     proposal = add_proposal(project, job['id'], 'plan', plan.model_dump(), snapshot)

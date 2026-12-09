@@ -22,6 +22,19 @@ def visual_inputs(scene,project,kind):
     if not isinstance(references,list) or len(references)>3 or len(set(references))!=len(references) or any(not isinstance(v,str) for v in references):
         raise ValueError('Choose up to three different project reference images.')
     prompt=body.get('image_prompt' if kind=='image' else 'video_prompt','')
+    if kind=='image':
+        on_screen=body.get('characters_on_screen') or []
+        roster=config.get('characters') or []
+        if isinstance(on_screen,list) and isinstance(roster,list) and on_screen and roster:
+            by_name={str(c.get('name','')).casefold():c for c in roster if isinstance(c,dict) and c.get('name')}
+            looks=[]
+            for name in on_screen[:6]:
+                entry=by_name.get(str(name).casefold())
+                appearance=str((entry or {}).get('appearance','')).strip()
+                if appearance and appearance[:40].casefold() not in prompt.casefold():
+                    looks.append(f"{entry['name']}: {appearance}")
+            if looks:
+                prompt+='\nOn-screen character appearances: '+('; '.join(looks))[:900]
     rules=config.get('visual_rules','').strip()
     if rules:prompt+='\nLocked appearance and style rules: '+rules
     from .model_selection import resolve_workflow_id

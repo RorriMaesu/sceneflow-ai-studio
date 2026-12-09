@@ -8,7 +8,7 @@ from .store import db,encode,uid,now
 from .security import require_session
 
 router=APIRouter(prefix='/api/setup/tools')
-ALLOWED={'voices-small','music','effects','captions','alignment'}
+ALLOWED={'voices-small','voices-expressive','music','effects','captions','alignment'}
 ACTIVE={'queued','downloading','programs','testing'}
 lock=threading.RLock()
 def serialized(fn):
@@ -55,7 +55,7 @@ def quote(pack_id,session):
         anchor=storage.checked_root(program['root_id']).anchor;needs[anchor]=needs.get(anchor,0)+12*1024**3
         cache=storage.role_folder('cache');needs[cache.anchor]=needs.get(cache.anchor,0)+program_bytes
     for anchor,required in needs.items():storage.require_space(anchor,required)
-    value={'pack_id':pack_id,'models':reviews,'program':program,'runtime_id':runtime_id,'runtime_hash':runtime['hash'],'model_download_bytes':model_bytes,'program_download_bytes_upper':program_bytes,'download_bytes_upper':model_bytes+program_bytes,'working_bytes_by_volume':needs,'automatic_sample':pack_id in {'voices-small','music','effects'},'note':'Download and verify these pinned files, set up a private program, then make a short sample. Captions need a recording you choose in Edit. Existing ComfyUI is preserved.'}
+    value={'pack_id':pack_id,'models':reviews,'program':program,'runtime_id':runtime_id,'runtime_hash':runtime['hash'],'model_download_bytes':model_bytes,'program_download_bytes_upper':program_bytes,'download_bytes_upper':model_bytes+program_bytes,'working_bytes_by_volume':needs,'automatic_sample':pack_id in {'voices-small','voices-expressive','music','effects'},'note':'Download and verify these pinned files, set up a private program, then make a short sample. Captions need a recording you choose in Edit. Existing ComfyUI is preserved.'}
     key=uid();db.execute('INSERT INTO tool_setup_quotes VALUES(?,?,?,?)',(key,session['hash'],encode(value),now()+1800))
     return {'id':key,**value}
 
