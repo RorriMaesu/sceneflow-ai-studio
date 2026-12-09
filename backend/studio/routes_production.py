@@ -20,12 +20,12 @@ router=APIRouter(prefix='/api')
 class ProductionInput(BaseModel):
     scope:str=Field(default='all',pattern='^(all|stills|videos|selected_still|selected_video|missing_stills|missing_videos)$')
     scene_id:str|None=None
-    scene_ids:list[str]|None=Field(default=None,max_length=200)
+    scene_ids:list[str]|None=Field(default=None,max_length=300)
 
 
 class AutopilotStartInput(BaseModel):
     model:str|None=Field(default=None,min_length=1,max_length=200)
-    scene_count:int|None=Field(default=None,ge=1,le=40)
+    scene_count:int|None=Field(default=None,ge=1,le=240)
     auto_prepare:bool=False
 
 
@@ -100,7 +100,7 @@ async def autopilot_retry_failed(identifier:str,body:AutopilotRecoverInput|None=
             latest=db.one("SELECT * FROM jobs WHERE project_id=? AND scene_id=? AND status='failed' AND kind IN ('image','video','qa') ORDER BY created DESC LIMIT 1",(identifier,item['scene_id']))
             if latest:
                 frozen=json.loads(latest['snapshot']);frozen.update(manual_override=True,manual_requested_at=now())
-                queued=queue_snapshot(latest['kind'],frozen,automatic=latest['kind']!='qa',force=True,priority=20)
+                queued=queue_snapshot(latest['kind'],frozen,automatic=bool(frozen.get('automatic',latest['kind']!='qa')),force=True,priority=20)
                 retried.append(queued['id'])
     if not body or body.recover_uncertain:
         for row in db.all("SELECT id FROM jobs WHERE project_id=? AND status='needs_attention' AND kind IN ('plan','image','video','qa','speech','music')",(identifier,)):
@@ -232,8 +232,14 @@ async def resume_project(identifier:str,session=Depends(require_session)):
         try:
             await registry.discover()
         except Exception as err:
-            set_run_reason(identifier,'Autopilot could not connect to ComfyUI: '+str(err)[:300])
-            raise HTTPException(503,'ComfyUI is unavailable. Start ComfyUI and try resuming Autopilot again.')
+            from .autopilot import _ensure_autopilot_prerequisites
+            await _ensure_autopilot_prerequisites(wait_for_comfy=True)
+            if not registry.list():
+                try:
+                    await registry.discover()
+                except Exception as retry_err:
+                    set_run_reason(identifier,'Autopilot could not connect to ComfyUI: '+str(retry_err)[:300])
+                    raise HTTPException(503,'ComfyUI is unavailable. Start ComfyUI and try resuming Autopilot again.') from err
     clear_run_reason(identifier)
     pause(identifier,False)
     db.execute('UPDATE production_state SET auto_run=1 WHERE project_id=?',(identifier,))

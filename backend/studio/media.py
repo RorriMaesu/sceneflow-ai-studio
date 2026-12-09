@@ -108,6 +108,13 @@ def executable(kind):
     system = shutil.which(kind)
     if system:
         return system
+    checkout_root = Path(__file__).resolve().parents[2]
+    if ROOT == checkout_root:
+        sibling = checkout_root.parent / 'SceneFlow Studio' / 'tools' / 'ffmpeg'
+        sibling_matches = list(sibling.rglob(kind+'.exe')) if sibling.exists() else []
+        if sibling_matches:
+            settings[kind] = str(sibling_matches[0])
+            return str(sibling_matches[0])
     raise ValueError(f'{kind} is unavailable. Add the portable media tools in Studio settings.')
 
 

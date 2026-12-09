@@ -1,5 +1,6 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {autopilotStageSummary, productionState} from '../src/production-state.ts';
+import {sceneCountForTarget} from '../src/flow.ts';
 const project={id:'p',title:'My video',scenes:[{id:'s',title:'Opening'}]};
 test('unknown work status never claims that production is ready',()=>assert.equal(productionState(project,[]).paused,null));
 test('an explicit task can run in a paused project without implying a resume',()=>{
@@ -67,4 +68,7 @@ test('autopilot status reports run reasons, wait reasons, unresolved failures ac
   assert.equal(audioState.label,'Creating background score');
   const weightsMissing=productionState({...auto,scenes:[],timeline:{clips:[]}},[],{paused:1,auto_run:0},null,{ready:false,comfy_can_start:true,models_download_bytes:5e9,blockers:[{id:'models',detail:'Missing weights.'}]});
   assert.equal(weightsMissing.label,'Setup needed before Autopilot can run');
+  assert.equal(sceneCountForTarget(15),4);
+  assert.equal(sceneCountForTarget(60),15);
+  assert.equal(sceneCountForTarget(600),120);
 });

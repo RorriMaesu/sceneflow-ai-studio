@@ -95,7 +95,10 @@ export function StudioHome({
         >
           <option value={15}>15s</option>
           <option value={30}>30s</option>
-          <option value={60}>60s</option>
+          <option value={60}>1m</option>
+          <option value={180}>3m</option>
+          <option value={300}>5m</option>
+          <option value={600}>10m episode</option>
         </select>
         <label className="button quick-ref-picker" title="Optional character or style reference photos (up to 3)">
           <ImagePlus size={15} aria-hidden="true" />

@@ -92,7 +92,7 @@ import { SoundStudio } from "./sound-studio";
 import { ProductionsHub,ProductionNavigator } from './productions';
 import { TimingCaptions } from './timing-captions';
 import { ProjectSteps, NextStep, StoryGuide, HelpPage } from "./guided-project";
-import { PAGE_NAMES, STEPS, titleFromBrief } from "./flow";
+import { PAGE_NAMES, STEPS, sceneCountForTarget, titleFromBrief } from "./flow";
 import { NewVideoWizard } from "./new-video";
 import { StudioHome } from "./studio-home";
 import { StudioTutorial, getTutorialSummary } from "./studio-tutorial";
@@ -675,7 +675,7 @@ function Studio() {
                 llm: options.model || "auto",
                 video_shape: options.shape,
                 target_seconds: options.length,
-                scene_count: Math.ceil(options.length / 4),
+                scene_count: sceneCountForTarget(options.length),
                 width:
                   options.shape === "portrait"
                     ? 256
@@ -723,12 +723,12 @@ function Studio() {
                 destination = "Storyboard";
                 asyncAutopilotPayload = {
                   model: options.model || "auto",
-                  scene_count: Math.ceil(options.length / 4),
+                  scene_count: sceneCountForTarget(options.length),
                 };
               } else {
                 await request(`/api/projects/${p.id}/plan`, {
                   model: options.model || "auto",
-                  scene_count: Math.ceil(options.length / 4),
+                  scene_count: sceneCountForTarget(options.length),
                   auto_apply: false,
                   auto_continue: false,
                 });
@@ -2590,7 +2590,7 @@ function DirectorPage({
           <input
             type="number"
             min="1"
-            max="40"
+            max="240"
             value={count}
             onChange={(e) => setCount(Number(e.target.value))}
           />

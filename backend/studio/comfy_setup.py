@@ -250,7 +250,7 @@ async def start_engine(wait_seconds: int = 12):
         for folder in folders.values():
             folder.mkdir(exist_ok=True,parents=True)
         env = {**storage.worker_environment(), 'TEMP': str(folders['temp']), 'TMP': str(folders['temp']), 'TMPDIR': str(folders['temp']),
-               'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONIOENCODING': 'utf-8', 'XDG_CACHE_HOME': str(folders['cache'])}
+               'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONUNBUFFERED': '1', 'PYTHONIOENCODING': 'utf-8', 'XDG_CACHE_HOME': str(folders['cache'])}
         for key, name in {'HF_HOME':'huggingface','TORCH_HOME':'torch','CUDA_CACHE_PATH':'cuda','TRITON_CACHE_DIR':'triton',
                           'TORCHINDUCTOR_CACHE_DIR':'torchinductor','PIP_CACHE_DIR':'pip','NUMBA_CACHE_DIR':'numba',
                           'HF_HUB_CACHE':'huggingface/hub','HUGGINGFACE_HUB_CACHE':'huggingface/hub',

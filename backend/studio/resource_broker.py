@@ -136,7 +136,18 @@ class ResourceBroker:
         self._model_sizes = {}
         self._auto_started = set()
 
-    async def prepare_backend(self, job):
+    async def _wait_for_headroom(self, job, profile, max_wait=4.0):
+        if not profile or job['kind'] not in {'image', 'video'}:
+            return None
+        deadline = time.monotonic() + max_wait
+        while True:
+            telemetry = resources()
+            reason = admission(profile, telemetry)
+            if not reason or time.monotonic() >= deadline:
+                return reason
+            await asyncio.sleep(0.2)
+
+    async def prepare_backend(self, job, profile=None):
         """Only release cached Studio-owned Comfy weights after checking it is idle."""
         from .runtime_installer import busy_reason
         if reason := busy_reason():
@@ -157,12 +168,28 @@ class ResourceBroker:
                     latest = next(iter(history.json().values()), {})
                     prompt = latest.get('prompt', [])
                     owner = prompt[3].get('sceneflow', {}).get('job_id') if len(prompt) > 3 and isinstance(prompt[3], dict) else None
-                    original = db.one('SELECT status FROM jobs WHERE id=?', (owner,)) if owner else None
+                    original = db.one('SELECT kind, status FROM jobs WHERE id=?', (owner,)) if owner else None
                     if original and original['status'] not in ACTIVE:
                         check = (await client.get(settings['comfy_url'] + '/queue')).json()
                         if not check.get('queue_running') and not check.get('queue_pending'):
-                            response = await client.post(settings['comfy_url'] + '/free', json={'unload_models': True, 'free_memory': True})
+                            same_kind = job['kind'] in {'image', 'video'} and original['kind'] == job['kind']
+                            response = await client.post(
+                                settings['comfy_url'] + '/free',
+                                json={'unload_models': not same_kind, 'free_memory': True},
+                            )
                             response.raise_for_status()
+                            target_profile = profile or (required(job) if job['kind'] in {'image', 'video'} else None)
+                            if target_profile and admission(target_profile, resources()):
+                                # ComfyUI processes /free asynchronously on its worker; wait briefly for CUDA release.
+                                wait_reason = await self._wait_for_headroom(job, target_profile, max_wait=1.4 if same_kind else 4.0)
+                                if wait_reason and same_kind:
+                                    # Same-family weights + RAM cache still leave too little headroom; unload cached weights once.
+                                    unload_resp = await client.post(
+                                        settings['comfy_url'] + '/free',
+                                        json={'unload_models': True, 'free_memory': True},
+                                    )
+                                    unload_resp.raise_for_status()
+                                    await self._wait_for_headroom(job, target_profile, max_wait=3.0)
             except (httpx.HTTPError, ValueError):
                 if job['kind'] in {'image', 'video'}:
                     from . import comfy_setup

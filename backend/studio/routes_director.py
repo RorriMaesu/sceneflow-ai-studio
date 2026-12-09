@@ -20,7 +20,7 @@ class RequestAI(BaseModel):
     model_config=ConfigDict(extra='forbid')
     model:str='auto'
     message:str=Field(default='',max_length=6000)
-    scene_count:int=Field(default=4,ge=1,le=40)
+    scene_count:int=Field(default=4,ge=1,le=240)
     scene_id:str|None=None
     auto_apply:bool=False
     auto_continue:bool=False

@@ -1,5 +1,6 @@
 """Shows and films contain bounded sequence projects; legacy projects retain their IDs."""
 import json
+import math
 from uuid import UUID
 import httpx
 from fastapi import APIRouter,Depends
@@ -42,20 +43,23 @@ def cast_scope(project_id,store=None):
     member=membership(project_id,store)
     return member['root_project_id'] if member else project_id
 
-def _project(con,production,title,summary):
+def _project(con,production,title,summary,target_seconds=None):
     from .config import settings as global_settings
     identifier=uid()
     original=con.execute('SELECT settings FROM projects WHERE id=?',(production['root_project_id'],)).fetchone()
     default_mode=global_settings.get('default_mode','hybrid')
     values={**json.loads(original['settings']),'production_root':False,'paused':True,'auto_export':default_mode=='automatic'}
+    if target_seconds is not None:
+        values['target_seconds']=int(target_seconds)
+        values['scene_count']=min(240,max(1,math.ceil(target_seconds/4) if target_seconds<=90 else math.ceil(target_seconds/5)))
     con.execute('INSERT INTO projects(id,title,brief,mode,settings,created,updated) VALUES(?,?,?,?,?,?,?)',(identifier,title,summary,default_mode,encode(values),now(),now()))
     con.execute('INSERT INTO timelines VALUES(?,?,?,?)',(identifier,1,encode({'clips':[],'audio':[],'settings':{'width':1920,'height':1080,'fps':30,'codec':'h264','crf':18,'audio_mode':'silent','fit':'pad','transition':'cut','loop':'none','repeats':1}}),now()))
     return identifier
 
-def _episode(con,production,season,number,title,summary,start_state='',end_state=''):
+def _episode(con,production,season,number,title,summary,start_state='',end_state='',target_seconds=None):
     identifier=uid()
     con.execute('INSERT INTO production_episodes VALUES(?,?,?,?,?,?,?,?,?)',(identifier,production['id'],season,number,title,summary,start_state,end_state,1))
-    project_id=_project(con,production,production['title']+' · '+title+' · Sequence 1',summary)
+    project_id=_project(con,production,production['title']+' · '+title+' · Sequence 1',summary,target_seconds=target_seconds)
     con.execute('INSERT INTO production_sequences VALUES(?,?,?,?,?)',(uid(),identifier,project_id,1,'Sequence 1'))
     return identifier
 
@@ -76,6 +80,8 @@ class Episode(Strict):
     summary:str=Field(default='',max_length=4000)
     start_state:str=Field(default='',max_length=2000)
     end_state:str=Field(default='',max_length=2000)
+class EpisodeCreate(Episode):
+    target_seconds:int|None=Field(default=None,ge=4,le=1200)
 class Sequence(Strict):
     title:str=Field(min_length=1,max_length=160)
 class EpisodeEdit(Strict):
@@ -125,7 +131,7 @@ async def canon(identifier:str,body:Canon,session=Depends(require_session)):
         if cursor.rowcount!=1:raise Conflict('The shared story guide changed. Refresh before saving.')
     return get(identifier)
 @router.post('/productions/{identifier}/episodes')
-async def episode(identifier:str,body:Episode,session=Depends(require_session)):
+async def episode(identifier:str,body:EpisodeCreate,session=Depends(require_session)):
     production=get(identifier)
     with db.connect(True) as con:
         if con.execute('SELECT id FROM production_episodes WHERE production_id=? AND season=? AND number=?',(identifier,body.season,body.number)).fetchone():raise ValueError('That episode number is already in use.')

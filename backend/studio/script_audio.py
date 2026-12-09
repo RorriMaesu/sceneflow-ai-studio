@@ -278,7 +278,7 @@ def _sync_captions(con,project_id,changed):
     row=con.execute('SELECT * FROM project_captions WHERE project_id=?',(project_id,)).fetchone()
     if not row:return
     source=json.loads(row['source'])
-    if not (source.get('sync_line_updates') or source.get('kind')=='recorded_script'):return
+    if not (source.get('sync_line_updates') or source.get('kind') in ('recorded_script','autopilot_script')):return
     items=json.loads(row['body'])
     linked={c.get('script_line_id') for c in items}
     replacements=[]

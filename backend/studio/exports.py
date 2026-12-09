@@ -38,8 +38,8 @@ def rebuild_timeline(project_id,partial=False,preview=False):
 
 
 def save_timeline(project_id,revision,clips,audio,settings,automatic=False,on_save=None,keep_manual_edit=False):
-    if not 0 < len(clips) <= 200:
-        raise ValueError('A timeline needs between one and 200 clips.')
+    if not 0 < len(clips) <= 400:
+        raise ValueError('A timeline needs between one and 400 clips.')
     if len({c.get('id') for c in clips})!=len(clips) or any(not isinstance(c.get('id'),str) for c in clips):
         raise ValueError('Each timeline clip needs its own unique ID.')
     for clip in clips:
@@ -55,8 +55,8 @@ def save_timeline(project_id,revision,clips,audio,settings,automatic=False,on_sa
             raise ValueError('Invalid clip transition or volume.')
         if clip.get('audio_asset_id') and not db.one("SELECT id FROM assets WHERE id=? AND project_id=? AND scene_id=? AND kind='audio' AND job_id=?",(clip['audio_asset_id'],project_id,clip['scene_id'],asset['job_id'])):
             raise ValueError('A generated audio sidecar must share the clip’s exact scene and job.')
-    if len(audio)>200:
-        raise ValueError('Use at most 200 audio tracks per sequence. Split longer scripts into more sequences.')
+    if len(audio)>600:
+        raise ValueError('Use at most 600 audio tracks per sequence. Split longer scripts into more sequences.')
     for track in audio:
         asset=db.one('SELECT * FROM assets WHERE id=? AND project_id=? AND kind=?',(track.get('asset_id'),project_id,'audio'))
         if not asset:

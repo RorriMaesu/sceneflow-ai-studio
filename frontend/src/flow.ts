@@ -204,6 +204,12 @@ export function titleFromBrief(brief: string): string {
   return (clipped || first.slice(0, 56)).trim();
 }
 
+export function sceneCountForTarget(targetSeconds: number): number {
+  const sec = Math.max(4, Math.min(1200, Math.round(Number(targetSeconds) || 15)));
+  const count = sec <= 90 ? Math.ceil(sec / 4) : Math.ceil(sec / 5);
+  return Math.max(1, Math.min(240, count));
+}
+
 export function neededScenes(project: Project, kind: "image" | "video") {
   return project.scenes.filter(
     (s) =>

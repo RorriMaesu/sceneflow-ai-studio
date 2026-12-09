@@ -291,11 +291,11 @@ export function NewVideoWizard({ close, create, busy, models, problem }: {
               </div>
             )}
             <details className="entry-options">
-              <summary><Settings2 size={17} aria-hidden="true" /><span>Format and options<small>{formats[form.shape]} · {form.length} seconds{resolvedModelName ? ` · ${model === "auto" ? `Auto (${resolvedModelName})` : model}` : ""}{references.length ? ` · ${references.length} ref photo${references.length > 1 ? "s" : ""}` : ""}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
+              <summary><Settings2 size={17} aria-hidden="true" /><span>Format and options<small>{formats[form.shape]} · {form.length >= 60 ? `${Math.round(form.length / 60)} min` : `${form.length}s`}{resolvedModelName ? ` · ${model === "auto" ? `Auto (${resolvedModelName})` : model}` : ""}{references.length ? ` · ${references.length} ref photo${references.length > 1 ? "s" : ""}` : ""}</small></span><ChevronDown size={16} aria-hidden="true" /></summary>
               <div className="entry-fields">
                 <label>Planning length
                   <select value={form.length} onChange={e => change("length", Number(e.target.value))}>
-                    <option value={15}>15 seconds</option><option value={30}>30 seconds</option><option value={60}>1 minute</option>
+                    <option value={15}>15 seconds</option><option value={30}>30 seconds</option><option value={60}>1 minute</option><option value={180}>3 minutes</option><option value={300}>5 minutes</option><option value={600}>10 minute episode</option>
                   </select>
                 </label>
                 <label>Video shape

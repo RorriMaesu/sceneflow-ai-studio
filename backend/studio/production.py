@@ -375,6 +375,7 @@ class Dispatcher:
         self.last_family = None
         self.deferred = {}
         self._auto_restarted_jobs = set()
+        self._waiting_reconcile_jobs = set()
         self.active_phases = {}
 
     async def start(self):
@@ -449,6 +450,55 @@ class Dispatcher:
                 set_run_reason(pid,'Autopilot could not start rendering after ComfyUI connected: '+str(err)[:400])
                 db.event('production.blocked',{'project_id':pid,'reason':str(err)[:400]})
 
+    async def _recover_reconciling(self, active):
+        from . import comfy_setup
+        from .autopilot import restart_comfy_and_resume, set_run_reason
+        from .resource_broker import broker
+        if active['status'] != 'reconciling':
+            return False
+        comfy_exited = comfy_setup.exited_unexpectedly() is not None
+        comfy_starting = comfy_setup.is_starting()
+        comfy_online = False
+        if not comfy_exited:
+            try:
+                comfy_online = (await comfy_setup.probe(comfy_setup.local_address(settings['comfy_url']))) is not None
+            except Exception:
+                comfy_online = False
+        snap = json.loads(active['snapshot'])
+        proj = db.one('SELECT mode FROM projects WHERE id=?', (active['project_id'],))
+        ctrl = state(active['project_id'])
+        auto_eligible = bool(proj and proj['mode'] == 'automatic' and snap.get('automatic') and ctrl['auto_run'] and not ctrl['paused'])
+        if not auto_eligible:
+            return False
+        if not comfy_online and comfy_starting:
+            self._waiting_reconcile_jobs.add(active['id'])
+            msg = 'ComfyUI is starting on this PC; checking saved progress automatically once it is ready.'
+            if active.get('error') != msg:
+                db.execute('UPDATE jobs SET error=? WHERE id=?', (msg, active['id']))
+            return True
+        needs_restart = not comfy_online and active['id'] not in self._auto_restarted_jobs
+        finished_slow_boot = comfy_online and active['id'] in self._waiting_reconcile_jobs
+        if not (needs_restart or finished_slow_boot):
+            return False
+        if needs_restart:
+            eng = await comfy_setup.engine_status(connected=False)
+            if not eng.get('can_start'):
+                return False
+        self._waiting_reconcile_jobs.discard(active['id'])
+        self._auto_restarted_jobs.add(active['id'])
+        await broker.release()
+        try:
+            await restart_comfy_and_resume(active['project_id'])
+        except Exception as exc:
+            if comfy_setup.is_starting():
+                # Cold CUDA DLL loads can exceed a wait window; keep waiting once ComfyUI connects.
+                self._auto_restarted_jobs.discard(active['id'])
+                self._waiting_reconcile_jobs.add(active['id'])
+                set_run_reason(active['project_id'], 'ComfyUI is taking longer than usual to load; Autopilot will resume automatically once it connects.')
+            else:
+                set_run_reason(active['project_id'], 'ComfyUI closed unexpectedly; automatic restart failed: ' + str(exc)[:300])
+        return True
+
     async def loop(self):
         from .resource_broker import broker
         while not self.stopping:
@@ -458,24 +508,9 @@ class Dispatcher:
                 await self._resume_booting_autopilot()
                 active = db.one("SELECT * FROM jobs WHERE status IN ('submitted','reconciling','running') ORDER BY created LIMIT 1")
                 if active:
-                    if active['status'] == 'reconciling' and active['id'] not in self._auto_restarted_jobs:
-                        from . import comfy_setup
-                        if comfy_setup.exited_unexpectedly() is not None:
-                            snap = json.loads(active['snapshot'])
-                            proj = db.one('SELECT mode FROM projects WHERE id=?', (active['project_id'],))
-                            ctrl = state(active['project_id'])
-                            if proj and proj['mode'] == 'automatic' and snap.get('automatic') and ctrl['auto_run'] and not ctrl['paused']:
-                                eng = await comfy_setup.engine_status(connected=False)
-                                if eng.get('can_start'):
-                                    self._auto_restarted_jobs.add(active['id'])
-                                    await broker.release()
-                                    from .autopilot import restart_comfy_and_resume, set_run_reason
-                                    try:
-                                        await restart_comfy_and_resume(active['project_id'])
-                                    except Exception as exc:
-                                        set_run_reason(active['project_id'], 'ComfyUI closed unexpectedly; automatic restart failed: ' + str(exc)[:300])
-                                    await asyncio.sleep(2)
-                                    continue
+                    if await self._recover_reconciling(active):
+                        await asyncio.sleep(2)
+                        continue
                     reason=await broker.acquire(active,recovering=True)
                     if reason:
                         if active.get('error')!=reason:db.execute('UPDATE jobs SET error=? WHERE id=?',(reason,active['id']))
@@ -877,7 +912,11 @@ class Dispatcher:
                 await self.wait_for_job(client,job,snap['workflow_definition'])
         except httpx.HTTPError:
             from . import comfy_setup
-            if comfy_setup.exited_unexpectedly() is not None:
+            if comfy_setup.is_starting():
+                msg='ComfyUI is starting on this PC; checking saved progress automatically once it is ready.'
+                if job.get('error')!=msg:
+                    db.execute('UPDATE jobs SET error=? WHERE id=?',(msg,job['id']))
+            elif comfy_setup.exited_unexpectedly() is not None:
                 msg='ComfyUI closed unexpectedly. Restart ComfyUI to check saved progress before retrying.'
                 if job.get('error')!=msg:
                     db.execute('UPDATE jobs SET error=? WHERE id=?',(msg,job['id']))
@@ -945,7 +984,13 @@ class Dispatcher:
                 already_selected=None
         if current and auto_approve and not already_selected:
             select_asset(candidate['id'])
-            db.execute('UPDATE assets SET approved=1,approval_source=? WHERE id=?',('ai_reviewed' if quality_accepted else 'automatic_first_technically_valid',candidate['id']))
+            meta=json.loads(candidate['metadata']) if isinstance(candidate['metadata'],str) else dict(candidate['metadata'])
+            if any(k in meta for k in ('qa_needs_review','qa_review_reason','qa_error')):
+                for k in ('qa_needs_review','qa_review_reason','qa_error'):
+                    meta.pop(k,None)
+                db.execute('UPDATE assets SET approved=1,approval_source=?,metadata=? WHERE id=?',('ai_reviewed' if quality_accepted else 'automatic_first_technically_valid',encode(meta),candidate['id']))
+            else:
+                db.execute('UPDATE assets SET approved=1,approval_source=? WHERE id=?',('ai_reviewed' if quality_accepted else 'automatic_first_technically_valid',candidate['id']))
             supersede_sibling_candidates(scene['id'],job['kind'],snap.get('scene_revision_id'),exclude_job_id=job['id'])
             if job['kind']=='image':
                 for waiting in db.all("SELECT id,snapshot FROM jobs WHERE scene_id=? AND kind='video' AND status='awaiting_review'",(scene['id'],)):

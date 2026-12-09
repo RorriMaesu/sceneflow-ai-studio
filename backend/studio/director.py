@@ -32,7 +32,7 @@ class StoryPlan(BaseModel):
     synopsis:str=Field(max_length=4000)
     style_guide:str=Field(max_length=5000)
     music_prompt:str=Field(default='',max_length=500)
-    scenes:list[PlannedScene]=Field(min_length=1,max_length=40)
+    scenes:list[PlannedScene]=Field(min_length=1,max_length=240)
 
 
 class OutlineScene(BaseModel):
@@ -46,7 +46,7 @@ class Outline(BaseModel):
     synopsis:str=Field(max_length=2000)
     style_guide:str=Field(max_length=3000)
     music_prompt:str=Field(default='',max_length=500)
-    scenes:list[OutlineScene]=Field(min_length=1,max_length=40)
+    scenes:list[OutlineScene]=Field(min_length=1,max_length=240)
 
 
 class DirectorAction(BaseModel):
@@ -102,9 +102,9 @@ def context(project,selected=None):
     if shared:shared['canon']=member['canon'][:6000]
     # A compact scene index preserves identity without sending every full prompt.
     ordered=sorted(project['scenes'],key=lambda s:s['id']!=selected)
-    index=[{'id':s['id'],'revision':s['revision'],'title':s['title'][:80],'summary':s['body'].get('summary','')[:70]} for s in ordered[:40]]
+    index=[{'id':s['id'],'revision':s['revision'],'title':s['title'][:80],'summary':s['body'].get('summary','')[:70]} for s in ordered[:120]]
     detailed=[s for s in project['scenes'] if s['id']==selected][:1]
-    return {'music':music_context(project['id'],db),'shared_production':shared,'title':project['title'],'brief':project['brief'][:3000],'style_guide':project['settings'].get('style_guide','')[:1500],'characters':str(project['settings'].get('characters',[]))[:1000],'scene_index':index,'visual_rules':project['settings'].get('visual_rules','')[:1500],'reference_asset_ids':project['settings'].get('reference_asset_ids',[]),'production_mode':project['mode'],'selected_assets':[{'scene_id':s['id'],'still':s['selected_image_id'],'video':s['selected_video_id']} for s in ordered[:40]],'available_workflows':[{'id':w['id'],'task':w['task'],'status':w['status']} for w in registry.list()],'omitted_scenes':max(0,len(ordered)-40),'selected_scenes':[{'id':s['id'],'body':{k:str(v)[:1200] for k,v in s['body'].items() if k in ['summary','image_prompt','video_prompt']}} for s in detailed]}
+    return {'music':music_context(project['id'],db),'shared_production':shared,'title':project['title'],'brief':project['brief'][:3000],'style_guide':project['settings'].get('style_guide','')[:1500],'characters':str(project['settings'].get('characters',[]))[:1000],'scene_index':index,'visual_rules':project['settings'].get('visual_rules','')[:1500],'reference_asset_ids':project['settings'].get('reference_asset_ids',[]),'production_mode':project['mode'],'selected_assets':[{'scene_id':s['id'],'still':s['selected_image_id'],'video':s['selected_video_id']} for s in ordered[:120]],'available_workflows':[{'id':w['id'],'task':w['task'],'status':w['status']} for w in registry.list()],'omitted_scenes':max(0,len(ordered)-120),'selected_scenes':[{'id':s['id'],'body':{k:str(v)[:1200] for k,v in s['body'].items() if k in ['summary','image_prompt','video_prompt']}} for s in detailed]}
 
 
 async def model_details(model,client=None):
@@ -151,6 +151,12 @@ async def prepare_gpu(client,model):
             fresh=(await client.get(settings['comfy_url']+'/queue')).json()
             if not fresh.get('queue_running') and not fresh.get('queue_pending'):
                 await client.post(settings['comfy_url']+'/free',json={'unload_models':True,'free_memory':True})
+                need_vram=details['size']+settings['vram_reserve_mb']*1024**2
+                for _ in range(20):
+                    cur_gpu=resources().get('gpu')
+                    if not cur_gpu or cur_gpu['free']>=need_vram:
+                        break
+                    await asyncio.sleep(0.2)
     except httpx.HTTPError:
         pass
     telemetry=resources();gpu=telemetry.get('gpu')
@@ -313,38 +319,139 @@ def impact(proposal):
     return result+['Active jobs keep frozen inputs. Earlier media stays available. New generation may use the GPU and take several minutes.']
 
 
+async def _structured_exact_count(client, model, messages, schema, expected_count, options=None, retries=2):
+    conversation = list(messages)
+    for attempt in range(retries + 1):
+        result = await structured(client, model, conversation, schema, options)
+        if len(result.scenes) == expected_count:
+            return result
+        if attempt >= retries:
+            return result
+        conversation = [
+            *messages,
+            {'role': 'assistant', 'content': encode(result.model_dump())[:6000]},
+            {'role': 'user', 'content': f'You returned {len(result.scenes)} scenes, but scenes[] must contain EXACTLY {expected_count} items. Return all {expected_count} scenes now.'},
+        ]
+    return result
+
+
+def _is_cancelled(job):
+    row = db.one('SELECT cancel_requested FROM jobs WHERE id=?', (job['id'],))
+    return bool(row and row['cancel_requested'])
+
+
 async def _generate_plan(client, model, project, snapshot, job):
     creative = snapshot['context']
+    total_count = int(snapshot['scene_count'])
     system = 'You are a practical film director planning short image-first clips for local Qwen Image and Wan 2.2 on a 16 GB GPU. Produce separate still-image composition prompts and image-to-video motion prompts. Preserve character identity and style. Use one or two readable actions per shot, a locked camera unless requested, no unsupported transformations or camera cuts. Each duration must be between 1 and 5 seconds. Return the exact requested scene count. Do not invent installed capabilities. Character and style rules apply to every scene.'
     target_sec = project['settings'].get('target_seconds')
     if target_sec:
-        system += f' Aim for approximately {int(round(float(target_sec)))} seconds total across all {snapshot["scene_count"]} scenes.'
+        per_scene = min(5.0, max(1.0, float(target_sec) / max(1, total_count)))
+        system += f' Aim for approximately {int(round(float(target_sec)))} seconds total across all {total_count} scenes (~{per_scene:.1f}s per scene; set duration to {int(round(per_scene))} seconds unless a beat needs brief variation).'
     if project['settings'].get('auto_audio'):
-        system += ' Include a short spoken narration line per scene (fits the scene duration, max 12 words) in narration and a cohesive instrumental soundtrack cue in music_prompt.'
+        system += ' Put ONLY concise spoken words or narrator dialogue (max 12 words, NO sound-effect descriptions, NO stage directions, NO stray quotes) in narration, and put the cohesive instrumental soundtrack cue strictly in music_prompt.'
     music_section = (creative.get('music') or {}).get('section')
     if music_section:
         system += ' Cover at least ' + str(music_section['target_seconds']) + ' seconds across the requested shots. Follow the selected song section and visual theme. Extra visuals can be trimmed; never stretch or regenerate the locked song.'
-    messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': encode({'creative_context': creative, 'scene_count': snapshot['scene_count']})}]
-    if snapshot['scene_count'] <= 4:
+    messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': encode({'creative_context': creative, 'scene_count': total_count})}]
+    if total_count <= 4:
         plan = await structured(client, model, messages, StoryPlan)
     else:
-        outline = await structured(client, model, messages, Outline)
-        if len(outline.scenes) != snapshot['scene_count']:
-            raise ValueError('The model returned the wrong outline count. Request planning again.')
+        if total_count <= 16:
+            outline = await structured(client, model, messages, Outline, {'num_predict': 5000})
+            if len(outline.scenes) != total_count:
+                raise ValueError('The model returned the wrong outline count. Request planning again.')
+        else:
+            # Plan long episodes/movies act-by-act (<=16 scenes per call) so local context/output budgets stay reliable.
+            chunk_size = 16
+            first_need = min(chunk_size, total_count)
+            first_prompt = (
+                system
+                + f' Outline ONLY the first {first_need} scenes (scenes 1 to {first_need}) of a complete {total_count}-scene production.'
+                + ' Return synopsis, style_guide, music_prompt covering the whole arc, and exactly those opening scenes.'
+            )
+            outline = await _structured_exact_count(
+                client,
+                model,
+                [{'role': 'system', 'content': first_prompt}, {'role': 'user', 'content': encode({'creative_context': creative, 'total_scenes': total_count, 'act_scenes_needed': first_need, 'scene_range': f'1..{first_need}'})}],
+                Outline,
+                first_need,
+                {'num_ctx': 16384, 'num_predict': 5000},
+            )
+            if len(outline.scenes) != first_need:
+                raise ValueError('The model returned the wrong outline count. Request planning again.')
+            all_outline_scenes = list(outline.scenes)
+            db.execute('UPDATE jobs SET progress=? WHERE id=?', (0.25 * len(all_outline_scenes) / total_count, job['id']))
+            while len(all_outline_scenes) < total_count:
+                if _is_cancelled(job):
+                    raise ValueError('Scene planning was cancelled.')
+                start_idx = len(all_outline_scenes)
+                need = min(chunk_size, total_count - start_idx)
+                act_prompt = (
+                    system
+                    + f' Continue the outline cleanly with scenes {start_idx + 1} to {start_idx + need} of {total_count}.'
+                    + f' Return EXACTLY {need} scenes in scenes[], maintaining running gags, recurring characters, and story continuity.'
+                )
+                act_req = {
+                    'creative_context': creative,
+                    'synopsis': outline.synopsis,
+                    'style_guide': outline.style_guide,
+                    'total_scenes': total_count,
+                    'scene_range': f'{start_idx + 1}..{start_idx + need}',
+                    'act_scenes_needed': need,
+                    'previous_scenes': [s.model_dump() for s in all_outline_scenes[-3:]],
+                }
+                act_part = await _structured_exact_count(
+                    client,
+                    model,
+                    [{'role': 'system', 'content': act_prompt}, {'role': 'user', 'content': encode(act_req)}],
+                    Outline,
+                    need,
+                    {'num_ctx': 16384, 'num_predict': 5000},
+                )
+                if len(act_part.scenes) != need:
+                    raise ValueError('The model returned the wrong outline count. Request planning again.')
+                all_outline_scenes.extend(act_part.scenes)
+                db.execute('UPDATE jobs SET progress=? WHERE id=?', (0.25 * len(all_outline_scenes) / total_count, job['id']))
+            outline = Outline(synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=outline.music_prompt, scenes=all_outline_scenes)
+
         detailed = []
         batch_music = ''
+        base_prog = 0.25 if total_count > 16 else 0.0
+        span_prog = 0.9 - base_prog
         for start in range(0, len(outline.scenes), 4):
+            if _is_cancelled(job):
+                raise ValueError('Scene planning was cancelled.')
             batch = outline.scenes[start:start + 4]
-            request = {'creative_context': creative, 'synopsis': outline.synopsis, 'style_guide': outline.style_guide, 'requested_scenes': [s.model_dump() for s in batch]}
-            part = await structured(client, model, [{'role': 'system', 'content': system + ' Detail only the supplied requested_scenes, in the same order.'}, {'role': 'user', 'content': encode(request)}], StoryPlan)
+            request = {
+                'creative_context': creative,
+                'synopsis': outline.synopsis,
+                'style_guide': outline.style_guide,
+                'requested_scenes': [s.model_dump() for s in batch],
+            }
+            if detailed:
+                last = detailed[-1]
+                request['previous_scene'] = {'title': last.title, 'summary': last.summary, 'end_state': last.end_state}
+            detail_msgs = [{'role': 'system', 'content': system + ' Detail only the supplied requested_scenes, in the same order.'}, {'role': 'user', 'content': encode(request)}]
+            if total_count > 16:
+                part = await _structured_exact_count(client, model, detail_msgs, StoryPlan, len(batch), {'num_ctx': 16384, 'num_predict': 4500}, retries=1)
+            else:
+                part = await structured(client, model, detail_msgs, StoryPlan, {'num_predict': 4500})
             if len(part.scenes) != len(batch):
                 raise ValueError('A planning batch returned the wrong count. No partial plan was applied.')
             if not batch_music and part.music_prompt.strip():
                 batch_music = part.music_prompt.strip()
             detailed.extend(part.scenes)
-            db.execute('UPDATE jobs SET progress=? WHERE id=?', (len(detailed) / snapshot['scene_count'] * .9, job['id']))
+            db.execute('UPDATE jobs SET progress=? WHERE id=?', (base_prog + len(detailed) / total_count * span_prog, job['id']))
+        if target_sec and detailed:
+            total_planned = sum(s.duration for s in detailed)
+            if total_planned < float(target_sec) * 0.85:
+                per_target = min(5.0, max(1.0, float(target_sec) / len(detailed)))
+                for s in detailed:
+                    if s.duration < per_target:
+                        s.duration = round(min(5.0, per_target), 2)
         plan = StoryPlan(title=project['title'], synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=(outline.music_prompt.strip() or batch_music), scenes=detailed)
-    if len(plan.scenes) != snapshot['scene_count']:
+    if len(plan.scenes) != total_count:
         raise ValueError('The model returned the wrong number of scenes. No plan was committed.')
     proposal = add_proposal(project, job['id'], 'plan', plan.model_dump(), snapshot)
     if snapshot.get('auto_apply') and not project['scenes'] and project['revision'] == snapshot['base_revision']:

@@ -219,8 +219,11 @@ def render(job,snapshot):
                 # The mix runs at 48 kHz. A 24 fps cut is 2,000 samples, rarely an integer millisecond.
                 chain+=f',adelay={round(start*48000)}S:all=1'
                 if track.get('duck') and track.get('role')=='music' and voice_intervals:
-                    condition='+'.join(f'between(t\\,{a}\\,{b})' for a,b in voice_intervals)
-                    chain+=f",volume='if({condition}\\,0.3\\,1)':eval=frame"
+                    track_end=start+span
+                    overlapping=[(a,b) for a,b in voice_intervals if b>=start-.05 and a<=track_end+.05]
+                    if overlapping:
+                        condition='+'.join(f'between(t\\,{a}\\,{b})' for a,b in overlapping)
+                        chain+=f",volume='if({condition}\\,0.3\\,1)':eval=frame"
                 label=f't{index}';filters.append(chain+f'[{label}]');labels.append(f'[{label}]')
                 has_audio=has_audio or not track.get('mute')
             final=offset+len(batch)==len(tracks)

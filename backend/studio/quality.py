@@ -80,6 +80,10 @@ async def queue_review(asset_id,model=None,automatic=False):
     from .continuity import owned_references
     reference_ids=frozen.get('reference_asset_ids',project['settings'].get('reference_asset_ids',[]))
     snapshot.update(reference_assets=owned_references(db,project['id'],reference_ids),visual_rules=frozen.get('visual_rules',project['settings'].get('visual_rules','')))
+    asset_meta=json.loads(asset['metadata']) if isinstance(asset['metadata'],str) else dict(asset['metadata'])
+    if 'qa_error' in asset_meta:
+        asset_meta.pop('qa_error',None)
+        db.execute('UPDATE assets SET metadata=? WHERE id=?',(encode(asset_meta),asset_id))
     return queue_snapshot('qa',snapshot,automatic=automatic,force=not automatic,priority=0 if automatic else -20)
 
 

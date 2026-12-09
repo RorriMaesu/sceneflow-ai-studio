@@ -598,6 +598,7 @@ def test_autopilot_auto_prepare_nonblocking_while_comfy_starting(monkeypatch, co
     monkeypatch.setattr(autopilot.comfy_setup, 'start_engine', fake_start_engine)
     monkeypatch.setattr(autopilot, 'resources', lambda: {'gpu': {'free': 14 * gib, 'total': 16 * gib}, 'ram_total': 32 * gib, 'ram_available': 24 * gib})
     monkeypatch.setattr(autopilot, 'services', lambda _r=False: asyncio.sleep(0, result={'comfy': {'connected': False}, 'ollama': {'connected': True, 'models': models}}))
+    monkeypatch.setattr(autopilot, 'executable', lambda k: k)
     monkeypatch.setattr(importlib.import_module('studio.director'), 'llm_models', lambda: asyncio.sleep(0, result=models))
     monkeypatch.setattr(importlib.import_module('studio.director'), 'model_details', lambda name, c=None: asyncio.sleep(0, result=models[0]))
 
@@ -918,4 +919,363 @@ def test_auto_step_down_on_oom_manual_sync_reroll_stop_and_duplicate(connected, 
     monkeypatch.setattr(routes_prod.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(gpu_ollama_handler), **kw))
     fg = client.post('/api/studio/free-gpu', json={'include_ollama': True}, headers=headers)
     assert fg.status_code == 200 and fg.json()['freed_ollama'] == ['qwen3.5:4b'] and ollama_unloads == ['qwen3.5:4b']
+
+
+def test_ten_minute_episode_planning_broker_warm_reuse_and_audio_clamping(connected, tmp_path, monkeypatch):
+    import importlib
+    client, headers, store = connected
+    validation = importlib.import_module('studio.validation')
+    director = importlib.import_module('studio.director')
+    autopilot = importlib.import_module('studio.autopilot')
+    production = importlib.import_module('studio.production')
+    rb = importlib.import_module('studio.resource_broker')
+    script_audio = importlib.import_module('studio.script_audio')
+    music_planning = importlib.import_module('studio.music_planning')
+    media = importlib.import_module('studio.media')
+    monkeypatch.setattr(media, 'ROOT', tmp_path)
+    (tmp_path / 'projects').mkdir(exist_ok=True)
+    _register_builtin_workflows(store)
+
+    # 1. Validation & episode creation allow 10-minute (600s) / 120-scene budgets cleanly.
+    validated = validation.project_settings({'target_seconds': 600, 'scene_count': 120})
+    assert validated['target_seconds'] == 600 and validated['scene_count'] == 120
+    prod = client.post('/api/productions', json={'title': 'Comedy Show', 'purpose': 'series', 'brief': 'Small-town cat politics'}, headers=headers).json()
+    ep_res = client.post(f"/api/productions/{prod['id']}/episodes", json={'season': 1, 'number': 1, 'title': 'Mayor Whiskers', 'summary': 'A tuxedo cat wins city hall.', 'target_seconds': 600}, headers=headers)
+    assert ep_res.status_code == 200
+    seq_pid = ep_res.json()['episodes'][0]['sequences'][0]['project_id']
+    seq_proj = store.project(seq_pid)
+    assert seq_proj['settings']['target_seconds'] == 600 and seq_proj['settings']['scene_count'] == 120
+
+    # 2. Chunked >16 scene planning builds multi-act outline, enforces 600s pacing, and creates scenes cleanly.
+    p = store.create_project('Ten Minute Comedy', brief='A squirrel steals a wedding ring before the vows.', mode='automatic', settings={'target_seconds': 100, 'scene_count': 20, 'auto_export': False, 'auto_audio': False})
+    seen_outline_calls = []
+    seen_detail_calls = []
+    async def fake_structured(c, m, msgs, schema, options=None):
+        user_payload = json.loads(msgs[-1]['content'])
+        if schema is director.Outline:
+            need = int(user_payload.get('act_scenes_needed') or user_payload.get('scene_count'))
+            seen_outline_calls.append(need)
+            start_num = len(seen_outline_calls) * 100
+            return director.Outline(
+                synopsis='Acorn Chaos.',
+                style_guide='Sunny warm slapstick.',
+                music_prompt='Bouncy tuba and pizzicato comedy cue.',
+                scenes=[director.OutlineScene(title=f'Beat {start_num + i}', summary=f'Comedic mishap #{i}.') for i in range(need)],
+            )
+        req_scenes = user_payload['requested_scenes']
+        seen_detail_calls.append(len(req_scenes))
+        return director.StoryPlan(
+            title=p['title'],
+            synopsis='Acorn Chaos.',
+            style_guide='Sunny warm slapstick.',
+            music_prompt='Bouncy tuba comedy cue.',
+            scenes=[director.PlannedScene(title=s['title'], summary=s['summary'], image_prompt='Wide shot of tuxedo cat glaring at a donut box in town hall.', video_prompt='The cat knocks the brass gavel off the podium cleanly.', duration=3) for s in req_scenes],
+        )
+    monkeypatch.setattr(director, 'structured', fake_structured)
+    plan_job = production.queue_snapshot('plan', {'project_id': p['id'], 'context': {'title': p['title'], 'brief': p['brief']}, 'model': 'qwen3.5:4b', 'scene_count': 20, 'auto_apply': True, 'auto_continue': False, 'base_revision': p['revision'], 'scene_revisions': {}})
+    asyncio.run(director._generate_plan(None, 'qwen3.5:4b', store.project(p['id']), json.loads(plan_job['snapshot']), plan_job))
+    assert seen_outline_calls == [16, 4] and seen_detail_calls == [4, 4, 4, 4, 4]
+    planned_project = store.project(p['id'])
+    assert len(planned_project['scenes']) == 20
+    assert all(s['body']['duration'] == 5.0 for s in planned_project['scenes'])
+
+    # 3. ResourceBroker keeps same-kind models warm, polls async /free VRAM release, and unloads cross-kind cleanly.
+    free_payloads = []
+    vram_state = {'free': 1 * rb.GIB, 'checks': 0}
+    monkeypatch.setattr(rb, 'resources', lambda: {'gpu': {'free': (vram_state.__setitem__('checks', vram_state['checks'] + 1) or (14 * rb.GIB if vram_state['checks'] >= 3 else vram_state['free'])), 'total': 16 * rb.GIB}, 'ram_available': 24 * rb.GIB, 'commit_limit': 64 * rb.GIB, 'commit_total': 16 * rb.GIB})
+    real_client = httpx.AsyncClient
+    prev_job_id = 'prev-img-job'
+    store.execute('INSERT INTO jobs(id,project_id,scene_id,kind,status,snapshot,dependencies,created) VALUES(?,?,?,?,?,?,?,?)', (prev_job_id, p['id'], planned_project['scenes'][0]['id'], 'image', 'completed', '{}', '[]', now()))
+    def broker_handler(request):
+        if request.url.path == '/queue':
+            return httpx.Response(200, json={'queue_running': [], 'queue_pending': []})
+        if request.url.path == '/history':
+            return httpx.Response(200, json={'hist1': {'prompt': [0, 'hist1', {}, {'sceneflow': {'job_id': prev_job_id}}]}})
+        if request.url.path == '/free':
+            free_payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={})
+        if request.url.path == '/api/ps':
+            return httpx.Response(200, json={'models': []})
+        raise AssertionError('Unexpected ' + str(request.url))
+    monkeypatch.setattr(rb.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(broker_handler), **kw))
+    broker = rb.ResourceBroker()
+    monkeypatch.setattr(broker, 'lock', rb.DeviceLock('Local\\SceneFlow-test-' + uid()))
+    img_next = {'id': uid(), 'project_id': p['id'], 'kind': 'image', 'snapshot': encode({'width': 640, 'height': 352, 'frames': 49})}
+    vid_next = {'id': uid(), 'project_id': p['id'], 'kind': 'video', 'snapshot': encode({'width': 640, 'height': 352, 'frames': 49})}
+    assert asyncio.run(broker.prepare_backend(img_next)) is None
+    assert free_payloads == [{'unload_models': False, 'free_memory': True}]
+    assert vram_state['checks'] >= 3
+    vram_state['checks'] = 0
+    free_payloads.clear()
+    assert asyncio.run(broker.prepare_backend(vid_next)) is None
+    assert free_payloads == [{'unload_models': True, 'free_memory': True}]
+
+    # 4. Audio tiling covers >350s (600s episode) and clamps autopilot captions strictly inside video length.
+    long_p = store.create_project('Long Audio Episode', mode='automatic', settings={'auto_audio': True, 'auto_captions': True})
+    s_long = store.add_scene(long_p['id'], 'Shot 1', {'image_prompt': 'Stage curtain.', 'video_prompt': 'Curtain opens.', 'duration': 5, 'narration': 'Welcome to city hall chaos.'})
+    (tmp_path / 'projects' / long_p['id']).mkdir(parents=True, exist_ok=True)
+    vrel = f"projects/{long_p['id']}/v.mp4"
+    (tmp_path / vrel).write_bytes(b'mp4')
+    store.execute('INSERT INTO assets(id,project_id,scene_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?,?)', ('v_long', long_p['id'], s_long['id'], 'video', vrel, 'v_long', encode({'duration': 600.0, 'audio_streams': 0}), now()))
+    store.execute('UPDATE scenes SET selected_video_id=? WHERE id=?', ('v_long', s_long['id']))
+    import studio.exports as exports_mod
+    monkeypatch.setattr(music_planning, 'db', store)
+    monkeypatch.setattr(script_audio, 'db', store)
+    monkeypatch.setattr(exports_mod, 'db', store)
+    exports_mod.rebuild_timeline(long_p['id'])
+    script_audio.migrate(store)
+    cast = script_audio.add_cast(long_p['id'], 'Narrator')
+    line = script_audio.save_line(long_p['id'], {'scene_id': s_long['id'], 'cast_id': cast['id'], 'text': 'Welcome to city hall chaos.', 'start': 598.0})
+    arel = f"projects/{long_p['id']}/speech.wav"
+    (tmp_path / arel).write_bytes(b'wav')
+    store.execute('INSERT INTO assets(id,project_id,scene_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?,?)', ('sp_long', long_p['id'], s_long['id'], 'audio', arel, 'sp_long', encode({'duration': 4.5, 'role': 'voiceover', 'script_line_id': line['id'], 'script_revision': 1}), now()))
+    store.execute('UPDATE script_lines SET selected_asset_id=? WHERE id=?', ('sp_long', line['id']))
+    mrel = f"projects/{long_p['id']}/music.wav"
+    (tmp_path / mrel).write_bytes(b'wav')
+    store.execute('INSERT INTO assets(id,project_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?)', ('mus_long', long_p['id'], 'audio', mrel, 'mus_long', encode({'duration': 15.0, 'role': 'music', 'pack_id': 'music'}), now()))
+    autopilot.apply_automatic_audio_to_timeline(long_p['id'])
+    tl_long = store.project(long_p['id'])['timeline']
+    mus_tracks = [t for t in tl_long['audio'] if t.get('role') == 'music']
+    assert len(mus_tracks) >= 40 and mus_tracks[-1]['start'] > 500
+    caps_long = music_planning.captions(long_p['id'])
+    assert caps_long['items'] and max(c['end'] for c in caps_long['items']) <= 600.0
+
+
+def test_autopilot_restart_recovery_when_comfy_offline_after_agent_restart(connected, monkeypatch):
+    import importlib
+    _, _, store = connected
+    production = importlib.import_module('studio.production')
+    autopilot = importlib.import_module('studio.autopilot')
+    comfy_setup = importlib.import_module('studio.comfy_setup')
+    _register_builtin_workflows(store)
+
+    p = store.create_project('Restarted Project', mode='automatic')
+    store.add_scene(p['id'], 'Scene 1', {'image_prompt': 'Funny cat in glasses', 'video_prompt': 'Cat nods slowly', 'duration': 5})
+    production.produce(p['id'], 'all')
+    job = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image'", (p['id'],))
+    production.update_job(job['id'], 'reconciling', comfy_prompt_id='lost-after-restart')
+
+    restarted_pids = []
+    monkeypatch.setattr(comfy_setup, 'exited_unexpectedly', lambda: None)
+    monkeypatch.setattr(comfy_setup, 'is_starting', lambda: False)
+    monkeypatch.setattr(comfy_setup, 'probe', lambda _a: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(comfy_setup, 'engine_status', lambda **_k: asyncio.sleep(0, result={'can_start': True}))
+    async def fake_restart(pid, step_down=False):
+        restarted_pids.append(pid)
+        production.update_job(job['id'], 'superseded', finished=now())
+        return {'started': True}
+    monkeypatch.setattr(autopilot, 'restart_comfy_and_resume', fake_restart)
+    d = production.Dispatcher()
+    active_job = {**job, 'status': 'reconciling', 'comfy_prompt_id': 'lost-after-restart'}
+    recovered = asyncio.run(d._recover_reconciling(active_job))
+    assert recovered is True and restarted_pids == [p['id']]
+    assert store.one('SELECT status FROM jobs WHERE id=?', (job['id'],))['status'] == 'superseded'
+
+
+def test_restart_comfy_waits_past_45s_and_recover_reconciling_waits_for_boot(connected, monkeypatch):
+    import importlib
+    _, _, store = connected
+    production = importlib.import_module('studio.production')
+    autopilot = importlib.import_module('studio.autopilot')
+    comfy_setup = importlib.import_module('studio.comfy_setup')
+    registry = importlib.import_module('studio.adapters').registry
+    gib = 1024 ** 3
+    _register_builtin_workflows(store)
+
+    p = store.create_project('Slow Boot Project', mode='automatic')
+    store.add_scene(p['id'], 'Scene 1', {'image_prompt': 'Funny owl', 'video_prompt': 'Owl blinks', 'duration': 5})
+    production.produce(p['id'], 'all')
+    job = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image'", (p['id'],))
+    production.update_job(job['id'], 'reconciling', comfy_prompt_id='lost-slow-boot')
+
+    polls = {'count': 0, 'online': False, 'starting': True}
+    async def fast_sleep(_sec, result=None):
+        return result
+    monkeypatch.setattr(autopilot.asyncio, 'sleep', fast_sleep)
+    async def mock_probe(_a):
+        return {'system': {'comfyui_version': '1.0'}, 'devices': [{'name': 'RTX', 'vram_total': 16 * gib}]} if polls['online'] else None
+    monkeypatch.setattr(comfy_setup, 'probe', mock_probe)
+    monkeypatch.setattr(comfy_setup, 'is_starting', lambda: polls['starting'])
+    monkeypatch.setattr(comfy_setup, 'exited_unexpectedly', lambda: None)
+    monkeypatch.setattr(comfy_setup, 'engine_status', lambda **_k: asyncio.sleep(0, result={'can_start': True}))
+
+    async def slow_start_engine(wait_seconds=12):
+        return {'state': 'starting'}
+    monkeypatch.setattr(comfy_setup, 'start_engine', slow_start_engine)
+
+    # First verify _wait_for_comfy_ready exceeds 45s while is_starting() stays True, then succeeds once probe turns online.
+    autopilot.set_run_reason(p['id'], 'ComfyUI closed unexpectedly; stale error')
+    reasons_seen = []
+    async def delayed_online():
+        async def counted_probe(addr):
+            polls['count'] += 1
+            if polls['count'] == 2:
+                row = store.one('SELECT reason FROM production_runs WHERE project_id=?', (p['id'],))
+                reasons_seen.append(row['reason'] if row else None)
+            if polls['count'] >= 60:
+                polls['online'] = True
+                polls['starting'] = False
+            return await mock_probe(addr)
+        monkeypatch.setattr(comfy_setup, 'probe', counted_probe)
+        monkeypatch.setattr(registry, 'discover', lambda: asyncio.sleep(0, result=registry.list()))
+        monkeypatch.setattr(autopilot, 'resources', lambda: {'gpu': {'free': 14 * gib, 'total': 16 * gib}, 'ram_total': 32 * gib, 'ram_available': 24 * gib})
+        monkeypatch.setattr(autopilot, 'services', lambda _r=False: asyncio.sleep(0, result={'comfy': {'connected': True}, 'ollama': {'connected': True, 'models': []}}))
+        monkeypatch.setattr(autopilot, 'executable', lambda k: k)
+        real_client = httpx.AsyncClient
+        monkeypatch.setattr(production.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={} if '/history/' in req.url.path else {'queue_running': [], 'queue_pending': []})), **kw))
+        return await autopilot.restart_comfy_and_resume(p['id'])
+
+    res = asyncio.run(delayed_online())
+    assert res['started'] is True and polls['count'] >= 60
+    assert reasons_seen and 'starting comfyui' in (reasons_seen[0] or '').lower()
+    assert store.one('SELECT reason FROM production_runs WHERE project_id=?', (p['id'],))['reason'] is None
+    assert store.one('SELECT status FROM jobs WHERE id=?', (job['id'],))['status'] == 'superseded'
+
+    # Also verify Dispatcher._recover_reconciling waits cleanly during is_starting() and completes once online.
+    new_job = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image' AND status='queued'", (p['id'],))
+    production.update_job(new_job['id'], 'reconciling', comfy_prompt_id='booting-wait')
+    d = production.Dispatcher()
+    active_job = {**new_job, 'status': 'reconciling', 'comfy_prompt_id': 'booting-wait'}
+    async def probe_offline(_a):
+        return None
+    monkeypatch.setattr(comfy_setup, 'probe', probe_offline)
+    monkeypatch.setattr(comfy_setup, 'is_starting', lambda: True)
+    restarted = []
+    async def fake_restart(pid, step_down=False):
+        restarted.append(pid)
+        production.update_job(new_job['id'], 'superseded', finished=now())
+        return {'started': True}
+    monkeypatch.setattr(autopilot, 'restart_comfy_and_resume', fake_restart)
+    assert asyncio.run(d._recover_reconciling(active_job)) is True
+    assert restarted == []
+    assert 'starting on this pc' in (store.one('SELECT error FROM jobs WHERE id=?', (new_job['id'],))['error'] or '').lower()
+    async def probe_online(_a):
+        return {'system': {}}
+    monkeypatch.setattr(comfy_setup, 'probe', probe_online)
+    monkeypatch.setattr(comfy_setup, 'is_starting', lambda: False)
+    assert asyncio.run(d._recover_reconciling(active_job)) is True
+    assert restarted == [p['id']]
+
+
+def test_autopilot_captions_without_voice_pack_and_partial_speech_placement(connected, tmp_path, monkeypatch):
+    client, headers, store = connected
+    autopilot = importlib.import_module('studio.autopilot')
+    music_planning = importlib.import_module('studio.music_planning')
+    script_audio = importlib.import_module('studio.script_audio')
+    exports = importlib.import_module('studio.exports')
+    media = importlib.import_module('studio.media')
+    monkeypatch.setattr(media, 'ROOT', tmp_path)
+    monkeypatch.setattr(script_audio, 'db', store)
+    monkeypatch.setattr(music_planning, 'db', store)
+    monkeypatch.setattr(exports, 'db', store)
+    (tmp_path / 'projects').mkdir(exist_ok=True)
+    _register_builtin_workflows(store)
+
+    # 1. Text-only scene narration captions work even when auto_audio=False and no TTS voice pack is installed.
+    p = store.create_project('Silent Captioned Cut', mode='automatic', settings={'auto_audio': False, 'auto_captions': True, 'auto_export': False})
+    s1 = store.add_scene(p['id'], 'Act 1', {'image_prompt': 'Cat mayor', 'video_prompt': 'Cat nods', 'duration': 5, 'narration': 'I stamped the ballot.\n\nOops!'})
+    s2 = store.add_scene(p['id'], 'Act 2', {'image_prompt': 'Squirrel', 'video_prompt': 'Squirrel sprints', 'duration': 4, 'narration': 'Order in mud creek!'})
+    for idx, (s, dur) in enumerate(((s1, 5.0), (s2, 4.0)), 1):
+        vid = uid()
+        rel = f"projects/{p['id']}/clip{idx}.mp4"
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b'video')
+        store.execute('INSERT INTO assets(id,project_id,scene_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?,?)', (vid, p['id'], s['id'], 'video', rel, f'c{idx}', encode({'duration': dur, 'audio_streams': 0}), now() + idx))
+        store.execute('UPDATE scenes SET selected_video_id=? WHERE id=?', (vid, s['id']))
+    exports.rebuild_timeline(p['id'])
+    autopilot.apply_automatic_audio_to_timeline(p['id'])
+    caps = music_planning.captions(p['id'])
+    assert caps['source']['kind'] == 'autopilot_script' and caps['source']['include_mp4'] is True
+    assert [(c['start'], c['end'], c['text']) for c in caps['items']] == [
+        (0.0, 5.0, 'I stamped the ballot. Oops!'),
+        (5.0, 9.0, 'Order in mud creek!'),
+    ]
+
+    # Manual captions must never be overwritten on re-apply.
+    music_planning.save_captions(p['id'], caps['revision'], [{'start': 1.0, 'end': 2.0, 'text': 'Custom manual'}], {'kind': 'manual', 'include_mp4': True})
+    autopilot.apply_automatic_audio_to_timeline(p['id'])
+    assert music_planning.captions(p['id'])['items'][0]['text'] == 'Custom manual'
+
+    # 2. Partial TTS recordings + disabled scene lines place only enabled recordings in scene cut order without throwing.
+    p2 = store.create_project('Partial Audio Cut', mode='automatic', settings={'auto_audio': True, 'auto_captions': True, 'auto_export': False})
+    a1 = store.add_scene(p2['id'], 'First', {'image_prompt': 'One', 'video_prompt': 'Moves', 'duration': 4, 'narration': 'First scene'})
+    a2 = store.add_scene(p2['id'], 'Second', {'image_prompt': 'Two', 'video_prompt': 'Moves', 'duration': 4, 'narration': 'Second fallback text'})
+    a3 = store.add_scene(p2['id'], 'Third disabled', {'disabled': True, 'image_prompt': 'Three', 'video_prompt': 'Moves', 'duration': 4, 'narration': 'Disabled'})
+    for idx, s in enumerate((a1, a2, a3), 1):
+        vid = uid()
+        rel = f"projects/{p2['id']}/v{idx}.mp4"
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b'video')
+        store.execute('INSERT INTO assets(id,project_id,scene_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?,?)', (vid, p2['id'], s['id'], 'video', rel, f'v{idx}', encode({'duration': 4.0, 'audio_streams': 0}), now() + idx))
+        store.execute('UPDATE scenes SET selected_video_id=? WHERE id=?', (vid, s['id']))
+    exports.rebuild_timeline(p2['id'])
+    script_audio.migrate(store)
+    cast = script_audio.add_cast(p2['id'], 'Narrator')
+    l3 = script_audio.save_line(p2['id'], {'scene_id': a3['id'], 'cast_id': cast['id'], 'text': 'Disabled voice'})
+    l2 = script_audio.save_line(p2['id'], {'scene_id': a2['id'], 'cast_id': cast['id'], 'text': 'Unrecorded second line'})
+    l1 = script_audio.save_line(p2['id'], {'scene_id': a1['id'], 'cast_id': cast['id'], 'text': 'Recorded first line'})
+    for line_row, aid, tag in ((l3, 'sp3', '3'), (l1, 'sp1', '1')):
+        arel = f"projects/{p2['id']}/sp{tag}.wav"
+        (tmp_path / arel).write_bytes(b'wav')
+        store.execute('INSERT INTO assets(id,project_id,scene_id,kind,path,sha256,metadata,created) VALUES(?,?,?,?,?,?,?,?)', (aid, p2['id'], line_row['scene_id'], 'audio', arel, f'sp{tag}', encode({'duration': 1.8, 'role': 'voiceover', 'script_line_id': line_row['id'], 'script_revision': 1}), now()))
+        store.execute('UPDATE script_lines SET selected_asset_id=? WHERE id=?', (aid, line_row['id']))
+    autopilot.apply_automatic_audio_to_timeline(p2['id'])
+    tl2 = store.project(p2['id'])['timeline']
+    assert [t['script_line_id'] for t in tl2['audio'] if t.get('role') == 'voiceover'] == [l1['id']]
+    caps2 = music_planning.captions(p2['id'])
+    assert [(c['start'], c['end'], c['text']) for c in caps2['items']] == [
+        (0.0, 1.8, 'Recorded first line'),
+        (4.0, 8.0, 'Second fallback text'),
+    ]
+
+
+def test_autopilot_qa_recovery_clears_errors_and_preserves_automatic_retries(connected, tmp_path, monkeypatch):
+    client, headers, store = connected
+    autopilot = importlib.import_module('studio.autopilot')
+    production = importlib.import_module('studio.production')
+    quality = importlib.import_module('studio.quality')
+    media = importlib.import_module('studio.media')
+    gib = 1024 ** 3
+    monkeypatch.setattr(media, 'ROOT', tmp_path)
+    (tmp_path / 'projects').mkdir(exist_ok=True)
+    _register_builtin_workflows(store)
+
+    # 1. readiness offers start_ollama action for QA blocker when Ollama binary exists locally.
+    monkeypatch.setattr(autopilot.comfy_setup, 'probe', lambda _a: asyncio.sleep(0, result={'system': {'comfyui_version': '1.0'}, 'devices': [{'name': 'RTX', 'vram_total': 16 * gib}]}))
+    monkeypatch.setattr(autopilot, 'resources', lambda: {'gpu': {'free': 14 * gib, 'total': 16 * gib}, 'ram_total': 32 * gib, 'ram_available': 24 * gib})
+    monkeypatch.setattr(autopilot, 'services', lambda _r=False: asyncio.sleep(0, result={'comfy': {'connected': True}, 'ollama': {'connected': False, 'models': []}}))
+    monkeypatch.setattr(autopilot, '_ollama_executable', lambda: tmp_path / 'ollama.exe')
+    monkeypatch.setattr(autopilot, 'executable', lambda k: k)
+    p = store.create_project('QA Check', brief='Owl', mode='automatic', settings={'qa_enabled': True})
+    report = asyncio.run(autopilot.readiness(p['id']))
+    qa_blocker = next(c for c in report['checks'] if c['id'] == 'qa')
+    assert qa_blocker['action'] == 'start_ollama'
+
+    # 2. queue_review & finalize clear stale qa_error / qa_needs_review, and retry-failed preserves automatic QA flag.
+    s1 = store.add_scene(p['id'], 'Owl Shot', {'image_prompt': 'Owl in tree', 'video_prompt': 'Owl blinks'})
+    production.produce(p['id'], 'all')
+    img_job = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='image'", (p['id'],))
+    img_path = tmp_path / 'owl.png'
+    _save_job_image(img_path, img_job, 'navy')
+    asset = media.add_asset(p['id'], s1['id'], img_job['id'], 'image', img_path, extra={'scene_revision_id': s1['revision_id'], 'qa_error': 'Ollama offline', 'qa_needs_review': True})
+    production.update_job(img_job['id'], 'completed', progress=1, finished=now())
+
+    vision_models = [{'name': 'qwen2.5vl:7b', 'size': 4 * gib, 'capabilities': ['vision']}]
+    monkeypatch.setattr(quality, 'model_details', lambda m, c=None: asyncio.sleep(0, result={'name': m, 'size': 3 * gib, 'capabilities': ['vision']}))
+    monkeypatch.setattr(importlib.import_module('studio.director'), 'llm_models', lambda: asyncio.sleep(0, result=vision_models))
+    monkeypatch.setattr(importlib.import_module('studio.director'), 'model_details', lambda m, c=None: asyncio.sleep(0, result=vision_models[0]))
+    monkeypatch.setattr(autopilot, 'services', lambda _r=False: asyncio.sleep(0, result={'comfy': {'connected': True}, 'ollama': {'connected': True, 'models': vision_models}}))
+    monkeypatch.setattr(importlib.import_module('studio.adapters').registry, 'discover', lambda: asyncio.sleep(0, result=importlib.import_module('studio.adapters').registry.list()))
+    qa_queued = asyncio.run(quality.queue_review(asset['id'], automatic=True))
+    assert 'qa_error' not in json.loads(store.one('SELECT metadata FROM assets WHERE id=?', (asset['id'],))['metadata'])
+    store.execute("UPDATE jobs SET status='failed', error='Timeout' WHERE id=?", (qa_queued['id'],))
+    monkeypatch.setattr(autopilot.comfy_setup, 'engine_status', lambda **_k: asyncio.sleep(0, result={'models': [], 'download_bytes': 0, 'can_start': False}))
+    res = client.post(f"/api/projects/{p['id']}/autopilot/retry-failed", json={}, headers=headers)
+    assert res.status_code == 200, res.text
+    retried_qa = store.one("SELECT * FROM jobs WHERE project_id=? AND kind='qa' AND status='queued' ORDER BY created DESC LIMIT 1", (p['id'],))
+    assert json.loads(retried_qa['snapshot']).get('automatic') is True
+
+    asyncio.run(production.Dispatcher().finalize(store.one('SELECT * FROM jobs WHERE id=?', (img_job['id'],)), store.one('SELECT * FROM assets WHERE id=?', (asset['id'],)), quality_accepted=True))
+    final_meta = json.loads(store.one('SELECT metadata FROM assets WHERE id=?', (asset['id'],))['metadata'])
+    assert 'qa_needs_review' not in final_meta and 'qa_error' not in final_meta
 

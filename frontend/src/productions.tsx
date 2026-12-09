@@ -54,7 +54,7 @@ export function ProductionsHub({act,choose,models,focusId,onFocusHandled,connect
       if(result){setSelected(result.id);draft.adopt(emptyProduction,0);void list.refetch();}
     }finally{setCreating(false);}
   }
-  const [count,setCount]=useState(6),[season,setSeason]=useState(1),[episodeTitle,setEpisodeTitle]=useState('');
+  const [count,setCount]=useState(6),[season,setSeason]=useState(1),[episodeTitle,setEpisodeTitle]=useState(''),[episodeSummary,setEpisodeSummary]=useState(''),[episodeSeconds,setEpisodeSeconds]=useState(0);
   const [model,setModel]=useState('auto');
   const defaultsQuery=useQuery<any>({queryKey:['model-defaults'],queryFn:()=>request('/api/model-defaults'),staleTime:30000});
   const recommendedLlm=defaultsQuery.data?.recommended?.llm||models[0]?.name||'';
@@ -90,6 +90,7 @@ export function ProductionsHub({act,choose,models,focusId,onFocusHandled,connect
             onClick={() =>
               act(async () => {
                 let launched = 0;
+                const skipped: string[] = [];
                 for (const ep of p.episodes) {
                   for (const seq of ep.sequences || []) {
                     const pr = await request<any>(`/api/projects/${seq.project_id}`);
@@ -99,12 +100,15 @@ export function ProductionsHub({act,choose,models,focusId,onFocusHandled,connect
                     try {
                       await request(`/api/projects/${seq.project_id}/autopilot/start`, { auto_prepare: launched === 0 });
                       launched += 1;
-                    } catch {
-                      // Skip sequences that aren't ready yet without blocking other ready episodes.
+                    } catch (err) {
+                      skipped.push(`${ep.title}: ${(err as Error).message}`);
                     }
                   }
                 }
                 refresh();
+                if (!launched && skipped.length) {
+                  throw new Error(skipped[0]);
+                }
               }, 'Started Autopilot across ready sequences.')
             }
           >
@@ -113,7 +117,7 @@ export function ProductionsHub({act,choose,models,focusId,onFocusHandled,connect
         </div>
       )}
       {p.episodes.map((e:any)=><article className="setup-tool" key={e.id}><h3>{p.purpose==='series'?`Season ${e.season} · Episode ${e.number}`:`Part ${e.season} · Chapter ${e.number}`} · {e.title}</h3><p>{e.summary}</p><EpisodeEditor episode={e} productionId={p.id} act={act} refresh={refresh}/><details><summary>Episode continuity</summary><p>Starts: {e.start_state||'Not specified'}</p><p>Ends: {e.end_state||'Not specified'}</p></details><div className="button-row">{e.sequences.map((s:any)=><div key={s.id} className="button-row"><button className="button" onClick={()=>choose(s.project_id)}>Open {s.title}</button><button className="button primary" onClick={()=>act(async()=>{const seq=await request(`/api/projects/${s.project_id}`);if(seq.mode!=='automatic'){await request(`/api/projects/${s.project_id}`,{revision:seq.revision,mode:'automatic'},'PATCH');}await request(`/api/projects/${s.project_id}/autopilot/start`,{auto_prepare:true});choose(s.project_id,'Storyboard');},`Started Autopilot for ${s.title}.`)}>Autopilot {s.title}</button></div>)}<button className="button" onClick={()=>act(async()=>{await request(`/api/productions/${p.id}/episodes/${e.id}/sequences`,{title:`Sequence ${e.sequences.length+1}`});refresh();},'Empty sequence added.')}>Add sequence</button></div></article>)}
-      <details><summary>Add an episode or chapter yourself</summary><label>Season or part<input type="number" min="1" max="100" value={season} onChange={e=>setSeason(Number(e.target.value))}/></label><label>Title<input value={episodeTitle} maxLength={160} onChange={e=>setEpisodeTitle(e.target.value)}/></label><button className="button" disabled={!episodeTitle.trim()} onClick={()=>act(async()=>{const number=Math.max(0,...p.episodes.filter((e:any)=>e.season===season).map((e:any)=>e.number))+1;await request(`/api/productions/${p.id}/episodes`,{season,number,title:episodeTitle});setEpisodeTitle('');refresh();},'Episode added with an empty sequence.')}>Add to {p.purpose==='series'?'season':'part'} {season}</button></details>
+      <details><summary>Add an episode or chapter yourself</summary><label>Season or part<input type="number" min="1" max="100" value={season} onChange={e=>setSeason(Number(e.target.value))}/></label><label>Title<input value={episodeTitle} maxLength={160} onChange={e=>setEpisodeTitle(e.target.value)}/></label><label>What happens? <small>(optional brief for Autopilot)</small><textarea rows={2} value={episodeSummary} maxLength={4000} onChange={e=>setEpisodeSummary(e.target.value)} placeholder="Describe the comedic premise or plot beats for this episode."/></label><label>Target length<select value={episodeSeconds} onChange={e=>setEpisodeSeconds(Number(e.target.value))}><option value={0}>Standard (4 scenes)</option><option value={60}>1 minute</option><option value={180}>3 minutes</option><option value={300}>5 minutes</option><option value={600}>10 minute episode</option></select></label><button className="button" disabled={!episodeTitle.trim()} onClick={()=>act(async()=>{const number=Math.max(0,...p.episodes.filter((e:any)=>e.season===season).map((e:any)=>e.number))+1;await request(`/api/productions/${p.id}/episodes`,{season,number,title:episodeTitle,summary:episodeSummary.trim(),...(episodeSeconds>0?{target_seconds:episodeSeconds}:{})});setEpisodeTitle('');setEpisodeSummary('');refresh();},'Episode added with an empty sequence.')}>Add to {p.purpose==='series'?'season':'part'} {season}</button></details>
     </>}
     </div>
   </details>;

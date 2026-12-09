@@ -124,6 +124,9 @@ def storage_check():
 
 def set_run_reason(project_id, reason):
     db = _db()
+    if not db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='production_runs'"):
+        from . import production
+        production.migrate()
     existing = db.one('SELECT started, paused_at FROM production_runs WHERE project_id=?', (project_id,))
     started = existing['started'] if existing else now()
     paused_at = existing['paused_at'] if existing else 0
@@ -135,7 +138,11 @@ def set_run_reason(project_id, reason):
 
 
 def clear_run_reason(project_id):
-    _db().execute('UPDATE production_runs SET reason=NULL WHERE project_id=?', (project_id,))
+    db = _db()
+    if not db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='production_runs'"):
+        from . import production
+        production.migrate()
+    db.execute('UPDATE production_runs SET reason=NULL WHERE project_id=?', (project_id,))
 
 
 def unresolved_scene_issues(project_id):
@@ -188,6 +195,31 @@ def unresolved_scene_issues(project_id):
                 })
                 break
     return failed, review
+
+
+def _preflight_scenes_sync(project, config, scenes, all_workflows, has_discovered):
+    from .production import current_source, current_video, snapshot_for
+    validate_resolution_for_workflows(config, 'automatic', all_workflows)
+    if project:
+        if scenes:
+            for s in scenes:
+                if current_video(s):
+                    continue
+                if not current_source(s):
+                    if not s['body'].get('image_prompt', '').strip():
+                        raise ValueError(f"Write a starting still prompt for {s['title']} first.")
+                    if not s['body'].get('video_prompt', '').strip():
+                        raise ValueError(f"Write a motion prompt for {s['title']} first.")
+                    if has_discovered:
+                        snapshot_for(s, project, 'image')
+                        preflight_scene_video(s, project)
+                else:
+                    if not s['body'].get('video_prompt', '').strip():
+                        raise ValueError(f"Write a motion prompt for {s['title']} first.")
+                    if has_discovered:
+                        preflight_scene_video(s, project)
+        elif project['scenes'] and not scenes:
+            raise ValueError('All scenes are excluded. Enable at least one scene before starting Autopilot.')
 
 
 async def readiness(
@@ -444,28 +476,7 @@ async def readiness(
 
     # 5. Resolution, scenes, and downstream video preflight
     try:
-        validate_resolution_for_workflows(config, 'automatic', all_workflows)
-        if project:
-            if scenes:
-                for s in scenes:
-                    if current_video(s):
-                        continue
-                    if not current_source(s):
-                        if not s['body'].get('image_prompt', '').strip():
-                            raise ValueError(f"Write a starting still prompt for {s['title']} first.")
-                        if not s['body'].get('video_prompt', '').strip():
-                            raise ValueError(f"Write a motion prompt for {s['title']} first.")
-                        if discovered:
-                            from .production import snapshot_for
-                            snapshot_for(s, project, 'image')
-                            preflight_scene_video(s, project)
-                    else:
-                        if not s['body'].get('video_prompt', '').strip():
-                            raise ValueError(f"Write a motion prompt for {s['title']} first.")
-                        if discovered:
-                            preflight_scene_video(s, project)
-            elif project['scenes'] and not scenes:
-                raise ValueError('All scenes are excluded. Enable at least one scene before starting Autopilot.')
+        await asyncio.to_thread(_preflight_scenes_sync, project, config, scenes, all_workflows, bool(discovered))
         add('scenes', 'Resolution & scene prompts', 'ready', f'{width}×{height} fits image and video workflows.')
     except ValueError as err:
         add('scenes', 'Resolution & scene prompts', 'blocked', str(err), 'storyboard' if scenes else 'settings')
@@ -474,7 +485,7 @@ async def readiness(
     if config.get('qa_enabled'):
         qa_model = config.get('qa_model') or 'auto'
         if not ollama_connected:
-            add('qa', 'AI Quality Control', 'blocked', 'AI Quality Control is enabled, but Ollama is not connected.', 'settings')
+            add('qa', 'AI Quality Control', 'blocked', 'AI Quality Control is enabled, but Ollama is not connected.', 'start_ollama' if ollama_exe else 'settings')
         else:
             try:
                 if qa_model == 'auto':
@@ -607,6 +618,17 @@ async def start_ollama_service(wait_seconds: int = 8, *, check_online: bool = Tr
     return {'state': 'starting', 'message': 'Ollama startup requested. Check Setup or Model library in a moment.'}
 
 
+async def _wait_for_comfy_ready(address: str, timeout_seconds: int = 420) -> bool:
+    """Poll ComfyUI health while its local process is booting, exiting immediately on crash."""
+    for _ in range(max(0, timeout_seconds)):
+        await asyncio.sleep(1)
+        if await comfy_setup.probe(address):
+            return True
+        if not comfy_setup.is_starting():
+            return False
+    return False
+
+
 async def _ensure_autopilot_prerequisites(wait_for_comfy: bool = False):
     """Initialize recommended local storage and launch ComfyUI/Ollama automatically when installed."""
     from .config import save_settings
@@ -630,10 +652,7 @@ async def _ensure_autopilot_prerequisites(wait_for_comfy: bool = False):
         if eng.get('can_start'):
             res = await comfy_setup.start_engine(wait_seconds=10 if wait_for_comfy else 0)
             if wait_for_comfy and res.get('state') == 'starting':
-                for _ in range(15):
-                    await asyncio.sleep(1)
-                    if await comfy_setup.probe(address) or not comfy_setup.is_starting():
-                        break
+                await _wait_for_comfy_ready(address, timeout_seconds=60)
     if address and await comfy_setup.probe(address):
         try:
             await registry.discover()
@@ -643,9 +662,10 @@ async def _ensure_autopilot_prerequisites(wait_for_comfy: bool = False):
 
 async def start_autopilot(project_id, *, model=None, scene_count=None, auto_prepare=False):
     from .model_selection import resolve_llm
-    from .production import Dispatcher, pause, produce, update_job
+    from .production import Dispatcher, migrate as migrate_prod, pause, produce, update_job
     from .routes_director import RequestAI, queue_ai
 
+    migrate_prod()
     db = _db()
     project = db.project(project_id)
     if project['mode'] != 'automatic':
@@ -701,7 +721,7 @@ async def start_autopilot(project_id, *, model=None, scene_count=None, auto_prep
         if not chosen_model:
             chosen_model, _ = await resolve_llm(configured)
         count = int(scene_count or project['settings'].get('scene_count') or 4)
-        count = max(1, min(40, count))
+        count = max(1, min(240, count))
         queued = queue_ai(
             project_id,
             RequestAI(model=chosen_model, scene_count=count, auto_apply=True, auto_continue=True),
@@ -741,16 +761,26 @@ def step_down_preset_for(config: dict) -> dict | None:
 
 def apply_step_down_preset(project_id: str) -> dict | None:
     """Apply a lighter preset on a project when recovering from repeated VRAM/backend crashes."""
+    from .production import current_source, current_video, stage_signature
     db = _db()
     project = db.project(project_id)
     target = step_down_preset_for(project['settings'])
     if not target:
         return None
-    db.update_project(project_id, project['revision'], {'settings': target})
+    preserved = []
+    for scene in project['scenes']:
+        for kind, getter in (('image', current_source), ('video', current_video)):
+            asset = getter(scene)
+            if asset and asset['approved']:
+                preserved.append((scene, kind, asset['id']))
+    updated = db.update_project(project_id, project['revision'], {'settings': target})
+    for scene, kind, asset_id in preserved:
+        new_sig = stage_signature(scene, updated, kind)
+        db.execute('INSERT OR REPLACE INTO asset_selections VALUES(?,?,?,?)', (scene['id'], kind, asset_id, new_sig))
     return target
 
 
-async def restart_comfy_and_resume(project_id, *, step_down: bool = False):
+async def restart_comfy_and_resume(project_id, *, step_down: bool = False, wait_seconds: int = 420):
     """Restart a stopped/crashed ComfyUI instance, verify saved outputs via history, and resume Autopilot."""
     from .production import Dispatcher, pause, update_job
 
@@ -760,13 +790,13 @@ async def restart_comfy_and_resume(project_id, *, step_down: bool = False):
         raise ValueError('Switch this project to Autopilot mode before recovering Autopilot.')
     address = comfy_setup.local_address(settings['comfy_url'])
     if not await comfy_setup.probe(address):
-        res = await comfy_setup.start_engine(wait_seconds=12)
+        res = await comfy_setup.start_engine(wait_seconds=min(12, max(0, wait_seconds)))
         if res.get('state') == 'starting':
-            for _ in range(18):
-                await asyncio.sleep(1)
-                if await comfy_setup.probe(address):
-                    break
+            set_run_reason(project_id, 'Starting ComfyUI on this PC; Autopilot will verify progress and resume automatically once it connects.')
+            await _wait_for_comfy_ready(address, timeout_seconds=max(0, wait_seconds - 12))
         if not await comfy_setup.probe(address):
+            if comfy_setup.exited_unexpectedly() is not None and not comfy_setup.is_starting():
+                raise ValueError('ComfyUI closed before it finished starting. Check Setup & downloads or logs/first-shot-comfy.log.')
             raise ValueError('ComfyUI did not finish starting yet. Wait a moment or check Setup & downloads.')
     await registry.discover()
 
@@ -917,6 +947,21 @@ async def queue_automatic_audio(project_id):
                 pass
 
 
+def _timeline_scene_spans(clips):
+    """Map each scene_id on the timeline to [first_start, last_end] and return total duration."""
+    spans = {}
+    cursor = 0.0
+    for clip in clips:
+        dur = (float(clip.get('trim_out', 3)) - float(clip.get('trim_in', 0))) / float(clip.get('speed', 1) or 1)
+        sid = clip.get('scene_id')
+        if sid not in spans:
+            spans[sid] = [cursor, cursor + dur]
+        else:
+            spans[sid][1] = cursor + dur
+        cursor += dur
+    return spans, cursor
+
+
 def apply_automatic_audio_to_timeline(project_id):
     """Attach completed automatic narration, music (with ducking/looping), and synced captions before MP4 export."""
     from . import music_planning, script_audio
@@ -924,27 +969,29 @@ def apply_automatic_audio_to_timeline(project_id):
 
     db = _db()
     project = db.project(project_id)
-    if project['mode'] != 'automatic' or not project['settings'].get('auto_audio'):
+    config = project['settings']
+    want_audio = bool(config.get('auto_audio'))
+    want_captions = bool(config.get('auto_captions', True))
+    if project['mode'] != 'automatic' or (not want_audio and not want_captions):
         return
     script_audio.migrate(db)
     timeline = project['timeline']
-    total_video_dur = sum(
-        (float(c.get('trim_out', 3)) - float(c.get('trim_in', 0))) / float(c.get('speed', 1) or 1)
-        for c in timeline.get('clips', [])
-    )
-    scene_starts = {}
-    t_cursor = 0.0
-    for c in timeline.get('clips', []):
-        scene_starts.setdefault(c['scene_id'], t_cursor)
-        t_cursor += (float(c.get('trim_out', 3)) - float(c.get('trim_in', 0))) / float(c.get('speed', 1) or 1)
+    clips = timeline.get('clips', [])
+    scene_spans, total_video_dur = _timeline_scene_spans(clips)
+    scene_starts = {sid: span[0] for sid, span in scene_spans.items()}
 
-    placed_rows = db.all(
-        'SELECT l.id, l.scene_id, l.auto_timing, l.start, a.metadata FROM script_lines l '
-        'LEFT JOIN assets a ON a.id=l.selected_asset_id AND a.project_id=l.project_id '
-        'WHERE l.project_id=? AND l.selected_asset_id IS NOT NULL ORDER BY l.created',
-        (project_id,),
-    )
-    if placed_rows:
+    placed_rows = []
+    if want_audio:
+        raw_placed = db.all(
+            'SELECT l.id, l.scene_id, l.auto_timing, l.start, l.text, l.created, a.metadata FROM script_lines l '
+            'LEFT JOIN assets a ON a.id=l.selected_asset_id AND a.project_id=l.project_id '
+            'WHERE l.project_id=? AND l.selected_asset_id IS NOT NULL ORDER BY l.created',
+            (project_id,),
+        )
+        placed_rows = [dict(r) for r in raw_placed if not r['scene_id'] or r['scene_id'] in scene_starts]
+        placed_rows.sort(key=lambda r: (scene_starts.get(r['scene_id'], float('inf')), r['created'] or 0.0))
+
+    if want_audio and placed_rows:
         line_cursor = 0.0
         for row in placed_rows:
             dur = float(json.loads(row['metadata']).get('duration', 1.5)) if row['metadata'] else 1.5
@@ -953,23 +1000,74 @@ def apply_automatic_audio_to_timeline(project_id):
                 target_start = min(target_start, max(0.0, total_video_dur - 0.15))
             if abs((row['start'] or 0.0) - target_start) > 1e-4 or row['auto_timing']:
                 db.execute('UPDATE script_lines SET start=?, auto_timing=0 WHERE id=?', (target_start, row['id']))
+                row['start'] = target_start
             line_cursor = target_start + dur + 0.15
         try:
-            script_audio.place_script(project_id)
-            if project['settings'].get('auto_captions', True):
-                cur_caps = music_planning.captions(project_id)
-                kind = cur_caps.get('source', {}).get('kind')
-                if not cur_caps['items'] or kind in ('recorded_script', 'autopilot_script'):
-                    built = music_planning.script_captions(project_id, cur_caps['revision'])
-                    music_planning.save_captions(
-                        project_id,
-                        built['revision'],
-                        built['items'],
-                        {**built['source'], 'kind': 'autopilot_script', 'include_mp4': True},
-                    )
+            script_audio.place_script(project_id, only={r['id'] for r in placed_rows})
         except Exception:
             pass
 
+    if want_captions and clips and total_video_dur > 0.05:
+        try:
+            cur_caps = music_planning.captions(project_id)
+            kind = cur_caps.get('source', {}).get('kind')
+            if not cur_caps['items'] or kind in ('recorded_script', 'autopilot_script'):
+                total_script = db.one('SELECT COUNT(*) n FROM script_lines WHERE project_id=?', (project_id,))['n']
+                built_items = None
+                note = 'Caption timing uses scene narration slots when no spoken voiceover track is placed.'
+                if want_audio and placed_rows and total_script == len(placed_rows):
+                    try:
+                        built = music_planning.script_captions(project_id, cur_caps['revision'])
+                        cur_caps = built
+                        built_items = built['items']
+                        note = 'Caption timing uses synthesized narration durations.'
+                    except Exception:
+                        built_items = None
+                if built_items is None:
+                    placed_by_scene = {}
+                    for r in placed_rows:
+                        placed_by_scene.setdefault(r['scene_id'], []).append(r)
+                    built_items = []
+                    for scene in project['scenes']:
+                        if scene['body'].get('disabled') or scene['id'] not in scene_spans:
+                            continue
+                        if scene['id'] in placed_by_scene:
+                            for r in placed_by_scene[scene['id']]:
+                                rdur = float(json.loads(r['metadata']).get('duration', 1.5)) if r['metadata'] else 1.5
+                                rst = float(r['start'] or 0.0)
+                                text = ' '.join(str(r['text']).split())[:1000]
+                                if text:
+                                    built_items.append({'start': rst, 'end': rst + rdur, 'text': text, 'script_line_id': r['id']})
+                        else:
+                            narr = ' '.join(str(scene['body'].get('narration', '')).split())[:1000]
+                            if narr:
+                                st, en = scene_spans[scene['id']]
+                                built_items.append({'start': st, 'end': en, 'text': narr})
+                    for r in placed_by_scene.get(None, []):
+                        rdur = float(json.loads(r['metadata']).get('duration', 1.5)) if r['metadata'] else 1.5
+                        rst = float(r['start'] or 0.0)
+                        text = ' '.join(str(r['text']).split())[:1000]
+                        if text:
+                            built_items.append({'start': rst, 'end': rst + rdur, 'text': text, 'script_line_id': r['id']})
+                if built_items:
+                    clamped = []
+                    for item in built_items:
+                        st = max(0.0, float(item['start']))
+                        en = min(total_video_dur, float(item['end']))
+                        if en > st + 0.05:
+                            clamped.append({**item, 'start': round(st, 3), 'end': round(en, 3)})
+                    if clamped:
+                        music_planning.save_captions(
+                            project_id,
+                            cur_caps['revision'],
+                            clamped,
+                            {'kind': 'autopilot_script', 'include_mp4': True, 'note': note},
+                        )
+        except Exception:
+            pass
+
+    if not want_audio:
+        return
     music_asset = db.one(
         "SELECT * FROM assets WHERE project_id=? AND kind='audio' AND json_extract(metadata,'$.pack_id')='music' ORDER BY created DESC LIMIT 1",
         (project_id,),
@@ -986,7 +1084,7 @@ def apply_automatic_audio_to_timeline(project_id):
     overlap = min(0.4, music_dur * 0.15)
     pos = 0.0
     segment_index = 0
-    while pos < target_dur - 0.05 and segment_index < 24:
+    while pos < target_dur - 0.05 and segment_index < 300:
         seg_len = min(music_dur, target_dur - pos)
         audio_tracks.append({
             'id': uid(),
