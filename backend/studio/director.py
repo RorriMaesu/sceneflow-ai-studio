@@ -629,28 +629,32 @@ async def _generate_plan(client, model, project, snapshot, job):
     batch_format = WireDialogueBatch if use_dialogue_wire else StoryPlan
     full_format = WireDialogueFullPlan if use_dialogue_wire else StoryPlan
 
-    messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': encode({'creative_context': creative, 'scene_count': total_count})}]
+    messages = [{'role': 'system', 'content': system + f' Return EXACTLY {total_count} scenes in scenes[].'}, {'role': 'user', 'content': encode({'creative_context': creative, 'scene_count': total_count})}]
     if total_count <= 4:
         raw_plan = await _structured_exact_count(client, model, messages, FullScenesPlan, total_count, {'num_predict': 5500}, retries=1, format_schema=full_format)
+        if not raw_plan.scenes:
+            raise ValueError('The model returned no scenes. Request planning again.')
         plan = StoryPlan(
             title=raw_plan.title or project['title'],
             synopsis=raw_plan.synopsis,
             style_guide=raw_plan.style_guide,
             music_prompt=raw_plan.music_prompt,
             characters=_normalize_plan_characters(_to_char_profiles(raw_plan.characters), existing_cast),
-            scenes=_to_planned_scenes(raw_plan.scenes),
+            scenes=_to_planned_scenes(raw_plan.scenes[:max(total_count, 4)]),
         )
     else:
         if total_count <= 16:
             raw_outline = await _structured_exact_count(client, model, messages, Outline, total_count, {'num_predict': 5500}, retries=1, format_schema=outline_format)
-            if len(raw_outline.scenes) != total_count:
-                raise ValueError('The model returned the wrong outline count. Request planning again.')
+            min_accept = max(3, int(total_count * 0.5))
+            if len(raw_outline.scenes) < min_accept:
+                raise ValueError('The model returned too few scenes for the outline. Request planning again.')
+            outline_scenes = list(raw_outline.scenes)[:total_count + 2]
             outline = Outline(
                 synopsis=raw_outline.synopsis,
                 style_guide=raw_outline.style_guide,
                 music_prompt=raw_outline.music_prompt,
                 characters=_to_char_profiles(raw_outline.characters),
-                scenes=[OutlineScene(**s.model_dump()) for s in raw_outline.scenes],
+                scenes=[OutlineScene(**s.model_dump()) for s in outline_scenes],
             )
         else:
             # Plan long episodes/movies act-by-act (<=16 scenes per call) so local context/output budgets stay reliable.
@@ -742,20 +746,21 @@ async def _generate_plan(client, model, project, snapshot, job):
                     'end_state': last.end_state,
                     'last_dialogue': [d.model_dump() for d in last.dialogue[-2:]],
                 }
-            detail_msgs = [{'role': 'system', 'content': system + ' Detail only the supplied requested_scenes, in the same order, reusing the exact supplied characters[] names and voices.'}, {'role': 'user', 'content': encode(request)}]
-            part = await _structured_exact_count(client, model, detail_msgs, BatchScenesPlan, len(batch), {'num_ctx': 16384 if total_count > 16 else 12288, 'num_predict': 5500}, retries=1, format_schema=batch_format)
-            if len(part.scenes) != len(batch):
-                raise ValueError('A planning batch returned the wrong count. No partial plan was applied.')
+            detail_msgs = [{'role': 'system', 'content': system + f' Detail ONLY the {len(batch)} supplied requested_scenes, in the exact same order, returning EXACTLY {len(batch)} items in scenes[] and reusing the exact supplied characters[] names and voices.'}, {'role': 'user', 'content': encode(request)}]
+            part = await _structured_exact_count(client, model, detail_msgs, BatchScenesPlan, len(batch), {'num_ctx': 16384 if total_count > 16 else 12288, 'num_predict': 5500}, retries=2, format_schema=batch_format)
+            if not part.scenes:
+                raise ValueError('A planning batch returned no scenes. No partial plan was applied.')
+            batch_scenes = list(part.scenes)[:len(batch)]
             if hasattr(part, 'music_prompt') and not batch_music and part.music_prompt.strip():
                 batch_music = part.music_prompt.strip()
             if hasattr(part, 'characters') and part.characters and not batch_chars:
                 batch_chars = _normalize_plan_characters(_to_char_profiles(part.characters), existing_cast)
-            detailed.extend(_to_planned_scenes(part.scenes))
-            db.execute('UPDATE jobs SET progress=? WHERE id=?', (base_prog + len(detailed) / total_count * span_prog, job['id']))
+            detailed.extend(_to_planned_scenes(batch_scenes))
+            db.execute('UPDATE jobs SET progress=? WHERE id=?', (base_prog + len(detailed) / max(1, len(outline.scenes)) * span_prog, job['id']))
         plan = StoryPlan(title=project['title'], synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=(outline.music_prompt.strip() or batch_music), characters=batch_chars, scenes=detailed)
     _normalize_plan_scenes(plan.scenes, target_sec, characters=plan.characters, audio_style=audio_style)
-    if len(plan.scenes) != total_count:
-        raise ValueError('The model returned the wrong number of scenes. No plan was committed.')
+    if not plan.scenes:
+        raise ValueError('The model returned no scenes. No plan was committed.')
     proposal = add_proposal(project, job['id'], 'plan', plan.model_dump(), snapshot)
     if snapshot.get('auto_apply') and not project['scenes'] and project['revision'] == snapshot['base_revision']:
         apply_proposal(proposal)
