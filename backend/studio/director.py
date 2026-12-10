@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from typing import Literal
 
 import httpx
 from pydantic import BaseModel,ConfigDict,Field,ValidationError,model_validator
@@ -14,6 +15,8 @@ log=logging.getLogger('studio.director')
 
 VOICE_LIST = ('Ryan', 'Aiden', 'Vivian', 'Serena', 'Dylan', 'Eric', 'Uncle_Fu', 'Ono_Anna', 'Sohee')
 VOICE_PATTERN = '^(Ryan|Aiden|Vivian|Serena|Dylan|Eric|Uncle_Fu|Ono_Anna|Sohee)$'
+VoiceLiteral = Literal['Ryan', 'Aiden', 'Vivian', 'Serena', 'Dylan', 'Eric', 'Uncle_Fu', 'Ono_Anna', 'Sohee']
+TransitionLiteral = Literal['cut', 'fade', 'dissolve']
 
 
 class CharacterProfile(BaseModel):
@@ -23,14 +26,14 @@ class CharacterProfile(BaseModel):
     appearance:str=Field(default='',max_length=400)
     personality:str=Field(default='',max_length=300)
     speech_style:str=Field(default='',max_length=200)
-    voice:str=Field(default='Ryan',pattern=VOICE_PATTERN)
+    voice:str=Field(default='Ryan',max_length=40)
     language:str=Field(default='English',max_length=40)
 
 
 class DialogueLine(BaseModel):
     model_config=ConfigDict(extra='forbid')
     speaker:str=Field(default='',max_length=100)
-    text:str=Field(min_length=1,max_length=600)
+    text:str=Field(default='',max_length=600)
     delivery:str=Field(default='',max_length=200)
 
 
@@ -44,11 +47,11 @@ class PlannedScene(BaseModel):
     duration:float=Field(default=3.5,ge=1,le=5)
     start_state:str=Field(default='',max_length=1000)
     end_state:str=Field(default='',max_length=1000)
-    transition:str=Field(default='cut',pattern='^(cut|fade|dissolve)$')
+    transition:TransitionLiteral='cut'
     characters_on_screen:list[str]=Field(default_factory=list,max_length=8)
     dialogue:list[DialogueLine]=Field(default_factory=list,max_length=4)
     narration:str=Field(default='',max_length=600)
-    sound_effect:str=Field(default='',max_length=240)
+    sound_effect:str=Field(default='',max_length=500)
 
 
 class StoryPlan(BaseModel):
@@ -75,6 +78,105 @@ class Outline(BaseModel):
     music_prompt:str=Field(default='',max_length=500)
     characters:list[CharacterProfile]=Field(default_factory=list,max_length=8)
     scenes:list[OutlineScene]=Field(min_length=1,max_length=240)
+
+
+# Strict wire schemas for local Ollama GBNF structured output in TV dialogue mode.
+# Every required field has no default so local LLMs cannot omit characters[] or dialogue[].
+class WireDialogueCharacter(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    name:str=Field(min_length=1,max_length=100)
+    role:str=Field(min_length=1,max_length=40)
+    appearance:str=Field(min_length=1,max_length=400)
+    personality:str=Field(min_length=1,max_length=300)
+    speech_style:str=Field(min_length=1,max_length=200)
+    voice:VoiceLiteral
+
+
+class WireDialogueLine(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    speaker:str=Field(max_length=100)
+    text:str=Field(max_length=600)
+    delivery:str=Field(max_length=200)
+
+
+class WireDialogueOutlineScene(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    title:str=Field(min_length=1,max_length=160)
+    summary:str=Field(min_length=1,max_length=1000)
+    characters_on_screen:list[str]=Field(max_length=8)
+
+
+class WireDialogueOutline(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    synopsis:str=Field(min_length=1,max_length=2000)
+    style_guide:str=Field(min_length=1,max_length=3000)
+    music_prompt:str=Field(max_length=500)
+    characters:list[WireDialogueCharacter]=Field(min_length=2,max_length=6)
+    scenes:list[WireDialogueOutlineScene]=Field(min_length=1,max_length=240)
+
+
+class WireDialogueScene(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    title:str=Field(min_length=1,max_length=160)
+    summary:str=Field(min_length=1,max_length=2000)
+    image_prompt:str=Field(min_length=10,max_length=6000)
+    video_prompt:str=Field(min_length=10,max_length=6000)
+    duration:float
+    characters_on_screen:list[str]=Field(max_length=8)
+    dialogue:list[WireDialogueLine]=Field(max_length=4)
+    sound_effect:str=Field(max_length=500)
+
+
+def _clamp_scenes_durations(data):
+    if isinstance(data, dict) and isinstance(data.get('scenes'), list):
+        fixed = []
+        for sc in data['scenes']:
+            if isinstance(sc, dict) and 'duration' in sc:
+                try:
+                    sc = {**sc, 'duration': max(1.0, min(5.0, float(sc['duration'])))}
+                except (TypeError, ValueError):
+                    sc = {**sc, 'duration': 3.5}
+            fixed.append(sc)
+        return {**data, 'scenes': fixed}
+    return data
+
+
+class WireDialogueBatch(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    scenes:list[WireDialogueScene]=Field(min_length=1,max_length=16)
+
+
+class BatchScenesPlan(BaseModel):
+    """Forgiving parser for 4-scene detail batches when Ollama uses strict WireDialogueBatch GBNF format."""
+    model_config=ConfigDict(extra='ignore')
+    music_prompt:str=Field(default='',max_length=500)
+    characters:list[CharacterProfile]=Field(default_factory=list,max_length=8)
+    scenes:list[PlannedScene]=Field(min_length=1,max_length=16)
+
+    @model_validator(mode='before')
+    @classmethod
+    def clamp_durations(cls, data):
+        return _clamp_scenes_durations(data)
+
+
+class FullScenesPlan(StoryPlan):
+    """Forgiving parser for <=4 scene full plans when Ollama uses strict WireDialogueFullPlan GBNF format."""
+    model_config=ConfigDict(extra='ignore')
+
+    @model_validator(mode='before')
+    @classmethod
+    def clamp_durations(cls, data):
+        return _clamp_scenes_durations(data)
+
+
+class WireDialogueFullPlan(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    title:str=Field(min_length=1,max_length=160)
+    synopsis:str=Field(min_length=1,max_length=4000)
+    style_guide:str=Field(min_length=1,max_length=5000)
+    music_prompt:str=Field(max_length=500)
+    characters:list[WireDialogueCharacter]=Field(min_length=2,max_length=6)
+    scenes:list[WireDialogueScene]=Field(min_length=1,max_length=16)
 
 
 class DirectorAction(BaseModel):
@@ -199,13 +301,21 @@ async def prepare_gpu(client,model):
 
 async def structured(client,model,messages,schema,options=None):
     conversation=list(messages)
+    opts=dict(options or {})
+    format_schema=opts.pop('_format_schema',None)
+    wire=(format_schema or schema).model_json_schema()
     for attempt in range(2):
-        response=await client.post(settings['ollama_url']+'/api/chat',json={'model':model,'messages':conversation,'format':schema.model_json_schema(),'stream':False,'think':False,'keep_alive':'5m','options':{'temperature':.55,'num_ctx':12288,'num_predict':3500,**(options or {})}},timeout=600)
+        response=await client.post(settings['ollama_url']+'/api/chat',json={'model':model,'messages':conversation,'format':wire,'stream':False,'think':False,'keep_alive':'5m','options':{'temperature':.55,'num_ctx':12288,'num_predict':5000,**opts}},timeout=600)
         response.raise_for_status()
-        value=response.json().get('message',{}).get('content','')
+        value=response.json().get('message',{}).get('content','').strip()
+        if value.startswith('```'):
+            lines=value.splitlines()
+            if len(lines)>=3 and lines[-1].strip().startswith('```'):
+                value='\n'.join(lines[1:-1]).strip()
         try:
             return schema.model_validate_json(value)
         except (ValidationError,ValueError) as error:
+            log.warning('Director structured output failed (attempt %s, model %s, schema %s): %s', attempt+1, model, schema.__name__, str(error)[:400])
             if attempt:
                 raise ValueError('The local model returned invalid structured output twice. No project changes were applied.') from error
             conversation += [{'role':'assistant','content':value[:6000]},{'role':'user','content':'Return only valid JSON matching the supplied schema. Correct this validation error: '+str(error)[:1000]}]
@@ -355,10 +465,13 @@ def impact(proposal):
     return result+['Active jobs keep frozen inputs. Earlier media stays available. New generation may use the GPU and take several minutes.']
 
 
-async def _structured_exact_count(client, model, messages, schema, expected_count, options=None, retries=2):
+async def _structured_exact_count(client, model, messages, schema, expected_count, options=None, retries=2, *, format_schema=None):
     conversation = list(messages)
+    call_opts = dict(options or {})
+    if format_schema is not None and format_schema is not schema:
+        call_opts['_format_schema'] = format_schema
     for attempt in range(retries + 1):
-        result = await structured(client, model, conversation, schema, options)
+        result = await structured(client, model, conversation, schema, call_opts or None)
         if len(result.scenes) == expected_count:
             return result
         if attempt >= retries:
@@ -402,6 +515,9 @@ def _normalize_plan_characters(characters, existing_cast=None):
         prior = existing_by_name.get(key)
         if prior and prior.get('voice') in VOICE_LIST:
             voice = prior['voice']
+        elif char.role.strip() in VOICE_LIST and char.role.strip() not in used_voices:
+            voice = char.role.strip()
+            char = char.model_copy(update={'role': 'lead' if not normalized else 'supporting'})
         elif char.voice in VOICE_LIST and char.voice not in used_voices:
             voice = char.voice
         else:
@@ -440,8 +556,8 @@ def _normalize_plan_scenes(scenes, target_sec=None, characters=None, audio_style
                     deduped_on.append(clean_name)
             s.characters_on_screen = deduped_on
         sfx = s.sound_effect.split("','")[0].split('","')[0].replace('*', '').strip().rstrip(',; ')
-        if sfx != s.sound_effect:
-            s.sound_effect = sfx[:240]
+        if len(sfx) > 240 or sfx != s.sound_effect:
+            s.sound_effect = sfx[:240].rstrip(',; ')
     if target_sec and scenes:
         target = float(target_sec)
         total = sum(s.duration for s in scenes)
@@ -480,7 +596,7 @@ async def _generate_plan(client, model, project, snapshot, job):
             voices_csv = ', '.join(VOICE_LIST)
             system += (
                 f' TV EPISODE MODE: First define a full characters[] cast bible (2–5 named speaking characters with locked physical appearance/wardrobe, distinct personality, speech_style, and DIFFERENT preset voice values chosen from [{voices_csv}]; reuse existing_cast names/voices when supplied).'
-                f' Write REAL in-character TV show dialogue inside each scene\'s dialogue[] (0–2 snappy spoken lines per scene, strictly <= {max_words} total spoken words per shot so speech fits naturally inside the clip, with exact speaker name from characters[] and a vivid acting delivery cue like "panicked, breathless", "smug sly tease", "exhausted deadpan").'
+                f' Write REAL in-character TV show dialogue inside each scene\'s dialogue[] (0–2 snappy spoken lines per scene, strictly <= {max_words} total spoken words per shot so speech fits naturally inside the clip, with exact speaker name from characters[] and a brief 2–5 word VOCAL acting delivery tone like "panicked, breathless", "smug butler tone", "exhausted deadpan" — vocal tone only, never physical actions).'
                 ' NEVER write third-person storybook narration describing what characters are doing—characters MUST talk to each other in first/second person; leave narration empty ("").'
                 ' Use shot/reverse-shot dialogue exchanges across consecutive scenes, list who appears in characters_on_screen[], frame speaking characters actively talking/gesturing in image_prompt and video_prompt, and include 20–30% dialogue-free visual/reaction beats (dialogue: []) so music and foley breathe naturally.'
                 ' Put a crisp 8–16 word physical sound description (action SFX + room tone, no disclaimers) in sound_effect, and the cohesive instrumental soundtrack cue strictly in music_prompt.'
@@ -492,15 +608,50 @@ async def _generate_plan(client, model, project, snapshot, job):
     music_section = (creative.get('music') or {}).get('section')
     if music_section:
         system += ' Cover at least ' + str(music_section['target_seconds']) + ' seconds across the requested shots. Follow the selected song section and visual theme. Extra visuals can be trimmed; never stretch or regenerate the locked song.'
+    use_dialogue_wire = bool(project['settings'].get('auto_audio')) and audio_style == 'dialogue'
+
+    def _to_char_profiles(raw_chars):
+        return [CharacterProfile(**(c.model_dump() if hasattr(c, 'model_dump') else dict(c))) for c in (raw_chars or [])]
+
+    def _to_planned_scenes(raw_scenes):
+        out = []
+        for s in raw_scenes:
+            data = s.model_dump() if hasattr(s, 'model_dump') else dict(s)
+            dur = data.get('duration', per_scene)
+            try:
+                data['duration'] = max(1.0, min(5.0, float(dur)))
+            except (TypeError, ValueError):
+                data['duration'] = max(1.0, min(5.0, per_scene))
+            out.append(PlannedScene(**data))
+        return out
+
+    outline_format = WireDialogueOutline if use_dialogue_wire else Outline
+    batch_format = WireDialogueBatch if use_dialogue_wire else StoryPlan
+    full_format = WireDialogueFullPlan if use_dialogue_wire else StoryPlan
+
     messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': encode({'creative_context': creative, 'scene_count': total_count})}]
     if total_count <= 4:
-        plan = await structured(client, model, messages, StoryPlan)
-        plan.characters = _normalize_plan_characters(plan.characters, existing_cast)
+        raw_plan = await _structured_exact_count(client, model, messages, FullScenesPlan, total_count, {'num_predict': 5500}, retries=1, format_schema=full_format)
+        plan = StoryPlan(
+            title=raw_plan.title or project['title'],
+            synopsis=raw_plan.synopsis,
+            style_guide=raw_plan.style_guide,
+            music_prompt=raw_plan.music_prompt,
+            characters=_normalize_plan_characters(_to_char_profiles(raw_plan.characters), existing_cast),
+            scenes=_to_planned_scenes(raw_plan.scenes),
+        )
     else:
         if total_count <= 16:
-            outline = await structured(client, model, messages, Outline, {'num_predict': 5000})
-            if len(outline.scenes) != total_count:
+            raw_outline = await _structured_exact_count(client, model, messages, Outline, total_count, {'num_predict': 5500}, retries=1, format_schema=outline_format)
+            if len(raw_outline.scenes) != total_count:
                 raise ValueError('The model returned the wrong outline count. Request planning again.')
+            outline = Outline(
+                synopsis=raw_outline.synopsis,
+                style_guide=raw_outline.style_guide,
+                music_prompt=raw_outline.music_prompt,
+                characters=_to_char_profiles(raw_outline.characters),
+                scenes=[OutlineScene(**s.model_dump()) for s in raw_outline.scenes],
+            )
         else:
             # Plan long episodes/movies act-by-act (<=16 scenes per call) so local context/output budgets stay reliable.
             chunk_size = 16
@@ -510,17 +661,24 @@ async def _generate_plan(client, model, project, snapshot, job):
                 + f' Outline ONLY the first {first_need} scenes (scenes 1 to {first_need}) of a complete {total_count}-scene production.'
                 + ' Return synopsis, style_guide, characters[] cast bible, music_prompt covering the whole arc, and exactly those opening scenes.'
             )
-            outline = await _structured_exact_count(
+            raw_outline = await _structured_exact_count(
                 client,
                 model,
                 [{'role': 'system', 'content': first_prompt}, {'role': 'user', 'content': encode({'creative_context': creative, 'total_scenes': total_count, 'act_scenes_needed': first_need, 'scene_range': f'1..{first_need}'})}],
                 Outline,
                 first_need,
-                {'num_ctx': 16384, 'num_predict': 5000},
+                {'num_ctx': 16384, 'num_predict': 5500},
+                format_schema=outline_format,
             )
-            if len(outline.scenes) != first_need:
+            if len(raw_outline.scenes) != first_need:
                 raise ValueError('The model returned the wrong outline count. Request planning again.')
-            outline.characters = _normalize_plan_characters(outline.characters, existing_cast)
+            outline = Outline(
+                synopsis=raw_outline.synopsis,
+                style_guide=raw_outline.style_guide,
+                music_prompt=raw_outline.music_prompt,
+                characters=_normalize_plan_characters(_to_char_profiles(raw_outline.characters), existing_cast),
+                scenes=[OutlineScene(**s.model_dump()) for s in raw_outline.scenes],
+            )
             all_outline_scenes = list(outline.scenes)
             db.execute('UPDATE jobs SET progress=? WHERE id=?', (0.25 * len(all_outline_scenes) / total_count, job['id']))
             while len(all_outline_scenes) < total_count:
@@ -549,11 +707,12 @@ async def _generate_plan(client, model, project, snapshot, job):
                     [{'role': 'system', 'content': act_prompt}, {'role': 'user', 'content': encode(act_req)}],
                     Outline,
                     need,
-                    {'num_ctx': 16384, 'num_predict': 5000},
+                    {'num_ctx': 16384, 'num_predict': 5500},
+                    format_schema=outline_format,
                 )
                 if len(act_part.scenes) != need:
                     raise ValueError('The model returned the wrong outline count. Request planning again.')
-                all_outline_scenes.extend(act_part.scenes)
+                all_outline_scenes.extend(OutlineScene(**s.model_dump()) for s in act_part.scenes)
                 db.execute('UPDATE jobs SET progress=? WHERE id=?', (0.25 * len(all_outline_scenes) / total_count, job['id']))
             outline = Outline(synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=outline.music_prompt, characters=outline.characters, scenes=all_outline_scenes)
 
@@ -561,7 +720,8 @@ async def _generate_plan(client, model, project, snapshot, job):
         detailed = []
         batch_music = ''
         batch_chars = list(outline.characters)
-        base_prog = 0.25 if total_count > 16 else 0.0
+        base_prog = 0.25 if total_count > 16 else 0.1
+        db.execute('UPDATE jobs SET progress=? WHERE id=?', (base_prog, job['id']))
         span_prog = 0.9 - base_prog
         for start in range(0, len(outline.scenes), 4):
             if _is_cancelled(job):
@@ -583,17 +743,14 @@ async def _generate_plan(client, model, project, snapshot, job):
                     'last_dialogue': [d.model_dump() for d in last.dialogue[-2:]],
                 }
             detail_msgs = [{'role': 'system', 'content': system + ' Detail only the supplied requested_scenes, in the same order, reusing the exact supplied characters[] names and voices.'}, {'role': 'user', 'content': encode(request)}]
-            if total_count > 16:
-                part = await _structured_exact_count(client, model, detail_msgs, StoryPlan, len(batch), {'num_ctx': 16384, 'num_predict': 4500}, retries=1)
-            else:
-                part = await structured(client, model, detail_msgs, StoryPlan, {'num_predict': 4500})
+            part = await _structured_exact_count(client, model, detail_msgs, BatchScenesPlan, len(batch), {'num_ctx': 16384 if total_count > 16 else 12288, 'num_predict': 5500}, retries=1, format_schema=batch_format)
             if len(part.scenes) != len(batch):
                 raise ValueError('A planning batch returned the wrong count. No partial plan was applied.')
-            if not batch_music and part.music_prompt.strip():
+            if hasattr(part, 'music_prompt') and not batch_music and part.music_prompt.strip():
                 batch_music = part.music_prompt.strip()
-            if part.characters and not batch_chars:
-                batch_chars = _normalize_plan_characters(part.characters, existing_cast)
-            detailed.extend(part.scenes)
+            if hasattr(part, 'characters') and part.characters and not batch_chars:
+                batch_chars = _normalize_plan_characters(_to_char_profiles(part.characters), existing_cast)
+            detailed.extend(_to_planned_scenes(part.scenes))
             db.execute('UPDATE jobs SET progress=? WHERE id=?', (base_prog + len(detailed) / total_count * span_prog, job['id']))
         plan = StoryPlan(title=project['title'], synopsis=outline.synopsis, style_guide=outline.style_guide, music_prompt=(outline.music_prompt.strip() or batch_music), characters=batch_chars, scenes=detailed)
     _normalize_plan_scenes(plan.scenes, target_sec, characters=plan.characters, audio_style=audio_style)
